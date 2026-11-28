@@ -28,7 +28,13 @@ export function computeScopedCheckpointId(scope: string | undefined, threadId: s
  * 判断字符串是否命中内部作用域检查点键格式（防止无 scope 请求探测租户 hash 键）
  */
 export function isScopedCheckpointKey(threadId: string): boolean {
-  const normalized = decodeURIComponent(threadId).replace(/^\{|\}$/g, '').trim();
+  let decoded = threadId;
+  try {
+    decoded = decodeURIComponent(threadId);
+  } catch {
+    // 保留原始文本，避免非法百分号编码抛出 URIError
+  }
+  const normalized = decoded.replace(/^\{|\}$/g, '').trim();
   return SCOPED_CHECKPOINT_ID_PATTERN.test(normalized);
 }
 

@@ -5,6 +5,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { AiModule } from './ai/ai.module';
+import { QuotaGuard } from './ai/governance/quota.guard';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { ApiSignGuard } from './common/guards/api-sign.guard';
 import { applyStaticAssets } from './common/middleware/static.middleware';
@@ -88,6 +89,8 @@ export class ElpisModule {
         { provide: APP_FILTER, useClass: HttpExceptionFilter },
         // 全局 API 验签 Guard，校验施工单密钥及时间戳
         { provide: APP_GUARD, useClass: ApiSignGuard },
+        // 全局租户限流与日配额 Guard（位于验签之后以读取 request.agentRunAccess）
+        { provide: APP_GUARD, useClass: QuotaGuard },
       ],
     };
   }

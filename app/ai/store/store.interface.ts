@@ -1,4 +1,5 @@
 import type { TraceRun } from '../contracts';
+import type { RagFilter } from '../rag/rag.interface';
 
 /**
  * TraceStore 依赖注入标识 (Token)
@@ -56,6 +57,10 @@ export interface MemoryEntry {
 
 export interface MemoryListQuery {
   scope?: string;
+  /** 可选精确过滤指定 Agent 的会话线程 */
+  agent?: string;
+  /** 可选调用方允许访问的 Agent 白名单 */
+  agents?: readonly string[];
   offset: number;
   limit: number;
 }
@@ -212,9 +217,20 @@ export interface VectorStore {
    * @param topK 返回的最相似结果条数
    * @returns 匹配的向量结果切片列表（按 score 降序排列）
    */
-  query(embedding: number[], topK: number, root?: string, kind?: KnowledgeKind): Promise<VectorQueryResult[]>;
+  query(
+    embedding: number[],
+    topK: number,
+    root?: string,
+    kind?: KnowledgeKind,
+    filter?: RagFilter | readonly RagFilter[],
+  ): Promise<VectorQueryResult[]>;
   /** 同一索引快照中的两路独立排名。 */
-  queryHybrid?(embedding: number[], topK: number, root: string): Promise<Record<KnowledgeKind, VectorQueryResult[]>>;
+  queryHybrid?(
+    embedding: number[],
+    topK: number,
+    root: string,
+    filter?: RagFilter | readonly RagFilter[],
+  ): Promise<Record<KnowledgeKind, VectorQueryResult[]>>;
 
   /** 原子替换此来源的索引，保留本次处理失败的文档。root 是绝对目录或配置来源的键。 */
   syncDirectory?(root: string, records: VectorRecord[], retain: ReadonlySet<string>): Promise<void>;

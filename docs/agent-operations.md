@@ -12,15 +12,16 @@
 | `GET /agent/runs/:runId/events?after=0` | SSE 重放已持久化的步骤，再追踪进度。重连时将最后收到的 `sequence` 作为 `after` |
 | `POST /agent/runs/:runId/cancel` | 取消排队、运行或待审批的任务 |
 | `POST /agent/runs/:runId/approval` | 传 `{ approvalId, approved }`；授权需包含 `approve: true` |
-| `GET /threads?limit=20&offset=0` | 分页列出当前 `scope` 的会话线程摘要（标题、消息数、摘要状态与估算 Token） |
+| `GET /threads?limit=20&offset=0&agent=...` | 分页列出当前 `scope`（及允许的 `agents`）的会话线程摘要（支持按 `agent` 过滤） |
 | `GET /threads/:threadId` | 查看指定线程的历史消息列表与压缩摘要 |
 | `PATCH /threads/:threadId` | 传 `{ title }` 更新线程标题 |
 | `POST /threads/:threadId/clear` | 清空线程历史消息与摘要，保留线程元数据 |
 | `DELETE /threads/:threadId` | 删除线程及其持久化记忆 |
+| `GET /quota` | 查询当前调用方的有效限流配置、当日已用/剩余 Token 与费用配额 |
 | `GET /rag/documents` | 列出当前知识来源已索引的文档和切片数 |
 | `DELETE /rag/documents` | 传 `{ docId }` 删除索引切片，保留原文 |
 | `POST /rag/rebuild` | 按当前来源、切分和向量化配置重建索引 |
-| `POST /rag/preview` | 传 `{ query, topK? }`，预览检索命中和引用标记 |
+| `POST /rag/preview` | 传 `{ query, topK?, filter? }`，预览检索命中、重排得分与引用标记（`filter` 与服务端 ACL 取交集） |
 | `GET /rag/chunk?id=...` | 传 URL 编码的 `citations[].chunkId`，定位当前索引的来源切片 |
 | `GET /rag/wiki/pages` | 列出已发布的 Wiki 主题页、标题和章节数 |
 | `GET /rag/wiki/page?id=...` | 读取主题页 Markdown、相关页面和各章节的原文依据 |
@@ -416,4 +417,140 @@ module.exports = {
 
 - **Token 预算裁剪**：构造历史上下文时先扣除已有摘要所占 Token，再从最新消息逆序保留近期原文，并自动避免孤立 `assistant` 消息打头。
 - **增量摘要与降级**：当开启 `summarization.enabled: true` 且消息数超过 `keepRecentMessages`、同时触达 `maxTurns` 或 `triggerTokens` 时，自动通过 `LangChainPlannerService.chat` 将较早对话与旧摘要增量合并，保留用户约束、偏好与关键实体；若摘要模型临时故障，自动降级为标准滑窗截断，绝不中断已完成的主运行。
-- **线程管理接口**：`GET /api/ai/threads`、`GET /api/ai/threads/:threadId`、`PATCH /api/ai/threads/:threadId`、`POST /api/ai/threads/:threadId/clear` 与 `DELETE /api/ai/threads/:threadId` 均走现有 AI 验签/会话授权并严格按 `scope` 隔离（跨 `scope` 返回 `404`），写操作自动走同线程 `runTurn` 串行锁。内置 File、MySQL、Redis 三套 `MemoryStore` 均已支持按 `scope` 分页列举。
+- **线程管理接口**：`GET /api/ai/threads`、`GET /api/ai/threads/:threadId`、`PATCH /api/ai/threads/:threadId`、`POST /api/ai/threads/:threadId/clear` 与 `DELETE /api/ai/threads/:threadId` 均走现有 AI 验签/会话授权并严格按 `scope` 与 `access.agents` 隔离（跨权限访问返回 `404`），`GET /api/ai/threads` 支持按 `?agent=<name>` 过滤，写操作自动走同线程 `runTurn` 串行锁。内置 File、MySQL、Redis 三套 `MemoryStore` 均已支持按 `scope` 分页列举。
+
+## RAG 结构感知切分、Reranker 与元数据 ACL 过滤
+
+在既有 RAG 与 LLM Wiki 混合检索基础上，支持 **Markdown 结构感知切分 + Frontmatter 元数据提取**、**可插拔 Reranker 重排** 以及 **前置 TopK 元数据 ACL 隔离**：
+
+```js
+module.exports = {
+  ai: {
+    rag: {
+      mode: 'hybrid',
+      topK: 5,
+      chunk: {
+        strategy: 'markdown',    // 'fixed'（默认）或 'markdown'（按标题/段落切分，保留代码块与表格完整）
+        size: 600,
+        overlap: 80,
+        prependHeading: false,   // 设为 false 保持原文精确子串与 [start, end) 定位，标题路径仍保存在 meta.headingPath
+      },
+      rerank: {
+        enabled: true,
+        provider: 'http',        // 'http'（兼容 Cohere/Jina/SiliconFlow/TEI/DashScope /rerank）或 'lexical'（零依赖词法融合）
+        url: process.env.RERANK_URL,
+        apiKey: process.env.RERANK_API_KEY,
+        model: 'bge-reranker-v2-m3',
+        candidateTopK: 15,       // 粗排拉取候选数，默认 Math.max(topK * 3, 12)
+        minScore: 0.25,          // 可选最低相关性阈值
+        fallbackOnError: true,   // 重排器异常或超时时自动降级返回粗排结果
+      },
+      acl: {
+        enforceScope: true,      // 开启后自动要求文档 meta.scope 匹配调用方 scope
+        scopeField: 'scope',     // 默认 'scope'
+        publicScopeValue: 'public', // 公开文档标记，对所有调用方可见
+        denyUnscoped: true,      // 未携带 scope 时 fail-closed（仅允许公开文档或拒绝）
+      },
+    },
+    access: {
+      keys: {
+        financeClient: {
+          secret: process.env.FINANCE_KEY_SECRET,
+          scope: 'tenant-a',
+          ragRead: true,
+          ragFilter: { department: 'finance' }, // 服务端强制元数据过滤
+        },
+      },
+    },
+  },
+};
+```
+
+- **Markdown 结构切分与 Frontmatter**：文档开头可使用 `--- ... ---` YAML Frontmatter 声明 `scope`、`tenant`、`department`、`tags`、`effectiveFrom`、`effectiveTo` 等元数据；`strategy: 'markdown'` 自动跳过 Frontmatter、追踪 `meta.headingPath` / `meta.heading` / `meta.sectionLevel`，保护围栏代码块与 Markdown 表格不被截断，同时在 `prependHeading: false` 下保持精确 `[start, end)` 原文偏移；Wiki 章节自动继承源文档的 ACL 元数据。
+- **可插拔重排**：内置 `lexical`（零依赖中英文混合 BM25 + 向量融合）、`http`（兼容主流 `/rerank` 接口）与 `use` 自定义提供者；仅更新排序与 `score`，不破坏 `[cite:...]` 引用哈希。
+- **防越权前置过滤**：File、MySQL、Qdrant 三套向量存储均在 TopK 截断前执行过滤。`ai.rag.acl`、`AgentRunAccess.ragFilter`、`AgentDefinition.ragFilter` 与 `POST /api/ai/rag/preview` 请求中的 `filter` 按逻辑 **AND 交集**叠加，外部参数永不能放宽服务端强制 ACL；越权调用 `GET /api/ai/rag/chunk` 返回 `404`，`GET /api/ai/rag/wiki/pages` 与 `/wiki/page` 同步按 ACL 过滤；内置 `retrieve` 工具自动从运行上下文继承服务端 ACL（含多 Agent 委派子运行）。
+
+## 输出护栏、PII 脱敏、模型算费与租户配额限流
+
+在既有输入关键词/正则护栏与 Token 统计基础上，支持 **全链路护栏（输出/工具入参/工具出参）+ PII 自动脱敏 + 模型单价自动算费 + 多维度 QPS/RPM 限流与日预算配额**：
+
+```js
+module.exports = {
+  ai: {
+    guardrail: {
+      blockedKeywords: ['绝对禁止词'],
+      output: {
+        blockedKeywords: ['内部机密口令'],
+        action: 'block', // 'block'（阻断并返回兜底文案）或 'redact'（打码放行）
+        fallbackMessage: '回答触发合规策略，已拦截。',
+      },
+      toolOutput: {
+        blockedPatterns: ['SECRET_[A-Z0-9]+'],
+        action: 'redact',
+      },
+      pii: {
+        enabled: true,
+        mode: 'mask', // 'mask'（局部打码如 138****5678）或 'tag'（[REDACTED_*]）
+        types: ['phone', 'idCard', 'email', 'bankCard', 'secret'],
+        scopes: ['output', 'toolOutput'], // 可选加入 'input'
+      },
+    },
+    llm: {
+      default: 'primary',
+      models: {
+        primary: {
+          provider: 'openai-compatible',
+          baseURL: process.env.LLM_BASE_URL,
+          model: 'gpt-4o-mini',
+          apiKey: process.env.LLM_API_KEY,
+          pricing: { inputPerMillion: 0.15, outputPerMillion: 0.6, currency: 'USD' },
+        },
+      },
+    },
+    quota: {
+      enabled: true,
+      default: { qps: 10, rpm: 300, dailyTokens: 500_000, dailyCost: 5 },
+      scopes: { vip: { qps: 30, dailyTokens: 2_000_000 } },
+      agents: { heavyAnalyst: { qps: 5 } },
+      store: { driver: 'memory' }, // 多副本可切换 driver: 'redis' 并传入 client
+    },
+  },
+};
+```
+
+- **全链路护栏与流式防泄漏**：工具出参护栏在写入 LLM 上下文与 Trace 之前生效（`block` 返回 `GUARDRAIL_BLOCKED` 观察错误，`redact` 或 PII 脱敏标注 `redacted: true`）；开启输出护栏或输出 PII 脱敏时，SSE 流式端点自动缓冲输出并在检测/脱敏通过后推送，绝不提前泄漏原始敏感分片。
+- **自动算费**：配置 `ai.llm.models.<name>.pricing`（或 `ai.llm.pricing`）后，自动按每步实际命中的 `step.model` 累计费用（兼容主备模型切换不同单价），在 `RunResult.cost`、`TraceRun.cost`、`GET /api/ai/trace/:runId/usage` 与 `POST /api/ai/chat` 中返回；未配置单价时不输出 `cost` 字段。
+- **租户限流与日预算配额**：全局 `QuotaGuard` 位于 `ApiSignGuard` 之后，按 `default -> scopes -> keys -> access.quota`（及独立 `agents` 维度）执行日 Token/费用预检与 QPS/RPM 限流，超限时返回 HTTP `429`（`RATE_LIMIT_EXCEEDED` 附带 `Retry-After` 响应头，或 `QUOTA_EXCEEDED` 附带 `resetAt`）。调用方可通过 `GET /api/ai/quota` 查询自身配额余量。
+
+## 内置前端 Agent Studio 工作台（`/view/ai-studio`）
+
+框架内置开箱即用的深色主题 Agent Studio 前端工作台（位于 `app/pages/ai-studio/`，复用 Vue 3 + Vite 8 + Element Plus + Pinia + Vue Router + `markdown-it` + ECharts，无新增前端依赖）。
+
+### 构建与访问
+
+在业务工程或本仓库执行生产前端构建后，Vite 会自动发现 `app/pages/ai-studio/entry.ai-studio.js` 并输出 `app/public/dist/entry.ai-studio.tpl`：
+
+```js
+const { frontendBuild, serverStart } = require('@flicoh/agent');
+
+// 生产打包前端入口（包含 ai-studio）
+await frontendBuild('production');
+// 启动服务后访问 http://localhost:8080/view/ai-studio
+serverStart({ name: 'my-app' });
+```
+
+开发联调模式可执行 `frontendBuild('local')`。构建完成后直接访问 `/view/ai-studio`（子路由：`/view/ai-studio/playground`、`/view/ai-studio/runs`、`/view/ai-studio/rag`、`/view/ai-studio/analytics`）。
+
+### 双模鉴权设置
+
+工作台右上角内置 **鉴权设置（Auth Settings）** 抽屉，支持两种调用模式（凭据仅存当前标签页 `sessionStorage`，关闭标签页即销毁，绝不写入 `localStorage`）：
+
+- **浏览器 Session 模式（默认）**：自动附加 `s_t` / `s_sign` 并携带同源 Cookie，走业务方 `ai.access.authorize(request)`。
+- **Service Key HMAC 模式**：填写 `x-agent-key-id` 与 `secret` 后，使用浏览器 WebCrypto `HMAC-SHA256` 实时生成与 `ApiSignGuard` 一致的签名与随机 `x-agent-nonce`（便于运维/测试人员直接调试受限作用域、审批或知识库管理接口）。
+
+### 四大核心模块
+
+1. **Playground（对话与调试）**：按 Agent 筛选的持久化线程列表（新建、重命名、清空历史、删除）、SSE 实时流式问答（支持中断与 `delta_reset`）、可折叠步骤时间线、安全 Markdown（严格关闭 `html: false` 防 XSS）内联 `[cite:...]` 引用溯源抽屉，以及运行进入 `waiting_approval` 时的内联批准/拒绝交互。
+2. **Runs / Graph / Approval（运行轨迹与审批中心）**：置顶待审批队列（一键批准/拒绝高风险能力调用）、分页运行历史表（按状态筛选、支持取消活跃运行）、LangGraph 状态图拓扑（ECharts 可视化 `react` / `plan-and-execute` / `reflection` 并高亮当前运行路径）、多 Agent 委派调用树（点击任意子运行节点跳转详情）。
+3. **RAG / Wiki（知识库管理与溯源）**：支持带 Metadata ACL 过滤（`scope` / `department` / `tags` / `docIdPrefix` / `effectiveAt`）的检索召回调试、已索引文档列表管理与单文档删索引/全量重建报告、以及带站内跳转与原文切片定位的 LLM Wiki 浏览器。
+4. **Analytics（运营监控、配额与脱敏配置）**：ECharts 展示近期运行的 Input/Output Token 趋势、模型耗时趋势与状态分布，呈现 `GET /api/ai/quota` 实时日配额进度条，并展示 `GET /api/ai/agent/config` 脱敏运行时配置总览。

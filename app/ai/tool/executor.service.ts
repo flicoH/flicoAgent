@@ -2,6 +2,7 @@ import { Injectable, Optional } from '@nestjs/common';
 import Ajv from 'ajv';
 import { ConfigService } from '../../config/config.service';
 import { ExecutionResult } from '../contracts';
+import { GuardrailService } from '../guardrail/guardrail.service';
 import type { SkillDefinition } from '../skill/skill.interface';
 import { SkillScannerService } from '../skill/skill-scanner.service';
 import { resolveToolGuardOptions } from './internal/load-tools-config';
@@ -41,6 +42,18 @@ export class CapabilityInputInvalid extends Error {
   }
 }
 
+export class CapabilityGuardrailBlocked extends Error {
+  readonly code = 'GUARDRAIL_BLOCKED';
+
+  constructor(
+    readonly capabilityName: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'CapabilityGuardrailBlocked';
+  }
+}
+
 export interface ExecuteOptions {
   approved?: boolean;
   checkApproval?: boolean;
@@ -67,11 +80,12 @@ export class ExecutorService {
     private readonly skills: SkillScannerService,
     private readonly tools: ToolRegistryService,
     @Optional() private readonly config?: ConfigService,
+    @Optional() private readonly guardrail?: GuardrailService,
   ) {}
 
   /**
    * 直接调用 Skill（供 HTTP 直调端点或业务层使用）。
-   * 同步检查 approval === 'required' 与入参 Schema，避免任何调用方绕过审批门禁。
+   * 同步检查 approval === 'required'、入参 Schema 与工具护栏，避免任何调用方绕过安全门禁。
    */
   invokeSkill(
     skill: SkillDefinition,
@@ -85,13 +99,28 @@ export class ExecutorService {
     if (validationError) {
       throw new CapabilityInputInvalid(skill.name, validationError);
     }
+    if (this.guardrail?.inspectToolInput) {
+      const inputCheck = this.guardrail.inspectToolInput(input);
+      if (!inputCheck.safe) {
+        throw new CapabilityGuardrailBlocked(skill.name, inputCheck.reason || 'Tool input blocked by guardrail');
+      }
+    }
     const policy = resolveToolGuardOptions(this.config, skill);
     const parentSignal = context.signal instanceof AbortSignal ? context.signal : undefined;
     return executeWithTimeout(
       skill.name,
       signal => Promise.resolve().then(() => skill.execute(input, signal ? { ...context, signal } : context)),
       { timeoutMs: policy.timeoutMs, signal: parentSignal },
-    );
+    ).then((rawOutput) => {
+      if (this.guardrail?.inspectToolOutput) {
+        const outputCheck = this.guardrail.inspectToolOutput(rawOutput);
+        if (!outputCheck.safe) {
+          throw new CapabilityGuardrailBlocked(skill.name, outputCheck.reason || 'Tool output blocked by guardrail');
+        }
+        return outputCheck.value;
+      }
+      return rawOutput;
+    });
   }
 
   /**
@@ -160,18 +189,31 @@ export class ExecutorService {
         }
       }
       const policy = resolveToolGuardOptions(this.config, skill, options);
+      if (this.guardrail?.inspectToolInput) {
+        const inputCheck = this.guardrail.inspectToolInput(input);
+        if (!inputCheck.safe) {
+          return this.guardrailBlockedError(name, inputCheck.reason || 'Tool input blocked by guardrail');
+        }
+      }
       try {
         const rawOutput = await executeWithTimeout(
           name,
           signal => Promise.resolve().then(() => skill.execute(input, signal ? { ...context, signal } : context)),
           { timeoutMs: policy.timeoutMs, signal: parentSignal },
         );
-        const { output, truncated } = truncateToolOutput(rawOutput, policy.maxOutputChars);
+        const inspected = this.guardrail?.inspectToolOutput
+          ? this.guardrail.inspectToolOutput(rawOutput)
+          : { safe: true, value: rawOutput, redacted: false, matchedTypes: [] };
+        if (!inspected.safe) {
+          return this.guardrailBlockedError(name, inspected.reason || 'Tool output blocked by guardrail');
+        }
+        const { output, truncated } = truncateToolOutput(inspected.value, policy.maxOutputChars);
         return {
           type: 'skill',
           name,
           output,
           ...(truncated ? { truncated: true } : {}),
+          ...(inspected.redacted ? { redacted: true } : {}),
         };
       } catch (error) {
         if (parentSignal?.aborted && isCallerAbortError(error, parentSignal)) {
@@ -196,19 +238,32 @@ export class ExecutorService {
         }
       }
       const policy = resolveToolGuardOptions(this.config, tool, options);
+      if (this.guardrail?.inspectToolInput) {
+        const inputCheck = this.guardrail.inspectToolInput(input);
+        if (!inputCheck.safe) {
+          return this.guardrailBlockedError(name, inputCheck.reason || 'Tool input blocked by guardrail');
+        }
+      }
       try {
         const rawOutput = await executeWithTimeout(
           name,
           signal => Promise.resolve().then(() => tool.execute(input, signal ? { ...context, signal } : context)),
           { timeoutMs: policy.timeoutMs, signal: parentSignal },
         );
-        const { output, truncated } = truncateToolOutput(rawOutput, policy.maxOutputChars);
+        const inspected = this.guardrail?.inspectToolOutput
+          ? this.guardrail.inspectToolOutput(rawOutput)
+          : { safe: true, value: rawOutput, redacted: false, matchedTypes: [] };
+        if (!inspected.safe) {
+          return this.guardrailBlockedError(name, inspected.reason || 'Tool output blocked by guardrail');
+        }
+        const { output, truncated } = truncateToolOutput(inspected.value, policy.maxOutputChars);
         return {
           type: 'tool',
           name,
           source: tool.source ?? 'builtin',
           output,
           ...(truncated ? { truncated: true } : {}),
+          ...(inspected.redacted ? { redacted: true } : {}),
         };
       } catch (error) {
         if (parentSignal?.aborted && isCallerAbortError(error, parentSignal)) {
@@ -260,6 +315,14 @@ export class ExecutorService {
       type: 'observe',
       name,
       error: { code: 'INVALID_CAPABILITY_INPUT', message },
+    };
+  }
+
+  private guardrailBlockedError(name: string, message: string): ExecutionResult {
+    return {
+      type: 'observe',
+      name,
+      error: { code: 'GUARDRAIL_BLOCKED', message },
     };
   }
 

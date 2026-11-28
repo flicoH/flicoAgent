@@ -12,10 +12,16 @@ All endpoints below use the existing AI request signature or business session au
 | `GET /agent/runs/:runId/events?after=0` | SSE replay of persisted steps followed by live progress; pass the last received `sequence` as `after` on reconnect |
 | `POST /agent/runs/:runId/cancel` | Cancel a queued, running, or waiting-approval run |
 | `POST /agent/runs/:runId/approval` | Send `{ approvalId, approved }`; authorization requires `approve: true` |
+| `GET /threads?limit=20&offset=0&agent=...` | List thread summaries accessible to the current scope & allowed agents (optional `agent` filter) |
+| `GET /threads/:threadId` | Inspect a thread's message history and incremental summary |
+| `PATCH /threads/:threadId` | Send `{ title }` to rename a thread |
+| `POST /threads/:threadId/clear` | Clear thread messages and summary while keeping metadata and title |
+| `DELETE /threads/:threadId` | Delete a thread and its persisted memory |
+| `GET /quota` | Inspect the current caller's effective rate limits, daily used/remaining tokens and cost |
 | `GET /rag/documents` | List indexed documents and chunk counts for the active knowledge source |
 | `DELETE /rag/documents` | Send `{ docId }` to delete indexed chunks while keeping the original source |
 | `POST /rag/rebuild` | Rebuild the index using the configured source, chunker, and embedding provider |
-| `POST /rag/preview` | Send `{ query, topK? }` to preview retrieval hits and citation markers |
+| `POST /rag/preview` | Send `{ query, topK?, filter? }` to preview retrieval hits, rerank scores, and citations (`filter` intersects server ACL) |
 | `GET /rag/chunk?id=...` | Pass a URL-encoded `citations[].chunkId` to locate the chunk in the active index |
 | `GET /rag/wiki/pages` | List published Wiki topic pages, titles, and section counts |
 | `GET /rag/wiki/page?id=...` | Read a Wiki page's Markdown, related pages, and source evidence per section |
@@ -175,3 +181,156 @@ The report contains total/passed/failed counts, duration, per-turn HTTP status, 
 | `30` | Unable to write JSON report to the target file or stdout. |
 
 Business code can import `parseSuite` and `runSuite` from `@flicoh/agent/eval` and supply an async transport taking `{ agent, input, threadId }` and returning `{ status, body }`.
+
+## Token-Budget Memory, Summarization & Scoped Thread Management
+
+In addition to the `maxTurns` (default `20`) message sliding window, configure `maxContextTokens` and incremental `summarization` under `ai.store.memory` (or `ai.memory`) to keep long-running conversations within token budgets without losing early constraints:
+
+```js
+module.exports = {
+  ai: {
+    store: {
+      memory: {
+        maxTurns: 20,
+        maxContextTokens: 3000,
+        summarization: {
+          enabled: true,
+          model: 'qwen',          // optional; defaults to ai.llm.default
+          triggerTokens: 2400,    // defaults to maxContextTokens or 4000
+          keepRecentMessages: 6,  // verbatim recent messages kept after compaction (min 2)
+          maxSummaryChars: 2000,  // maximum characters per summary
+        },
+      },
+    },
+  },
+};
+```
+
+- **Token-Budget Trimming**: Deducts persisted summary tokens first, keeps recent turns in reverse order, and strips leading orphaned `assistant` messages so context begins cleanly with a `user` turn.
+- **Incremental Summarization & Fallback**: When `summarization.enabled` is `true` and the turn count exceeds `keepRecentMessages` while triggering either `maxTurns` or `triggerTokens`, older messages are merged with any existing summary via `LangChainPlannerService.chat` (aligned to turn boundaries). If the summarizer fails, the runtime degrades cleanly to standard sliding-window truncation without failing the primary run.
+- **Scoped Thread Management APIs**: `GET /api/ai/threads` (with optional `?agent=`), `GET /api/ai/threads/:threadId`, `PATCH /api/ai/threads/:threadId`, `POST /api/ai/threads/:threadId/clear`, and `DELETE /api/ai/threads/:threadId` enforce both `scope` and `access.agents` isolation (returning `404` for unauthorized access) and serialize writes with per-thread `runTurn` locks across File, MySQL, and Redis `MemoryStore` drivers.
+
+## Structure-Aware RAG Chunking, Reranker & Metadata ACL Filtering
+
+Extend RAG and Hybrid Wiki retrieval with **Markdown structure-aware chunking + YAML frontmatter metadata**, **pluggable rerankers**, and **pre-TopK metadata/ACL filtering**:
+
+```js
+module.exports = {
+  ai: {
+    rag: {
+      mode: 'hybrid',
+      topK: 5,
+      chunk: {
+        strategy: 'markdown',    // 'fixed' (default) or 'markdown' (heading/paragraph/code/table-aware)
+        size: 600,
+        overlap: 80,
+        prependHeading: false,   // false preserves exact [start, end) offsets; headingPath is stored in meta
+      },
+      rerank: {
+        enabled: true,
+        provider: 'http',        // 'http' (Cohere/Jina/SiliconFlow/TEI/DashScope /rerank) or 'lexical'
+        url: process.env.RERANK_URL,
+        apiKey: process.env.RERANK_API_KEY,
+        model: 'bge-reranker-v2-m3',
+        candidateTopK: 15,
+        minScore: 0.25,
+        fallbackOnError: true,
+      },
+      acl: {
+        enforceScope: true,
+        scopeField: 'scope',
+        publicScopeValue: 'public',
+        denyUnscoped: true,
+      },
+    },
+  },
+};
+```
+
+- **Markdown Chunking & Frontmatter**: Documents may declare `scope`, `tenant`, `department`, `tags`, `effectiveFrom`, `effectiveTo`, and custom attributes in leading `--- ... ---` frontmatter. `strategy: 'markdown'` skips frontmatter, preserves fenced code blocks and pipe tables, attaches `meta.headingPath` / `meta.heading` / `meta.sectionLevel`, and keeps exact UTF-16 `[start, end)` offsets. Compiled Wiki sections automatically inherit source document ACL metadata.
+- **Pluggable Rerankers**: Supports built-in zero-dependency `lexical` (multilingual BM25 + vector fusion), standard `http` `/rerank` endpoints, and custom `use` providers, with `minScore` thresholds and graceful fallback on error (`fallbackOnError: true`).
+- **Pre-TopK ACL Enforcement**: File, MySQL, and Qdrant vector stores apply filters before TopK truncation. Global `ai.rag.acl`, caller `AgentRunAccess.ragFilter`, `AgentDefinition.ragFilter`, and `POST /api/ai/rag/preview`'s optional `filter` are combined via strict logical AND intersection so external inputs can never widen server-enforced ACLs. Unauthorized `GET /api/ai/rag/chunk` lookups return `404`, and Wiki endpoints + built-in `retrieve` tool calls (including delegated child runs) enforce the same ACL scope.
+
+## Output & Tool Guardrails, PII Redaction, Cost Accounting & Tenant Quotas
+
+Extend input guardrails and token accounting with **full-lifecycle guardrails (input/tool input/tool output/model output)**, **PII auto-redaction**, **automatic model cost estimation**, and **per-tenant/key/agent QPS/RPM & daily token/cost quotas**:
+
+```js
+module.exports = {
+  ai: {
+    guardrail: {
+      output: {
+        blockedKeywords: ['INTERNAL_SECRET'],
+        action: 'block', // 'block' or 'redact'
+        fallbackMessage: 'Response blocked by safety policy.',
+      },
+      toolOutput: {
+        blockedPatterns: ['SECRET_[A-Z0-9]+'],
+        action: 'redact',
+      },
+      pii: {
+        enabled: true,
+        mode: 'mask', // 'mask' or 'tag'
+        types: ['phone', 'idCard', 'email', 'bankCard', 'secret'],
+        scopes: ['output', 'toolOutput'],
+      },
+    },
+    llm: {
+      default: 'primary',
+      models: {
+        primary: {
+          provider: 'openai-compatible',
+          baseURL: process.env.LLM_BASE_URL,
+          model: 'gpt-4o-mini',
+          apiKey: process.env.LLM_API_KEY,
+          pricing: { inputPerMillion: 0.15, outputPerMillion: 0.6, currency: 'USD' },
+        },
+      },
+    },
+    quota: {
+      enabled: true,
+      default: { qps: 10, rpm: 300, dailyTokens: 500_000, dailyCost: 5 },
+      scopes: { vip: { qps: 30, dailyTokens: 2_000_000 } },
+      agents: { heavyAnalyst: { qps: 5 } },
+      store: { driver: 'memory' }, // or driver: 'redis' with RedisLikeClient
+    },
+  },
+};
+```
+
+- **Full-Lifecycle Guardrails & Safe Streaming**: Tool outputs are inspected/redacted before entering LLM context or Trace (`GUARDRAIL_BLOCKED` on block, `redacted: true` on mask/redact). When output guardrails or output PII redaction are active, SSE streaming endpoints buffer output until inspection completes so raw sensitive tokens never leak prematurely.
+- **Model Cost Accounting**: Configure per-model `pricing` (`inputPerMillion`/`outputPerMillion` or `inputPer1k`/`outputPer1k` + `currency`) to automatically compute per-step costs (including across fallback model switches) and expose `cost` on `RunResult`, `TraceRun`, `GET /api/ai/trace/:runId/usage`, and `POST /api/ai/chat`.
+- **Rate Limits & Daily Quotas**: `QuotaGuard` runs after `ApiSignGuard`, enforcing daily token/cost budgets and QPS/RPM windows across `default`, `scopes`, `keys`, `access.quota`, and `agents` (backed by in-memory or Redis counters). Exceeding limits returns HTTP `429` (`RATE_LIMIT_EXCEEDED` with `Retry-After` header, or `QUOTA_EXCEEDED` with UTC `resetAt`). Callers can inspect their own limits and remaining balance via `GET /api/ai/quota`.
+
+## Built-in Frontend Agent Studio (`/view/ai-studio`)
+
+The framework includes an out-of-the-box dark-theme Agent Studio web console under `app/pages/ai-studio/`, built on the existing Vue 3 + Vite 8 + Element Plus + Pinia + Vue Router + `markdown-it` + ECharts stack with zero additional npm dependencies.
+
+### Build & Access
+
+Vite automatically discovers `app/pages/ai-studio/entry.ai-studio.js` and outputs `app/public/dist/entry.ai-studio.tpl` during `frontendBuild`:
+
+```js
+const { frontendBuild, serverStart } = require('@flicoh/agent');
+
+// Build production frontend bundles (including ai-studio)
+await frontendBuild('production');
+// Start server and open http://localhost:8080/view/ai-studio
+serverStart({ name: 'my-app' });
+```
+
+Use `frontendBuild('local')` for local hot-reload development. Once built, open `/view/ai-studio` (routes: `/view/ai-studio/playground`, `/view/ai-studio/runs`, `/view/ai-studio/rag`, `/view/ai-studio/analytics`).
+
+### Dual-Mode Authentication
+
+An **Auth Settings** drawer in the studio header lets operators switch between two request authentication modes (credentials are stored only in tab-scoped `sessionStorage` and never persisted to `localStorage`):
+
+- **Browser Session Mode (default)**: attaches `s_t` / `s_sign` and same-origin cookies for `ai.access.authorize(request)`.
+- **Service Key HMAC Mode**: signs requests in-browser via WebCrypto `HMAC-SHA256` with `x-agent-key-id`, `x-agent-nonce`, `s_t`, and `s_sign`, matching `ApiSignGuard` for scoped testing, approval workflows, or RAG administration.
+
+### Four Core Modules
+
+1. **Playground**: Agent-filtered persistent thread list (create, rename, clear history, delete), live SSE streaming chat with abort and `delta_reset` support, collapsible step timeline, XSS-safe Markdown (`html: false`) with clickable `[cite:...]` citation drawer lookup, and inline approve/reject controls when a run pauses at `waiting_approval`.
+2. **Runs / Graph / Approval**: Top pending-approval queue, paginated run table with status filters and active-run cancellation, ECharts LangGraph state-graph visualization (`react` / `plan-and-execute` / `reflection`) highlighting visited nodes, and interactive multi-agent delegation tree navigation.
+3. **RAG / Wiki**: Retrieval preview debugger with Metadata ACL filters (`scope`, `department`, `tags`, `docIdPrefix`, `effectiveAt`), indexed document management with delete & full rebuild report, and an in-place LLM Wiki browser with source chunk inspection.
+4. **Analytics**: ECharts dashboards for recent Input/Output token trends, model latency trends, and run status distribution, live `GET /api/ai/quota` progress bars, and a desensitized `GET /api/ai/agent/config` runtime overview.

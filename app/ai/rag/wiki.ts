@@ -107,6 +107,34 @@ function sourceUnits(chunks: IndexedChunk[]): IndexedChunk[][] {
   return units;
 }
 
+const NON_INHERITED_WIKI_META_KEYS = new Set([
+  'docId',
+  'version',
+  'start',
+  'end',
+  'kind',
+  'wiki',
+  'relativePath',
+  'filePath',
+  'root',
+  'source',
+  'collection',
+  'heading',
+  'headingPath',
+  'sectionLevel',
+]);
+
+function inheritedDocumentMeta(unit: IndexedChunk[]): Record<string, unknown> {
+  const base = unit[0]?.meta;
+  if (!base || typeof base !== 'object') return {};
+  const inherited: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (NON_INHERITED_WIKI_META_KEYS.has(key) || value === undefined) continue;
+    inherited[key] = value;
+  }
+  return inherited;
+}
+
 function parseSections(
   output: string, unit: IndexedChunk[], root: string, unitId: string, unitIndex: number,
 ): IndexedChunk[] {
@@ -123,6 +151,7 @@ function parseSections(
   }
   const evidence = new Map(unit.map(chunk => [chunk.id, chunk]));
   const ownerDocId = unit[0].docId;
+  const docAclMeta = inheritedDocumentMeta(unit);
   return parsed.sections.map((draft: Record<string, unknown>, position: number) => {
     if (!draft || typeof draft.pageId !== 'string' || !slug.test(draft.pageId)) throw new Error('Invalid Wiki page ID');
     const pageId = draft.pageId;
@@ -140,7 +169,7 @@ function parseSections(
       pageId, title, heading, links, declaredLinks: links, sources, ownerDocId, unitId, unitIndex, position,
     };
     const id = digest([root, unitId, position, pageId, title, heading, text, chunkIds]);
-    return { id, docId: 'wiki:' + pageId, text, meta: { kind: 'wiki', version: id, wiki } };
+    return { id, docId: 'wiki:' + pageId, text, meta: { ...docAclMeta, kind: 'wiki', version: id, wiki } };
   });
 }
 

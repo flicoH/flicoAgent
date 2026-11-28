@@ -1,6 +1,12 @@
 import { resolve } from 'node:path';
 import { ConfigService } from '../../../config/config.service';
-import { RagOptions } from '../rag.interface';
+import type {
+  ChunkStrategy,
+  RagAclOptions,
+  RagOptions,
+  RagRerankOptions,
+  RagRerankProviderType,
+} from '../rag.interface';
 
 /**
  * 根配置结构映射
@@ -32,18 +38,50 @@ export const DEFAULT_RAG_OPTIONS = {
     name: 'retrieve',
     description: '从私有知识库检索片段。使用片段时，在答案正文原样插入该片段的 citation 标记。',
   },
-} satisfies Required<Omit<RagOptions, 'chunker' | 'wiki' | 'source' | 'fixtures'>>;
+} satisfies Required<Omit<RagOptions, 'chunker' | 'wiki' | 'source' | 'fixtures' | 'rerank' | 'acl'>>;
+
+export interface ResolvedRagRerankOptions {
+  enabled: boolean;
+  provider: RagRerankProviderType;
+  url?: string;
+  apiKey?: string;
+  model?: string;
+  headers?: Record<string, string>;
+  candidateTopK?: number;
+  minScore?: number;
+  timeoutMs: number;
+  fallbackOnError: boolean;
+  use?: RagRerankOptions['use'];
+}
+
+export interface ResolvedRagAclOptions {
+  enforceScope: boolean;
+  scopeField: string;
+  publicScopeValue?: string;
+  denyUnscoped: boolean;
+}
+
+export interface ResolvedRagOptions {
+  mode: 'rag' | 'wiki' | 'hybrid';
+  wiki?: RagOptions['wiki'];
+  source?: RagOptions['source'];
+  fixtures?: RagOptions['fixtures'];
+  chunk: {
+    size: number;
+    overlap: number;
+    strategy?: ChunkStrategy;
+    prependHeading?: boolean;
+    respectCodeBlocks?: boolean;
+  };
+  topK: number;
+  tool: { name: string; description: string };
+  chunker?: RagOptions['chunker'];
+  rerank: ResolvedRagRerankOptions;
+  acl: ResolvedRagAclOptions;
+}
 
 /**
  * 解析待灌库的本地知识库知识目录绝对路径
- *
- * 【解析优先级纪律】
- * 1. 优先读取 `ai.store.vector.fixturesPath`（与 trace 同级配置纪律）；
- * 2. 缺省再读取 `ai.rag.fixtures.path`；
- * 3. 最后回退到 demo 相对路径 `data/fixtures`。
- *
- * @param config 全局配置服务
- * @returns 知识库文档目录绝对路径
  */
 export function resolveRagFixturesPath(config: ConfigService): string {
   const ai = config.get<AiConfig>('ai');
@@ -66,23 +104,62 @@ export function resolveRagFixturesPath(config: ConfigService): string {
   return resolve(process.cwd(), 'data/fixtures');
 }
 
-/**
- * 解析并与框架默认值深合并得到生效的 RAG 运行配置
- *
- * @param config 全局配置服务
- * @returns 合并后的完备 RagOptions
- */
-export interface ResolvedRagOptions {
-  mode: 'rag' | 'wiki' | 'hybrid';
-  wiki?: RagOptions['wiki'];
-  source?: RagOptions['source'];
-  fixtures?: RagOptions['fixtures'];
-  chunk: { size: number; overlap: number };
-  topK: number;
-  tool: { name: string; description: string };
-  chunker?: RagOptions['chunker'];
+function resolveRerankOptions(raw?: RagRerankOptions): ResolvedRagRerankOptions {
+  const enabled = raw?.enabled === true || Boolean(raw?.use);
+  const provider: RagRerankProviderType = raw?.provider === 'http'
+    ? 'http'
+    : raw?.provider === 'lexical'
+      ? 'lexical'
+      : (typeof raw?.url === 'string' && raw.url.trim() ? 'http' : 'lexical');
+
+  if (raw?.provider !== undefined && raw.provider !== 'http' && raw.provider !== 'lexical') {
+    throw new Error('Invalid ai.rag.rerank.provider');
+  }
+
+  const candidateTopK = typeof raw?.candidateTopK === 'number' && Number.isSafeInteger(raw.candidateTopK) && raw.candidateTopK >= 1
+    ? raw.candidateTopK
+    : undefined;
+  const minScore = typeof raw?.minScore === 'number' && Number.isFinite(raw.minScore)
+    ? raw.minScore
+    : undefined;
+  const timeoutMs = typeof raw?.timeoutMs === 'number' && Number.isSafeInteger(raw.timeoutMs) && raw.timeoutMs > 0
+    ? raw.timeoutMs
+    : 10_000;
+
+  return {
+    enabled,
+    provider,
+    ...(typeof raw?.url === 'string' && raw.url.trim() ? { url: raw.url.trim() } : {}),
+    ...(typeof raw?.apiKey === 'string' && raw.apiKey.trim() ? { apiKey: raw.apiKey.trim() } : {}),
+    ...(typeof raw?.model === 'string' && raw.model.trim() ? { model: raw.model.trim() } : {}),
+    ...(raw?.headers && typeof raw.headers === 'object' && !Array.isArray(raw.headers) ? { headers: raw.headers } : {}),
+    ...(candidateTopK !== undefined ? { candidateTopK } : {}),
+    ...(minScore !== undefined ? { minScore } : {}),
+    timeoutMs,
+    fallbackOnError: raw?.fallbackOnError !== false,
+    ...(raw?.use ? { use: raw.use } : {}),
+  };
 }
 
+function resolveAclOptions(raw?: RagAclOptions): ResolvedRagAclOptions {
+  const scopeField = typeof raw?.scopeField === 'string' && /^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$/.test(raw.scopeField.trim())
+    ? raw.scopeField.trim()
+    : 'scope';
+  const publicScopeValue = typeof raw?.publicScopeValue === 'string' && raw.publicScopeValue.trim()
+    ? raw.publicScopeValue.trim()
+    : undefined;
+
+  return {
+    enforceScope: raw?.enforceScope === true,
+    scopeField,
+    ...(publicScopeValue ? { publicScopeValue } : {}),
+    denyUnscoped: raw?.denyUnscoped !== false,
+  };
+}
+
+/**
+ * 解析并与框架默认值深合并得到生效的 RAG 运行配置
+ */
 export function resolveRagOptions(
   config: ConfigService,
 ): ResolvedRagOptions {
@@ -92,6 +169,12 @@ export function resolveRagOptions(
 
   const mode = raw.mode ?? DEFAULT_RAG_OPTIONS.mode;
   if (mode !== 'rag' && mode !== 'wiki' && mode !== 'hybrid') throw new Error('Invalid ai.rag.mode');
+
+  const strategy = raw.chunk?.strategy;
+  if (strategy !== undefined && strategy !== 'fixed' && strategy !== 'markdown') {
+    throw new Error('Invalid ai.rag.chunk.strategy');
+  }
+
   return {
     mode,
     wiki: raw.wiki,
@@ -100,6 +183,9 @@ export function resolveRagOptions(
     chunk: {
       size: raw.chunk?.size ?? DEFAULT_RAG_OPTIONS.chunk.size,
       overlap: raw.chunk?.overlap ?? DEFAULT_RAG_OPTIONS.chunk.overlap,
+      ...(strategy !== undefined ? { strategy } : {}),
+      ...(raw.chunk?.prependHeading !== undefined ? { prependHeading: raw.chunk.prependHeading === true } : {}),
+      ...(raw.chunk?.respectCodeBlocks !== undefined ? { respectCodeBlocks: raw.chunk.respectCodeBlocks !== false } : {}),
     },
     topK: raw.topK ?? DEFAULT_RAG_OPTIONS.topK,
     tool: {
@@ -107,5 +193,7 @@ export function resolveRagOptions(
       description: raw.tool?.description ?? DEFAULT_RAG_OPTIONS.tool.description,
     },
     chunker: raw.chunker,
+    rerank: resolveRerankOptions(raw.rerank),
+    acl: resolveAclOptions(raw.acl),
   };
 }

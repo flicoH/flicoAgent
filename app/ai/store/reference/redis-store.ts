@@ -15,6 +15,9 @@ export interface RedisLikeClient {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ...args: unknown[]): Promise<unknown>;
   del(...keys: string[]): Promise<unknown>;
+  incr?(key: string): Promise<number>;
+  incrby?(key: string, increment: number): Promise<number>;
+  incrbyfloat?(key: string, increment: number | string): Promise<string | number>;
   eval?(script: string, numKeys: number, ...args: string[]): Promise<unknown>;
   zadd?(key: string, score: number, member: string): Promise<unknown>;
   zrevrange?(key: string, start: number, stop: number): Promise<string[]>;
@@ -170,16 +173,33 @@ export class RedisMemoryStore implements MemoryStore {
     if (limit === 0) return [];
 
     const idxKey = this.indexKey(query.scope);
-    const scanLimit = Math.max(200, (offset + limit) * 3);
-    const ids = await this.client.zrevrange(idxKey, 0, scanLimit - 1);
-
+    const targetCount = offset + limit;
+    const batchSize = Math.max(200, targetCount * 3);
     const matched: ThreadCheckpoint[] = [];
-    for (const id of ids) {
-      const checkpoint = await this.load(id);
-      if (!checkpoint) continue;
-      if (checkpoint.scope !== query.scope) continue;
-      matched.push(checkpoint);
-      if (matched.length >= offset + limit) break;
+    const staleIds: string[] = [];
+
+    let cursor = 0;
+    while (matched.length < targetCount) {
+      const ids = await this.client.zrevrange(idxKey, cursor, cursor + batchSize - 1);
+      if (!ids.length) break;
+      for (const id of ids) {
+        const checkpoint = await this.load(id);
+        if (!checkpoint) {
+          staleIds.push(id);
+          continue;
+        }
+        if (checkpoint.scope !== query.scope) continue;
+        if (query.agent !== undefined && checkpoint.agent !== query.agent) continue;
+        if (query.agents && checkpoint.agent && !query.agents.includes(checkpoint.agent)) continue;
+        matched.push(checkpoint);
+        if (matched.length >= targetCount) break;
+      }
+      if (ids.length < batchSize) break;
+      cursor += ids.length;
+    }
+
+    if (staleIds.length && typeof this.client.zrem === 'function') {
+      await this.client.zrem(idxKey, ...staleIds).catch(() => undefined);
     }
     return matched.slice(offset, offset + limit);
   }

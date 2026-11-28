@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { matchesRagFilters } from '../../rag/internal/metadata-filter';
+import type { RagFilter } from '../../rag/rag.interface';
 import { knowledgeKind, wikiOwner } from '../store.interface';
 import type { IndexedChunk, IndexedDocument, KnowledgeKind, VectorQueryResult, VectorRecord, VectorStore } from '../store.interface';
 import { rankVectors } from '../vector-similarity';
@@ -146,20 +148,35 @@ export class FileVectorStore implements VectorStore {
   /**
    * 对内存中全部记录计算余弦相似度并降序返回。非空索引下 topK 小于 1 时仍返回一条。
    */
-  async query(embedding: number[], topK: number, root?: string, kind: KnowledgeKind = 'rag'): Promise<VectorQueryResult[]> {
+  async query(
+    embedding: number[],
+    topK: number,
+    root?: string,
+    kind: KnowledgeKind = 'rag',
+    filter?: RagFilter | readonly RagFilter[],
+  ): Promise<VectorQueryResult[]> {
     await this.ensureLoaded();
 
     const records = [...this.memoryRecords.values()].filter(record =>
-      knowledgeKind(record) === kind && (root === undefined || belongsToDirectory(record, root)));
+      knowledgeKind(record) === kind
+      && (root === undefined || belongsToDirectory(record, root))
+      && matchesRagFilters(record, filter));
     return rankVectors(records, embedding, topK, root !== undefined);
   }
 
-  async queryHybrid(embedding: number[], topK: number, root: string) {
+  async queryHybrid(
+    embedding: number[],
+    topK: number,
+    root: string,
+    filter?: RagFilter | readonly RagFilter[],
+  ) {
     await this.ensureLoaded();
     const raw: VectorRecord[] = [];
     const wiki: VectorRecord[] = [];
     for (const record of this.memoryRecords.values()) {
-      if (belongsToDirectory(record, root)) (knowledgeKind(record) === 'wiki' ? wiki : raw).push(record);
+      if (belongsToDirectory(record, root) && matchesRagFilters(record, filter)) {
+        (knowledgeKind(record) === 'wiki' ? wiki : raw).push(record);
+      }
     }
     return { rag: rankVectors(raw, embedding, topK, true), wiki: rankVectors(wiki, embedding, topK, true) };
   }

@@ -1,3 +1,6 @@
+import type { QuotaLimits } from '../../config/bootstrap-options';
+import type { ChunkStrategy, RagFilter, RagRerankProviderType } from '../rag/rag.interface';
+
 /**
  * 规划动作：调用能力 (InvokePlanAction)
  * 表示模型规划出在当前轮次需要执行某个已注册的 Skill 或 Tool
@@ -55,6 +58,8 @@ export interface ExecutionResult {
   output?: unknown;
   /** 输出超出 maxOutputChars 上限时标注为 true */
   truncated?: boolean;
+  /** 输出被安全护栏或 PII 脱敏引擎打码时标注为 true */
+  redacted?: boolean;
   /** 结构化错误信息（不向循环外抛出异常，而是让下一轮模型感知并自愈） */
   error?: {
     code: string;
@@ -139,6 +144,7 @@ export interface RunSummary {
   createdAt: string;
   updatedAt: string;
   usage?: TokenUsage;
+  cost?: CostEstimate;
   modelDurationMs?: number;
   failure?: RunFailure;
   approval?: PendingApproval;
@@ -170,6 +176,7 @@ export interface RunContinuation {
     allowedAgents?: string[];
   };
   ancestry?: string[];
+  ragFilter?: RagFilter;
 }
 
 /** 模型供应商报告的单轮用量，或同一次运行中已上报用量的合计。 */
@@ -180,6 +187,36 @@ export interface TokenUsage {
   outputTokens: number;
   /** 供应商报告的总 token，汇总时按轮累加。 */
   totalTokens: number;
+}
+
+/** 依据模型单价折算的费用明细。 */
+export interface CostEstimate {
+  /** 输入 token 折算费用 */
+  inputCost: number;
+  /** 输出 token 折算费用 */
+  outputCost: number;
+  /** 本次运行/调用折算总费用 */
+  totalCost: number;
+  /** 货币单位（如 'USD' / 'CNY'） */
+  currency: string;
+}
+
+/** 当前调用方的限流与当日配额使用状态 */
+export interface QuotaStatusResponse {
+  enabled: boolean;
+  subject: string;
+  day: string;
+  resetAt: string;
+  limits: QuotaLimits;
+  used: {
+    tokens: number;
+    cost: number;
+    requests: number;
+  };
+  remaining: {
+    tokens?: number;
+    cost?: number;
+  };
 }
 
 export interface Citation {
@@ -219,6 +256,8 @@ export interface Step {
   output?: unknown;
   /** 输出是否因超过 maxOutputChars 上限而被截断 */
   truncated?: boolean;
+  /** 输出是否经过护栏或 PII 脱敏打码 */
+  redacted?: boolean;
   /** 结构化错误信息 */
   error?: {
     code: string;
@@ -247,6 +286,8 @@ export interface RunResult {
   citations?: Citation[];
   /** 本次运行已记录的模型用量汇总 */
   usage?: TokenUsage;
+  /** 依据已配置模型单价折算的费用明细 */
+  cost?: CostEstimate;
   /** 本次运行的唯一 ID */
   runId: string;
   /** Agent 产出的最终文本结论 */
@@ -262,11 +303,17 @@ export interface RunResult {
 /** 由业务鉴权层提供的运行访问范围。 */
 export interface AgentRunAccess {
   scope?: string;
+  /** 签名鉴权命中的调用方 keyId（用于按 keyId 维度的限流与配额隔离） */
+  keyId?: string;
   agents?: readonly string[];
   skills?: readonly string[];
   ragRead?: boolean;
   ingest?: boolean;
   approve?: boolean;
+  /** 调用方强制 RAG 元数据/ACL 过滤条件（服务端强制叠加，不可被请求参数放宽） */
+  ragFilter?: RagFilter;
+  /** 调用方专属限流与日配额覆盖 */
+  quota?: QuotaLimits;
 }
 
 /** 持久化存储的完整运行链路。 */
@@ -372,6 +419,8 @@ export type LlmMessage = LlmTextMessage | LlmAssistantMessage | LlmToolMessage;
 export interface LlmChatResult {
   /** 由模型供应商返回的实际 token 用量 */
   usage?: TokenUsage;
+  /** 依据模型单价折算的费用明细 */
+  cost?: CostEstimate;
   /** 简化、纯净的最终文本输出 */
   output: string;
   /** 原始 assistant 消息（含 tool_calls 等元数据），用于回放与多轮会话状态维护 */
@@ -491,6 +540,7 @@ export interface AgentConfigResponse {
     default: string | null;
     models: string[];
     fallbacks?: string[];
+    pricingModels?: string[];
     circuitBreaker?: {
       enabled: boolean;
       failureThreshold: number;
@@ -508,6 +558,8 @@ export interface AgentConfigResponse {
     chunk: {
       size: number;
       overlap: number;
+      strategy?: ChunkStrategy;
+      prependHeading?: boolean;
     };
     tool: {
       name: string;
@@ -525,6 +577,20 @@ export interface AgentConfigResponse {
       namespace?: string;
       dimensions?: number;
     };
+    rerank?: {
+      enabled: boolean;
+      provider: RagRerankProviderType | 'custom';
+      model?: string;
+      candidateTopK?: number;
+      minScore?: number;
+      fallbackOnError: boolean;
+    };
+    acl?: {
+      enforceScope: boolean;
+      scopeField: string;
+      publicScopeValue?: string;
+      denyUnscoped: boolean;
+    };
   };
   mcp: {
     enabled: boolean;
@@ -532,6 +598,31 @@ export interface AgentConfigResponse {
   };
   guardrail: {
     enabled: boolean;
+    output?: {
+      enabled: boolean;
+      action: 'block' | 'redact';
+    };
+    toolOutput?: {
+      enabled: boolean;
+      action: 'block' | 'redact';
+    };
+    toolInput?: {
+      enabled: boolean;
+    };
+    pii?: {
+      enabled: boolean;
+      mode: 'mask' | 'tag';
+      types: string[];
+      scopes: string[];
+    };
+  };
+  quota?: {
+    enabled: boolean;
+    driver: 'memory' | 'redis';
+    hasDefault: boolean;
+    scopes: string[];
+    keys: string[];
+    agents: string[];
   };
 }
 

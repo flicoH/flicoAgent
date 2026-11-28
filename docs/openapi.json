@@ -6,6 +6,29 @@
     {"signature": [], "timestamp": [], "session": []}
   ],
   "paths": {
+    "/api/ai/quota": {
+      "get": {
+        "summary": "查询当前调用方的限流配置与当日配额用量",
+        "responses": {
+          "200": {
+            "description": "成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {"const": true},
+                    "data": {"$ref": "#/components/schemas/QuotaStatus"}
+                  },
+                  "required": ["success", "data"]
+                }
+              }
+            }
+          },
+          "401": {"description": "未通过 AI 身份验证。"}
+        }
+      }
+    },
     "/api/ai/threads": {
       "get": {
         "summary": "分页查询当前 scope 可访问的会话线程",
@@ -16,7 +39,8 @@
             "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
             "required": false
           },
-          {"name": "offset", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 0}, "required": false}
+          {"name": "offset", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 0}, "required": false},
+          {"name": "agent", "in": "query", "schema": {"type": "string", "minLength": 1, "maxLength": 128}, "required": false}
         ],
         "responses": {
           "200": {
@@ -414,14 +438,18 @@
     "/api/ai/rag/preview": {
       "post": {
         "summary": "预览知识库检索结果",
-        "description": "需要 ragRead 或 ingest 权限。与内置 retrieve 使用同一检索链路。",
+        "description": "需要 ragRead 或 ingest 权限。与内置 retrieve 使用同一检索链路；可选 filter 与服务端强制 ACL 按 AND 交集叠加，不可放宽权限。",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 4096}, "topK": {"type": "integer", "minimum": 1, "maximum": 100}},
+                "properties": {
+                  "query": {"type": "string", "minLength": 1, "maxLength": 4096},
+                  "topK": {"type": "integer", "minimum": 1, "maximum": 100},
+                  "filter": {"$ref": "#/components/schemas/RagFilter"}
+                },
                 "required": ["query"]
               }
             }
@@ -447,7 +475,7 @@
               }
             }
           },
-          "400": {"description": "query 或 topK 参数无效。"},
+          "400": {"description": "query、topK 或 filter 参数无效。"},
           "401": {"description": "未通过 AI 身份验证。"},
           "403": {"description": "调用方缺少此操作所需权限。"}
         }
@@ -1213,7 +1241,12 @@
               "topK": {"type": "integer", "minimum": 1},
               "chunk": {
                 "type": "object",
-                "properties": {"size": {"type": "integer", "minimum": 1}, "overlap": {"type": "integer", "minimum": 0}},
+                "properties": {
+                  "size": {"type": "integer", "minimum": 1},
+                  "overlap": {"type": "integer", "minimum": 0},
+                  "strategy": {"type": "string", "enum": ["fixed", "markdown"]},
+                  "prependHeading": {"type": "boolean"}
+                },
                 "required": ["size", "overlap"]
               },
               "tool": {
@@ -1242,6 +1275,28 @@
                   "dimensions": {"type": "integer", "minimum": 1}
                 },
                 "required": ["driver"]
+              },
+              "rerank": {
+                "type": "object",
+                "properties": {
+                  "enabled": {"type": "boolean"},
+                  "provider": {"type": "string", "enum": ["http", "lexical", "custom"]},
+                  "model": {"type": "string"},
+                  "candidateTopK": {"type": "integer", "minimum": 1},
+                  "minScore": {"type": "number"},
+                  "fallbackOnError": {"type": "boolean"}
+                },
+                "required": ["enabled", "provider", "fallbackOnError"]
+              },
+              "acl": {
+                "type": "object",
+                "properties": {
+                  "enforceScope": {"type": "boolean"},
+                  "scopeField": {"type": "string"},
+                  "publicScopeValue": {"type": "string"},
+                  "denyUnscoped": {"type": "boolean"}
+                },
+                "required": ["enforceScope", "scopeField", "denyUnscoped"]
               }
             },
             "required": ["mode", "topK", "chunk", "tool", "wiki", "source", "vector"]
@@ -1256,11 +1311,109 @@
           },
           "guardrail": {
             "type": "object",
-            "properties": {"enabled": {"type": "boolean"}},
+            "properties": {
+              "enabled": {"type": "boolean"},
+              "output": {
+                "type": "object",
+                "properties": {"enabled": {"type": "boolean"}, "action": {"type": "string", "enum": ["block", "redact"]}},
+                "required": ["enabled", "action"]
+              },
+              "toolOutput": {
+                "type": "object",
+                "properties": {"enabled": {"type": "boolean"}, "action": {"type": "string", "enum": ["block", "redact"]}},
+                "required": ["enabled", "action"]
+              },
+              "toolInput": {
+                "type": "object",
+                "properties": {"enabled": {"type": "boolean"}},
+                "required": ["enabled"]
+              },
+              "pii": {
+                "type": "object",
+                "properties": {
+                  "enabled": {"type": "boolean"},
+                  "mode": {"type": "string", "enum": ["mask", "tag"]},
+                  "types": {"type": "array", "items": {"type": "string"}},
+                  "scopes": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["enabled", "mode", "types", "scopes"]
+              }
+            },
             "required": ["enabled"]
+          },
+          "quota": {
+            "type": "object",
+            "properties": {
+              "enabled": {"type": "boolean"},
+              "driver": {"type": "string", "enum": ["memory", "redis"]},
+              "hasDefault": {"type": "boolean"},
+              "scopes": {"type": "array", "items": {"type": "string"}},
+              "keys": {"type": "array", "items": {"type": "string"}},
+              "agents": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["enabled", "driver", "hasDefault", "scopes", "keys", "agents"]
           }
         },
         "required": ["threadEnabled", "maxIterations", "memory", "llm", "embedding", "rag", "mcp", "guardrail"]
+      },
+      "CostEstimate": {
+        "type": "object",
+        "properties": {
+          "inputCost": {"type": "number", "minimum": 0},
+          "outputCost": {"type": "number", "minimum": 0},
+          "totalCost": {"type": "number", "minimum": 0},
+          "currency": {"type": "string"}
+        },
+        "required": ["inputCost", "outputCost", "totalCost", "currency"]
+      },
+      "QuotaStatus": {
+        "type": "object",
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "subject": {"type": "string"},
+          "day": {"type": "string"},
+          "resetAt": {"type": "string", "format": "date-time"},
+          "limits": {
+            "type": "object",
+            "properties": {
+              "qps": {"type": "integer", "minimum": 1},
+              "rpm": {"type": "integer", "minimum": 1},
+              "dailyTokens": {"type": "integer", "minimum": 1},
+              "dailyCost": {"type": "number", "exclusiveMinimum": 0}
+            }
+          },
+          "used": {
+            "type": "object",
+            "properties": {
+              "tokens": {"type": "integer", "minimum": 0},
+              "cost": {"type": "number", "minimum": 0},
+              "requests": {"type": "integer", "minimum": 0}
+            },
+            "required": ["tokens", "cost", "requests"]
+          },
+          "remaining": {
+            "type": "object",
+            "properties": {
+              "tokens": {"type": "integer", "minimum": 0},
+              "cost": {"type": "number", "minimum": 0}
+            }
+          }
+        },
+        "required": ["enabled", "subject", "day", "resetAt", "limits", "used", "remaining"]
+      },
+      "RagFilter": {
+        "type": "object",
+        "properties": {
+          "docIds": {"type": "array", "items": {"type": "string"}},
+          "docIdPrefix": {"type": "string"},
+          "scope": {"type": "string"},
+          "tenant": {"type": "string"},
+          "department": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+          "tags": {"type": "array", "items": {"type": "string"}},
+          "effectiveAt": {"oneOf": [{"type": "string"}, {"type": "number"}]},
+          "metadata": {"type": "object", "additionalProperties": true}
+        },
+        "additionalProperties": false
       },
       "ThreadSummary": {
         "type": "object",

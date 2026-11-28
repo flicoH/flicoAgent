@@ -328,6 +328,7 @@ function buildExecutionStep(
     input: toolCall.args,
     output: execution.output,
     ...(execution.truncated ? { truncated: true } : {}),
+    ...(execution.redacted ? { redacted: true } : {}),
     ...(execution.childRunId ? { childRunId: execution.childRunId } : {}),
     error: execution.error,
     toolCallId: toolCall.id,

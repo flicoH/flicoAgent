@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { AgentModule } from '../agent/agent.module';
+import { QuotaModule } from '../governance/quota.module';
 import { GuardrailModule } from '../guardrail/guardrail.module';
 import { MemoryModule } from '../memory/memory.module';
 import { SkillModule } from '../skill/skill.module';
@@ -26,6 +27,7 @@ import { LangGraphOrchestratorService } from './langgraph/langgraph-orchestrator
     StoreModule,
     MemoryModule,
     GuardrailModule,
+    QuotaModule,
   ],
   providers: [
     LlmCircuitBreakerService,

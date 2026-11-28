@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AgentModule } from './agent/agent.module';
 import { AiController } from './ai.controller';
+import { QuotaModule } from './governance/quota.module';
 import { GuardrailModule } from './guardrail/guardrail.module';
 import { McpModule } from './mcp/mcp.module';
 import { MemoryModule } from './memory/memory.module';
@@ -50,7 +51,10 @@ import { ToolModule } from './tool/tool.module';
     MemoryModule,
     // 注入安全护栏守卫模块
     GuardrailModule,
+    // 注入租户配额与限流治理模块
+    QuotaModule,
   ],
   controllers: [AiController, RagController],
+  exports: [QuotaModule],
 })
 export class AiModule {}

@@ -30,10 +30,11 @@ module.exports = {
    */
   frontendBuild(env) {
     if (env === 'local') {
-      FEBuildDev()
+      return FEBuildDev();
     } else if (env === 'production') {
-      FEBuildProd()
+      return FEBuildProd();
     }
+    return undefined;
   },
 
   /**

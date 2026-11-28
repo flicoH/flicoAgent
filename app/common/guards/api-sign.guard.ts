@@ -16,7 +16,7 @@ import type { AgentRunAccess } from '../../ai/contracts';
 import { ConfigService } from '../../config/config.service';
 import { DatabaseProvider } from '../../extend/database.provider';
 
-const agentRoute = /^\/api\/ai\/(?:agent\/(?:run(?:\/stream)?|runs(?:\/[^/]+(?:\/(?:events|cancel|approval))?)?)|trace\/[^/]+(?:\/usage)?|chat(?:\/stream)?|skill\/[^/]+\/invoke|threads(?:\/[^/]+(?:\/clear)?)?)\/?$/i;
+const agentRoute = /^\/api\/ai\/(?:agent\/(?:run(?:\/stream)?|runs(?:\/[^/]+(?:\/(?:events|cancel|approval))?)?)|trace\/[^/]+(?:\/usage)?|chat(?:\/stream)?|skill\/[^/]+\/invoke|threads(?:\/[^/]+(?:\/clear)?)?|quota)\/?$/i;
 const ragRoute = /^\/api\/ai\/rag\/(?:documents|rebuild|preview|chunk|wiki\/(?:pages|page))\/?$/i;
 const signingWindowMs = 5 * 60 * 1000;
 const REQUEST_VERIFIED = Symbol('ApiSignGuardVerified');
@@ -148,11 +148,14 @@ export class ApiSignGuard implements CanActivate {
 
     request.agentRunAccess = {
       scope: key.scope || keyId,
+      keyId,
       agents: key.agents,
       ...(key.skills ? { skills: key.skills } : {}),
       ...(key.ragRead === true ? { ragRead: true } : {}),
       ...(key.ingest === true ? { ingest: true } : {}),
       ...(key.approve === true ? { approve: true } : {}),
+      ...(key.ragFilter ? { ragFilter: key.ragFilter } : {}),
+      ...(key.quota ? { quota: key.quota } : {}),
     };
   }
 }

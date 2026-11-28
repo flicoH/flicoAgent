@@ -207,7 +207,11 @@ export class ThreadService {
       };
     }
 
-    const splitAt = messages.length - summarization.keepRecentMessages;
+    let splitAt = messages.length - summarization.keepRecentMessages;
+    // 避免在奇数 keepRecentMessages 下把一组 user/assistant 对话从中截断导致近期窗口以孤立 assistant 开头
+    if (splitAt > 0 && messages[splitAt]?.role === 'assistant' && messages.length - splitAt > 1) {
+      splitAt += 1;
+    }
     const toCompress = messages.slice(0, splitAt);
     const keptRecent = messages.slice(splitAt);
 

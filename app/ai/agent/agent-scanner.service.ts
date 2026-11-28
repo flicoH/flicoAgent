@@ -1,6 +1,7 @@
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, resolve } from 'node:path';
+import { isValidRagFilter } from '../rag/internal/metadata-filter';
 import { isValidOutputSchema } from '../runtime/internal/structured-output';
 import { AgentDefinition, isAgentLoopMode } from './agent.interface';
 
@@ -66,6 +67,7 @@ function isAgentDefinition(value: unknown): value is AgentDefinition {
       || (typeof agent.maxOutputRetries === 'number' && Number.isSafeInteger(agent.maxOutputRetries) && agent.maxOutputRetries >= 0))
     && (agent.toolConcurrency === undefined
       || (typeof agent.toolConcurrency === 'number' && Number.isSafeInteger(agent.toolConcurrency) && agent.toolConcurrency > 0))
+    && (agent.ragFilter === undefined || isValidRagFilter(agent.ragFilter))
     && (agent.mode === undefined || isAgentLoopMode(agent.mode))
     && (agent.maxReflectionRevisions === undefined
       || (Number.isSafeInteger(agent.maxReflectionRevisions) && agent.maxReflectionRevisions >= 0));

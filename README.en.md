@@ -270,7 +270,24 @@ Declare `outputSchema` (JSON Schema) and optional `maxOutputRetries` (default `2
 ### Token-Budget Memory, Summarization & Thread Management APIs
 
 - **Token Budget & Incremental Summarization**: Configure `maxContextTokens` and `summarization: { enabled: true }` under `ai.store.memory` (or `ai.memory`) to trim historical turns by multilingual token budget and incrementally summarize older turns into persistent `summary` state (automatically injected as context on subsequent turns, with graceful fallback on summarizer failure).
-- **Scoped Thread Management APIs**: Exposes `GET /api/ai/threads`, `GET /api/ai/threads/:threadId`, `PATCH /api/ai/threads/:threadId`, `POST /api/ai/threads/:threadId/clear`, and `DELETE /api/ai/threads/:threadId` with strict `scope` isolation across File, MySQL, and Redis `MemoryStore` drivers.
+- **Scoped Thread Management APIs**: Exposes `GET /api/ai/threads`, `GET /api/ai/threads/:threadId`, `PATCH /api/ai/threads/:threadId`, `POST /api/ai/threads/:threadId/clear`, and `DELETE /api/ai/threads/:threadId` with strict `scope` and `access.agents` isolation across File, MySQL, and Redis `MemoryStore` drivers.
+
+### Structure-Aware RAG Chunking, Reranker & Metadata ACL Filtering
+
+- **Markdown Chunking & Frontmatter**: Set `ai.rag.chunk.strategy: 'markdown'` for heading/paragraph-aware chunking that keeps fenced code blocks and pipe tables intact, records `meta.headingPath`, and extracts leading YAML frontmatter metadata (also inherited by compiled Wiki sections).
+- **Pluggable Rerankers**: Configure `ai.rag.rerank` with built-in zero-dependency `lexical` (multilingual BM25 + vector fusion), standard `http` `/rerank` endpoints (Cohere/Jina/TEI/DashScope), or custom `use` providers, with candidate over-fetching, `minScore` thresholds, and graceful fallback on error.
+- **Pre-TopK Metadata ACL Filtering**: Combines global `ai.rag.acl.enforceScope`, caller `AgentRunAccess.ragFilter`, `AgentDefinition.ragFilter`, and `POST /api/ai/rag/preview` `filter` via strict logical AND intersection before TopK across File, MySQL, and Qdrant drivers to prevent cross-tenant recall. See [Structure-Aware RAG Chunking, Reranker & Metadata ACL Filtering](docs/agent-operations.en.md#structure-aware-rag-chunking-reranker--metadata-acl-filtering).
+
+### Output Guardrails, PII Redaction, Cost Accounting & Tenant Quotas
+
+- **Full-Lifecycle Guardrails & PII Auto-Redaction**: Configure `output`, `toolOutput`, `toolInput`, and `pii` under `ai.guardrail` to block or mask sensitive content (phone numbers, national IDs, emails, Luhn-verified bank cards, API keys/tokens/private keys, and custom rules) with automatic SSE output buffering to prevent premature streaming leaks.
+- **Automatic Model Cost Estimation**: Configure `ai.llm.models.<name>.pricing` (or `ai.llm.pricing`) to compute per-step costs across primary/fallback models and expose `cost` in `RunResult`, `TraceRun`, `GET /api/ai/trace/:runId/usage`, and `POST /api/ai/chat`.
+- **Tenant Rate Limits & Daily Quotas**: Configure `ai.quota` (`default`/`scopes`/`keys`/`agents` + Memory/Redis counters) for QPS/RPM rate limits and daily token/cost caps (returning HTTP `429` with `Retry-After`), plus `GET /api/ai/quota` for scoped quota inspection. See [Output & Tool Guardrails, PII Redaction, Cost Accounting & Tenant Quotas](docs/agent-operations.en.md#output--tool-guardrails-pii-redaction-cost-accounting--tenant-quotas).
+
+### Built-in Frontend Agent Studio (`/view/ai-studio`)
+
+- Built on the existing Vue 3 + Vite 8 + Element Plus + Pinia + ECharts stack with zero new dependencies; run `frontendBuild('production')` (or `frontendBuild('local')`) and open `/view/ai-studio`.
+- Includes four ready-to-use views: **Playground** (thread CRUD, SSE streaming chat, collapsible step timeline, XSS-safe `[cite:...]` citation drawer, inline approvals), **Runs / Graph / Approval** (pending approval queue, run history, ECharts state-graph topology & delegation tree), **RAG / Wiki** (retrieval preview with Metadata ACL filters, index rebuild & LLM Wiki browser), and **Analytics** (ECharts token/latency/status charts, live quota bars & desensitized runtime config). See [Built-in Frontend Agent Studio](docs/agent-operations.en.md#built-in-frontend-agent-studio-viewai-studio).
 
 ### Multi-Agent Delegation
 

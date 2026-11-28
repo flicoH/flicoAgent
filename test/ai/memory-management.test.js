@@ -18,6 +18,7 @@ const {
   estimateMessageTokens,
   estimateMessagesTokens,
   estimateTextTokens,
+  isScopedCheckpointKey,
   trimMessagesToTokenBudget,
 } = require('../../dist/ai/memory/internal/token-budget');
 const { ThreadService } = require('../../dist/ai/memory/thread.service');
@@ -296,6 +297,41 @@ describe('E07: Token 预算裁剪、历史摘要压缩与线程管理 API', () =
       assert.equal(degraded.summarizedCount, 2);
       assert.equal(degraded.messages.length, 4);
     });
+
+    it('奇数 keepRecentMessages 自动对齐到 user 开头，isScopedCheckpointKey 安全容错非法百分号编码', async () => {
+      assert.equal(isScopedCheckpointKey('%ZZ-invalid-percent'), false);
+      assert.equal(isScopedCheckpointKey(computeScopedCheckpointId('s1', 't1')), true);
+
+      const cfg = makeMockConfig({
+        'ai.store.memory': {
+          maxTurns: 4,
+          summarization: {
+            enabled: true,
+            triggerTokens: 10,
+            keepRecentMessages: 3, // 奇数，应自动避开孤立 assistant 开头
+            maxSummaryChars: 200,
+          },
+        },
+      });
+      const threadService = new ThreadService(cfg);
+      const checkpoint = {
+        threadId: 't-odd',
+        messages: [
+          { role: 'user', content: 'u1' },
+          { role: 'assistant', content: 'a1' },
+          { role: 'user', content: 'u2' },
+          { role: 'assistant', content: 'a2' },
+          { role: 'user', content: 'u3' },
+          { role: 'assistant', content: 'a3' },
+        ],
+        updatedAt: 1000,
+      };
+      const compressed = await threadService.compressCheckpoint(checkpoint, async () => '合并 u1/a1/u2/a2');
+      assert.equal(compressed.messages[0].role, 'user');
+      assert.equal(compressed.messages[0].content, 'u3');
+      assert.equal(compressed.messages.length, 2);
+      assert.equal(compressed.summarizedCount, 4);
+    });
   });
 
   describe('3. File / MySQL / Redis 三套 MemoryStore 驱动按 scope 分页 list', () => {
@@ -376,6 +412,16 @@ describe('E07: Token 预算裁剪、历史摘要压缩与线程管理 API', () =
 
       const listB = await store.list({ scope: 'sb', offset: 0, limit: 10 });
       assert.deepEqual(listB.map(c => c.publicThreadId), ['t1']);
+
+      // 模拟 TTL 过期（KV 消失但 ZSET 残留），list 应跳过并自动惰性清理过期成员
+      await store.save({ threadId: 'rk-expired', publicThreadId: 't-exp', scope: 'sa', agent: 'ops', messages: [], updatedAt: 999 });
+      const rawKey = [...client.__kvKeys ? [] : []];
+      assert.equal(rawKey.length, 0);
+      await client.del(
+        `flico:memory:e07:thread:${createHash('sha256').update('rk-expired').digest('hex')}`,
+      );
+      const afterExpire = await store.list({ scope: 'sa', offset: 0, limit: 10 });
+      assert.deepEqual(afterExpire.map(c => c.publicThreadId), ['t1']);
     });
   });
 
@@ -481,7 +527,8 @@ describe('E07: Token 预算裁剪、历史摘要压缩与线程管理 API', () =
           },
           access: {
             keys: {
-              tenantA: { secret: secretA, scope: 'tenant-a', agents: ['helper'] },
+              tenantA: { secret: secretA, scope: 'tenant-a', agents: ['helper', 'ops'] },
+              tenantAHelperOnly: { secret: 'e07-secret-a-helper', scope: 'tenant-a', agents: ['helper'] },
               tenantB: { secret: secretB, scope: 'tenant-b', agents: ['helper'] },
             },
           },
@@ -508,8 +555,8 @@ describe('E07: Token 预算裁剪、历史摘要压缩与线程管理 API', () =
 
       try {
         await app.init();
-        app.get(AgentScannerService).get = name => (name === 'helper'
-          ? { name: 'helper', skills: [], tools: [] }
+        app.get(AgentScannerService).get = name => (name === 'helper' || name === 'ops'
+          ? { name, skills: [], tools: [] }
           : undefined);
 
         const reqAs = (keyId, secret, method, path, bodyObj) => {
@@ -596,6 +643,18 @@ describe('E07: Token 预算裁剪、历史摘要压缩与线程管理 API', () =
           keepRecentMessages: 2,
           maxSummaryChars: 500,
         });
+        // 8) access.agents 权限隔离与 ?agent= 过滤
+        assert.equal((await reqAs('tenantA', secretA, 'POST', '/api/ai/agent/run', {
+          agent: 'ops', input: '运维专属线程', threadId: 'ops-thread',
+        })).status, 201);
+        const listOps = await reqAs('tenantA', secretA, 'GET', '/api/ai/threads?agent=ops');
+        assert.equal(listOps.status, 200);
+        assert.deepEqual(JSON.parse(listOps.body).data.items.map(item => item.threadId), ['ops-thread']);
+
+        const helperOnlyList = await reqAs('tenantAHelperOnly', 'e07-secret-a-helper', 'GET', '/api/ai/threads');
+        assert.equal(helperOnlyList.status, 200);
+        assert.ok(!JSON.parse(helperOnlyList.body).data.items.some(item => item.threadId === 'ops-thread'));
+        assert.equal((await reqAs('tenantAHelperOnly', 'e07-secret-a-helper', 'GET', '/api/ai/threads/ops-thread')).status, 404);
       } finally {
         await app.close();
         await rm(fixture, { recursive: true, force: true });

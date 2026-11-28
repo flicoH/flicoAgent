@@ -1,0 +1,35 @@
+import boot from '$elpisPages/boot';
+import AiStudio from './ai-studio.vue';
+
+const routes = [
+  {
+    path: '/view/ai-studio',
+    redirect: '/view/ai-studio/playground',
+  },
+  {
+    path: '/view/ai-studio/playground',
+    name: 'ai-studio-playground',
+    component: () => import('./views/playground-view.vue'),
+  },
+  {
+    path: '/view/ai-studio/runs',
+    name: 'ai-studio-runs',
+    component: () => import('./views/runs-view.vue'),
+  },
+  {
+    path: '/view/ai-studio/rag',
+    name: 'ai-studio-rag',
+    component: () => import('./views/rag-view.vue'),
+  },
+  {
+    path: '/view/ai-studio/analytics',
+    name: 'ai-studio-analytics',
+    component: () => import('./views/analytics-view.vue'),
+  },
+  {
+    path: '/view/ai-studio/:pathMatch(.*)*',
+    redirect: '/view/ai-studio/playground',
+  },
+];
+
+boot(AiStudio, { routes });

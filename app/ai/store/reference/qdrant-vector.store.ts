@@ -1,5 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
+import { matchesRagFilters, normalizeRagFilters } from '../../rag/internal/metadata-filter';
+import type { RagFilter, RagFilterCondition, RagFilterScalar } from '../../rag/rag.interface';
 import type { IndexedChunk, IndexedDocument, KnowledgeKind, VectorQueryResult, VectorRecord, VectorStore } from '../store.interface';
 
 interface Point {
@@ -17,11 +19,114 @@ interface CollectionAlias {
   collection_name: string;
 }
 
-type Condition = Filter | { key: string; match: { value: string } | { any: string[] } };
+type QdrantMatchValue = { value: RagFilterScalar } | { any: RagFilterScalar[] };
+type QdrantRangeValue = { gte?: number; lte?: number; gt?: number; lt?: number };
+type Condition =
+  | Filter
+  | { key: string; match: QdrantMatchValue }
+  | { key: string; range: QdrantRangeValue };
 interface Filter {
   must?: Condition[];
   must_not?: Condition[];
   should?: Condition[];
+}
+
+function toQdrantConditions(filters: readonly RagFilter[]): { must: Condition[]; needsPostFilter: boolean } {
+  const must: Condition[] = [];
+  let needsPostFilter = false;
+
+  for (const filter of filters) {
+    if (filter.docIds?.length) {
+      must.push({ key: 'docId', match: { any: filter.docIds } });
+    }
+    if (filter.docIdPrefix) {
+      needsPostFilter = true;
+    }
+    if (filter.scope !== undefined) {
+      must.push({
+        should: [
+          { key: 'meta.scope', match: { value: filter.scope } },
+          { key: 'meta.tenant', match: { value: filter.scope } },
+        ],
+      });
+      needsPostFilter = true;
+    }
+    if (filter.tenant !== undefined) {
+      must.push({
+        should: [
+          { key: 'meta.tenant', match: { value: filter.tenant } },
+          { key: 'meta.scope', match: { value: filter.tenant } },
+        ],
+      });
+      needsPostFilter = true;
+    }
+    if (filter.department !== undefined) {
+      must.push({
+        key: 'meta.department',
+        match: Array.isArray(filter.department)
+          ? { any: filter.department }
+          : { value: filter.department },
+      });
+    }
+    if (filter.tags?.length) {
+      must.push({ key: 'meta.tags', match: { any: filter.tags } });
+    }
+    if (filter.effectiveAt !== undefined) {
+      needsPostFilter = true;
+    }
+    if (filter.metadata) {
+      for (const [key, cond] of Object.entries(filter.metadata)) {
+        const qdrantKey = `meta.${key}`;
+        if (typeof cond === 'string' || typeof cond === 'number' || typeof cond === 'boolean') {
+          must.push({ key: qdrantKey, match: { value: cond } });
+        } else if (Array.isArray(cond)) {
+          must.push({ key: qdrantKey, match: { any: cond } });
+        } else {
+          const c = cond as RagFilterCondition;
+          if (c.eq !== undefined) {
+            must.push({ key: qdrantKey, match: { value: c.eq } });
+          }
+          if (c.in?.length) {
+            must.push({ key: qdrantKey, match: { any: c.in } });
+          }
+          if (c.containsAll?.length) {
+            for (const item of c.containsAll) {
+              must.push({ key: qdrantKey, match: { value: item } });
+            }
+            needsPostFilter = true;
+          }
+          const range: QdrantRangeValue = {};
+          if (typeof c.gte === 'number') range.gte = c.gte;
+          if (typeof c.lte === 'number') range.lte = c.lte;
+          if (typeof c.gt === 'number') range.gt = c.gt;
+          if (typeof c.lt === 'number') range.lt = c.lt;
+          if (Object.keys(range).length > 0) {
+            must.push({ key: qdrantKey, range });
+          }
+          if (
+            typeof c.gte === 'string'
+            || typeof c.lte === 'string'
+            || typeof c.gt === 'string'
+            || typeof c.lt === 'string'
+          ) {
+            needsPostFilter = true;
+          }
+        }
+      }
+    }
+  }
+
+  return { must, needsPostFilter };
+}
+
+function mergeQdrantFilter(base: Filter | undefined, extraMust: Condition[]): Filter | undefined {
+  if (!extraMust.length) return base;
+  if (!base) return { must: extraMust };
+  return {
+    ...(base.must_not ? { must_not: base.must_not } : {}),
+    ...(base.should ? { should: base.should } : {}),
+    must: [...(base.must ?? []), ...extraMust],
+  };
 }
 
 const wikiCondition: Condition = { key: 'meta.kind', match: { value: 'wiki' } };
@@ -127,32 +232,107 @@ export class QdrantVectorStore implements VectorStore {
     }));
   }
 
-  async query(embedding: number[], topK: number, root?: string, kind: KnowledgeKind = 'rag'): Promise<VectorQueryResult[]> {
+  async query(
+    embedding: number[],
+    topK: number,
+    root?: string,
+    kind: KnowledgeKind = 'rag',
+    filter?: RagFilter | readonly RagFilter[],
+  ): Promise<VectorQueryResult[]> {
     if (!embedding?.length) return [];
     this.checkDimensions(embedding);
     const limit = Math.max(1, topK);
-    const filter = kind === 'wiki' ? wikiFilter : rawFilter;
+    const ragFilters = normalizeRagFilters(filter);
+    const { must: extraMust, needsPostFilter } = toQdrantConditions(ragFilters);
+    const baseFilter = kind === 'wiki' ? wikiFilter : rawFilter;
     const aliases = root === undefined ? (await this.aliases()).map(item => item.alias_name) : [this.alias(root)];
+    const fetchLimit = needsPostFilter ? Math.max(limit * 5, 50) : limit;
     const hits = await Promise.all(aliases.map(alias => this.withWikiIndex(alias, async indexed => {
       if (!indexed && kind === 'wiki') return [];
-      return this.queryPoints(alias, embedding, limit, indexed ? filter : undefined);
+      const kindFilter = indexed ? baseFilter : undefined;
+      return this.queryPointsWithFallback(alias, embedding, fetchLimit, kindFilter, extraMust, ragFilters);
     })));
     return hits.flat().sort((a, b) => b.score - a.score).slice(0, limit);
   }
 
-  async queryHybrid(embedding: number[], topK: number, root: string) {
+  async queryHybrid(
+    embedding: number[],
+    topK: number,
+    root: string,
+    filter?: RagFilter | readonly RagFilter[],
+  ) {
     if (!embedding?.length) return { rag: [], wiki: [] };
     this.checkDimensions(embedding);
     const alias = this.alias(root);
     const limit = Math.max(1, topK);
+    const ragFilters = normalizeRagFilters(filter);
+    const { must: extraMust, needsPostFilter } = toQdrantConditions(ragFilters);
+    const fetchLimit = needsPostFilter ? Math.max(limit * 5, 50) : limit;
+
     return this.withWikiIndex(alias, async indexed => {
-      if (!indexed) return { rag: await this.queryPoints(alias, embedding, limit), wiki: [] };
-      const searches = [rawFilter, wikiFilter].map(filter => ({ query: embedding, limit, filter, with_payload: true }));
-      const [raw, wiki] = await this.request<[PointQueryResult, PointQueryResult]>(
-        'POST', `/collections/${alias}/points/query/batch`, { searches }, [{ points: [] }, { points: [] }],
-      );
-      return { rag: results(raw), wiki: results(wiki) };
+      if (!indexed) {
+        const rag = await this.queryPointsWithFallback(alias, embedding, fetchLimit, undefined, extraMust, ragFilters);
+        return { rag: rag.slice(0, limit), wiki: [] };
+      }
+      const rawCombined = mergeQdrantFilter(rawFilter, extraMust);
+      const wikiCombined = mergeQdrantFilter(wikiFilter, extraMust);
+      try {
+        const searches = [rawCombined, wikiCombined].map(f => ({
+          query: embedding,
+          limit: fetchLimit,
+          filter: f,
+          with_payload: true,
+        }));
+        const [raw, wiki] = await this.request<[PointQueryResult, PointQueryResult]>(
+          'POST', `/collections/${alias}/points/query/batch`, { searches }, [{ points: [] }, { points: [] }],
+        );
+        return {
+          rag: results(raw).filter(hit => matchesRagFilters(hit, ragFilters)).slice(0, limit),
+          wiki: results(wiki).filter(hit => matchesRagFilters(hit, ragFilters)).slice(0, limit),
+        };
+      } catch (error) {
+        if (!extraMust.length || !(error instanceof QdrantRequestError) || error.status !== 400) {
+          throw error;
+        }
+        // 严格索引模式缺少自定义字段索引时，回退到仅下推 kind 过滤并在应用层精确过滤
+        const fallbackLimit = Math.max(limit * 5, 50);
+        const searches = [rawFilter, wikiFilter].map(f => ({
+          query: embedding,
+          limit: fallbackLimit,
+          filter: f,
+          with_payload: true,
+        }));
+        const [raw, wiki] = await this.request<[PointQueryResult, PointQueryResult]>(
+          'POST', `/collections/${alias}/points/query/batch`, { searches }, [{ points: [] }, { points: [] }],
+        );
+        return {
+          rag: results(raw).filter(hit => matchesRagFilters(hit, ragFilters)).slice(0, limit),
+          wiki: results(wiki).filter(hit => matchesRagFilters(hit, ragFilters)).slice(0, limit),
+        };
+      }
     });
+  }
+
+  private async queryPointsWithFallback(
+    alias: string,
+    embedding: number[],
+    fetchLimit: number,
+    baseFilter: Filter | undefined,
+    extraMust: Condition[],
+    ragFilters: readonly RagFilter[],
+  ): Promise<VectorQueryResult[]> {
+    const combined = mergeQdrantFilter(baseFilter, extraMust);
+    try {
+      const points = await this.queryPoints(alias, embedding, fetchLimit, combined);
+      return ragFilters.length ? points.filter(hit => matchesRagFilters(hit, ragFilters)) : points;
+    } catch (error) {
+      if (!extraMust.length || !(error instanceof QdrantRequestError) || error.status !== 400) {
+        throw error;
+      }
+      const fallbackLimit = Math.max(fetchLimit, 50);
+      const points = await this.queryPoints(alias, embedding, fallbackLimit, baseFilter);
+      return points.filter(hit => matchesRagFilters(hit, ragFilters));
+    }
   }
 
   private async queryPoints(alias: string, embedding: number[], limit: number, filter?: Filter): Promise<VectorQueryResult[]> {
@@ -181,7 +361,7 @@ export class QdrantVectorStore implements VectorStore {
     const points = records.map(record => this.point(record));
     try {
       await this.request('PUT', `/collections/${staging}`, { vectors: { size: this.dimensions, distance: 'Cosine' } });
-      for (const field of ['docId', 'meta.kind', 'meta.wiki.ownerDocId']) {
+      for (const field of ['docId', 'meta.kind', 'meta.wiki.ownerDocId', 'meta.scope', 'meta.tenant', 'meta.department', 'meta.tags']) {
         await this.request('PUT', `/collections/${staging}/index?wait=true`, { field_name: field, field_schema: 'keyword' });
       }
       if (previous && retain.size) {

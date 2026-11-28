@@ -1,5 +1,7 @@
 import type Knex from 'knex';
 import { createHash } from 'node:crypto';
+import { matchesRagFilters } from '../../rag/internal/metadata-filter';
+import type { RagFilter } from '../../rag/rag.interface';
 import { knowledgeKind } from '../store.interface';
 import type { IndexedChunk, IndexedDocument, KnowledgeKind, VectorQueryResult, VectorRecord, VectorStore } from '../store.interface';
 import { rankVectors } from '../vector-similarity';
@@ -99,21 +101,34 @@ export class MysqlVectorStore implements VectorStore {
     return rows.map(indexedChunk);
   }
 
-  async query(embedding: number[], topK: number, root?: string, kind: KnowledgeKind = 'rag'): Promise<VectorQueryResult[]> {
+  async query(
+    embedding: number[],
+    topK: number,
+    root?: string,
+    kind: KnowledgeKind = 'rag',
+    filter?: RagFilter | readonly RagFilter[],
+  ): Promise<VectorQueryResult[]> {
     if (!embedding?.length) return [];
-    const filter = kind === 'wiki' ? `${kindSql} = 'wiki'` : `${kindSql} <> 'wiki'`;
-    const rows = await this.chunks(this.database, root).whereRaw(filter)
+    const kindFilter = kind === 'wiki' ? `${kindSql} = 'wiki'` : `${kindSql} <> 'wiki'`;
+    const rows = await this.chunks(this.database, root).whereRaw(kindFilter)
       .select('chunk_id', 'doc_id', 'content', 'metadata', 'embedding').orderBy('chunk_key');
-    return rankVectors(rows.map(vectorRecord), embedding, topK, root !== undefined);
+    const candidates = rows.map(vectorRecord).filter(record => matchesRagFilters(record, filter));
+    return rankVectors(candidates, embedding, topK, root !== undefined);
   }
 
-  async queryHybrid(embedding: number[], topK: number, root: string) {
+  async queryHybrid(
+    embedding: number[],
+    topK: number,
+    root: string,
+    filter?: RagFilter | readonly RagFilter[],
+  ) {
     const rows = await this.chunks(this.database, root)
       .select('chunk_id', 'doc_id', 'content', 'metadata', 'embedding').orderBy('chunk_key');
     const raw: VectorRecord[] = [];
     const wiki: VectorRecord[] = [];
     for (const row of rows) {
       const record = vectorRecord(row);
+      if (!matchesRagFilters(record, filter)) continue;
       (knowledgeKind(record) === 'wiki' ? wiki : raw).push(record);
     }
     return { rag: rankVectors(raw, embedding, topK, true), wiki: rankVectors(wiki, embedding, topK, true) };

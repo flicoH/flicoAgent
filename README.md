@@ -271,7 +271,24 @@ export default {
 ### 记忆预算裁剪、自动摘要压缩与线程管理
 
 - **Token 预算与摘要压缩**：在 `ai.store.memory`（或 `ai.memory`）中配置 `maxContextTokens` 与 `summarization: { enabled: true }` 后，框架会在构造上下文时按中英文混合 Token 预算裁剪，并在超长会话时自动将早期对话增量压缩为持久化 `summary`（下轮自动前置注入系统摘要，失败时优雅降级），保留早期约束不丢失。
-- **线程管理 API**：提供 `GET /api/ai/threads`、`GET /api/ai/threads/:threadId`、`PATCH /api/ai/threads/:threadId`、`POST /api/ai/threads/:threadId/clear` 与 `DELETE /api/ai/threads/:threadId`，全部按 `scope` 严格隔离并支持 File / MySQL / Redis 三套存储驱动。详见 [Token 预算裁剪、历史摘要压缩与线程管理](docs/agent-operations.md#token-预算裁剪历史摘要压缩与线程管理)。
+- **线程管理 API**：提供 `GET /api/ai/threads`、`GET /api/ai/threads/:threadId`、`PATCH /api/ai/threads/:threadId`、`POST /api/ai/threads/:threadId/clear` 与 `DELETE /api/ai/threads/:threadId`，全部按 `scope` 与 `access.agents` 严格隔离并支持 File / MySQL / Redis 三套存储驱动。详见 [Token 预算裁剪、历史摘要压缩与线程管理](docs/agent-operations.md#token-预算裁剪历史摘要压缩与线程管理)。
+
+### RAG 结构感知切分、Reranker 与元数据 ACL 过滤
+
+- **Markdown 结构切分与 Frontmatter**：支持 `ai.rag.chunk.strategy: 'markdown'` 按标题/段落切分并保护代码块与表格完整，自动记录 `meta.headingPath` 并提取文档 YAML Frontmatter 元数据（同时透传至 Wiki 章节）。
+- **可插拔 Reranker**：支持配置 `ai.rag.rerank`（内置零依赖中英文 `lexical` 重排、兼容 Cohere/Jina/TEI/DashScope 的 `http` `/rerank` 重排或 `use` 自定义实现），支持粗排扩召回、`minScore` 阈值与故障优雅降级。
+- **前置 TopK 元数据 ACL 过滤**：支持全局 `ai.rag.acl.enforceScope`、调用方 `AgentRunAccess.ragFilter`、`AgentDefinition.ragFilter` 与 `POST /api/ai/rag/preview` 的 `filter` 按逻辑 AND 交集叠加，File / MySQL / Qdrant 三驱动均在 TopK 前过滤，彻底防止跨租户越权召回。详见 [RAG 结构感知切分、Reranker 与元数据 ACL 过滤](docs/agent-operations.md#rag-结构感知切分reranker-与元数据-acl-过滤)。
+
+### 输出护栏、PII 脱敏、自动算费与租户配额限流
+
+- **全链路护栏与 PII 自动脱敏**：支持在 `ai.guardrail` 中配置 `output`、`toolOutput`、`toolInput` 阶段拦截/打码，以及 `pii` 自动脱敏（手机号、身份证、邮箱、Luhn 校验银行卡、API Key/Bearer/私钥与自定义规则）；开启输出护栏/脱敏时 SSE 流式自动缓冲防泄漏。
+- **模型单价自动算费**：配置 `ai.llm.models.<name>.pricing` 后按实际命中的模型自动折算每步费用（兼容主备模型切换），并在 `RunResult.cost`、`Trace`、`/trace/:runId/usage` 与 `/chat` 返回。
+- **租户限流与日预算配额**：通过 `ai.quota`（支持 `default`/`scopes`/`keys`/`agents` 与 Memory/Redis 计数后端）按 QPS/RPM 与日 Token/费用预算拦截超限请求（HTTP `429` + `Retry-After`），并提供 `GET /api/ai/quota` 查询余量。详见 [输出护栏、PII 脱敏、模型算费与租户配额限流](docs/agent-operations.md#输出护栏pii-脱敏模型算费与租户配额限流)。
+
+### 内置前端 Agent Studio 工作台（`/view/ai-studio`）
+
+- 复用现有 Vue 3 + Vite 8 + Element Plus + Pinia + ECharts 技术栈（零新增依赖），执行 `frontendBuild('production')`（或 `frontendBuild('local')`）后即可访问 `/view/ai-studio`。
+- 提供四大开箱即用模块：**Playground**（线程管理、SSE 流式对话、步骤时间线、防 XSS `[cite:...]` 引用溯源与内联审批）、**Runs / Graph / Approval**（待审批队列、运行历史、ECharts 状态图拓扑与委派调用树）、**RAG / Wiki**（带 Metadata ACL 的检索调试、索引重建与 LLM Wiki 浏览）以及 **Analytics**（Token/耗时/状态分布图表、配额进度条与脱敏运行时配置）。详见 [内置前端 Agent Studio 工作台](docs/agent-operations.md#内置前端-agent-studio-工作台viewai-studio)。
 
 ### 多 Agent 委派
 

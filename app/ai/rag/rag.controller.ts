@@ -3,6 +3,8 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { citationChunk, retrievalOutput } from './citations';
+import { normalizeRagFilters, validateRagFilter } from './internal/metadata-filter';
+import type { RagFilter } from './rag.interface';
 import { RagDirectoryNotFound } from './rag-source';
 import { RetrieverService } from './retriever.service';
 
@@ -52,21 +54,38 @@ export class RagController {
   }
 
   @Post('preview')
-  async preview(@Req() request: Request, @Body() body?: { query?: unknown; topK?: unknown }) {
+  async preview(@Req() request: Request, @Body() body?: { query?: unknown; topK?: unknown; filter?: unknown }) {
     checkAccess(request);
     const query = requiredText(body?.query, 'query', 4096).trim();
     const topK = body?.topK;
     if (topK !== undefined && (typeof topK !== 'number' || !Number.isInteger(topK) || topK < 1 || topK > 100)) {
       throw new BadRequestException('Invalid topK');
     }
-    const { hits } = await this.retriever.preview(undefined, query, topK);
+    let userFilter: RagFilter | undefined;
+    if (body?.filter !== undefined) {
+      try {
+        userFilter = validateRagFilter(body.filter);
+      } catch (error) {
+        throw new BadRequestException(error instanceof Error ? error.message : 'Invalid filter');
+      }
+    }
+    const access = request.agentRunAccess;
+    const combinedFilters = normalizeRagFilters([access?.ragFilter, userFilter]);
+    const { hits } = await this.retriever.preview(undefined, query, topK, {
+      scope: access?.scope,
+      ...(combinedFilters.length ? { filter: combinedFilters } : {}),
+    });
     return { success: true as const, data: retrievalOutput(hits) };
   }
 
   @Get('chunk')
   async chunk(@Req() request: Request, @Query('id') id?: unknown) {
     checkAccess(request);
-    const chunk = await this.retriever.loadChunk(undefined, requiredText(id, 'id', 4096));
+    const access = request.agentRunAccess;
+    const chunk = await this.retriever.loadChunk(undefined, requiredText(id, 'id', 4096), {
+      scope: access?.scope,
+      ...(access?.ragFilter ? { filter: access.ragFilter } : {}),
+    });
     if (!chunk) throw new NotFoundException('Indexed chunk not found');
     return { success: true as const, data: citationChunk(chunk) };
   }
@@ -74,13 +93,24 @@ export class RagController {
   @Get('wiki/pages')
   async wikiPages(@Req() request: Request) {
     checkAccess(request);
-    return { success: true as const, data: await this.retriever.listWikiPages() };
+    const access = request.agentRunAccess;
+    return {
+      success: true as const,
+      data: await this.retriever.listWikiPages({
+        scope: access?.scope,
+        ...(access?.ragFilter ? { filter: access.ragFilter } : {}),
+      }),
+    };
   }
 
   @Get('wiki/page')
   async wikiPage(@Req() request: Request, @Query('id') id?: unknown) {
     checkAccess(request);
-    const page = await this.retriever.loadWikiPage(requiredText(id, 'id', 80));
+    const access = request.agentRunAccess;
+    const page = await this.retriever.loadWikiPage(requiredText(id, 'id', 80), {
+      scope: access?.scope,
+      ...(access?.ragFilter ? { filter: access.ragFilter } : {}),
+    });
     if (!page) throw new NotFoundException('Wiki page not found');
     return { success: true as const, data: page };
   }

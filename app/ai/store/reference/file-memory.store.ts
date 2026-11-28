@@ -1,7 +1,21 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { MemoryListQuery, MemoryStore, ThreadCheckpoint } from '../store.interface';
+
+function matchesMemoryQuery(checkpoint: ThreadCheckpoint, query: MemoryListQuery): boolean {
+  if (checkpoint.scope !== query.scope) {
+    return false;
+  }
+  if (query.agent !== undefined && checkpoint.agent !== query.agent) {
+    return false;
+  }
+  if (query.agents && checkpoint.agent && !query.agents.includes(checkpoint.agent)) {
+    return false;
+  }
+  return true;
+}
 
 /**
  * 文件型 Memory 存储唯一实现 (FileMemoryStore)
@@ -38,11 +52,16 @@ export class FileMemoryStore implements MemoryStore {
     }
     await mkdir(this.rootDir, { recursive: true });
     const target = this.filePath(checkpoint.threadId);
-    const temporary = `${target}.tmp`;
+    const temporary = `${target}.${randomUUID()}.tmp`;
 
-    // 采用临时文件写入 + rename 原子替换
-    await writeFile(temporary, JSON.stringify(checkpoint, null, 2), 'utf8');
-    await rename(temporary, target);
+    // 采用独立临时文件写入 + rename 原子替换，失败时清理临时文件
+    try {
+      await writeFile(temporary, JSON.stringify(checkpoint, null, 2), 'utf8');
+      await rename(temporary, target);
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   /**
@@ -97,7 +116,7 @@ export class FileMemoryStore implements MemoryStore {
         if (!checkpoint || typeof checkpoint.threadId !== 'string') {
           continue;
         }
-        if (checkpoint.scope !== query.scope) {
+        if (!matchesMemoryQuery(checkpoint, query)) {
           continue;
         }
         matched.push(checkpoint);

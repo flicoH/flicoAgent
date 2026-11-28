@@ -6,15 +6,34 @@ import { ConfigService } from '../../config/config.service';
 import { VECTOR_STORE } from '../store/store.interface';
 import type { IndexedChunk, IndexedDocument, KnowledgeKind, VectorQueryResult, VectorRecord, VectorStore } from '../store/store.interface';
 import { resolveChunker } from './chunker';
+import { extractDocumentFrontmatter } from './internal/frontmatter';
 import { resolveEmbedder } from './internal/load-embedding-config';
 import { resolveRagFixturesPath, resolveRagOptions } from './internal/load-rag-config';
-import type { Chunk } from './rag.interface';
+import {
+  ACL_DENY_ALL,
+  buildAclFilter,
+  matchesRagFilters,
+  normalizeRagFilters,
+} from './internal/metadata-filter';
+import { applyRerank } from './internal/reranker';
+import type { Chunk, RagFilter } from './rag.interface';
 import { directoryRagSource, RAG_SOURCE, RagDirectoryNotFound } from './rag-source';
 import type { RagSource } from './rag-source';
 import { compileWiki, wikiEmbeddingText, wikiPage, wikiPages } from './wiki';
 
 export interface RetrieveResult {
   hits: VectorQueryResult[];
+}
+
+export interface RetrieveOptions {
+  /** 附加过滤条件或过滤条件数组（与服务端 ACL 策略按 AND 交集叠加） */
+  filter?: RagFilter | readonly (RagFilter | undefined | null)[];
+  /** 调用方隔离作用域（用于 ai.rag.acl.enforceScope 强制过滤） */
+  scope?: string;
+  /** 是否应用全局 ai.rag.acl 策略，默认 true */
+  enforceAcl?: boolean;
+  /** 可选取消信号（透传至外部 HTTP Reranker） */
+  signal?: AbortSignal;
 }
 
 export interface RagRebuildResult {
@@ -85,38 +104,118 @@ export class RetrieverService {
     });
   }
 
-  loadChunk(dir: string | undefined, id: string): Promise<IndexedChunk | null> {
+  async loadChunk(dir: string | undefined, id: string, options?: RetrieveOptions): Promise<IndexedChunk | null> {
     if (!this.vectorStore.loadChunk) throw new Error('VectorStore does not support loading chunks');
-    return this.vectorStore.loadChunk(this.sourceKey(dir), id);
+    const resolved = this.resolveEffectiveFilters(options);
+    if (resolved === ACL_DENY_ALL) return null;
+    const chunk = await this.vectorStore.loadChunk(this.sourceKey(dir), id);
+    if (!chunk) return null;
+    if (resolved.length > 0 && !matchesRagFilters(chunk, resolved)) {
+      return null;
+    }
+    return chunk;
   }
 
-  async listWikiPages() {
-    return wikiPages(await this.vectorStore.wikiChunks?.(this.source.key) ?? []);
+  async listWikiPages(options?: RetrieveOptions) {
+    const resolved = this.resolveEffectiveFilters(options);
+    if (resolved === ACL_DENY_ALL) return [];
+    const chunks = await this.vectorStore.wikiChunks?.(this.source.key) ?? [];
+    const visible = resolved.length > 0 ? chunks.filter(chunk => matchesRagFilters(chunk, resolved)) : chunks;
+    return wikiPages(visible);
   }
 
-  async loadWikiPage(id: string) {
-    return wikiPage(await this.vectorStore.wikiChunks?.(this.source.key) ?? [], id);
+  async loadWikiPage(id: string, options?: RetrieveOptions) {
+    const resolved = this.resolveEffectiveFilters(options);
+    if (resolved === ACL_DENY_ALL) return null;
+    const chunks = await this.vectorStore.wikiChunks?.(this.source.key) ?? [];
+    const visible = resolved.length > 0 ? chunks.filter(chunk => matchesRagFilters(chunk, resolved)) : chunks;
+    return wikiPage(visible, id);
   }
 
-  preview(dir: string | undefined, query: string, topK?: number): Promise<RetrieveResult> {
-    return this.retrieve(query, topK, this.sourceKey(dir));
+  preview(
+    dir: string | undefined,
+    query: string,
+    topK?: number,
+    options?: RetrieveOptions,
+  ): Promise<RetrieveResult> {
+    return this.retrieve(query, topK, this.sourceKey(dir), options);
   }
 
-  async retrieve(query: string, topK?: number, root?: string): Promise<RetrieveResult> {
-    const { mode, topK: defaultLimit } = resolveRagOptions(this.configService);
-    const limit = topK ?? defaultLimit;
+  async retrieve(
+    query: string,
+    topK?: number,
+    root?: string,
+    options?: RetrieveOptions,
+  ): Promise<RetrieveResult> {
+    const ragOptions = resolveRagOptions(this.configService);
+    const { mode, topK: defaultLimit, rerank } = ragOptions;
+    const limit = Math.max(1, topK ?? defaultLimit);
     if (mode !== 'rag' && !this.vectorStore.wikiChunks) throw new Error('VectorStore does not support Wiki retrieval');
+
+    const effectiveFilters = this.resolveEffectiveFilters(options);
+    if (effectiveFilters === ACL_DENY_ALL) {
+      return { hits: [] };
+    }
+    const storeFilter = effectiveFilters.length > 0 ? effectiveFilters : undefined;
+
     const [embedding] = await resolveEmbedder(this.configService).embed([query]);
     if (!isEmbedding(embedding)) return { hits: [] };
-    if (mode === 'rag') return { hits: await this.vectorStore.query(embedding, limit, root, 'rag') };
-    const search = (kind: KnowledgeKind) => this.vectorStore.query(embedding, limit, root ?? this.source.key, kind);
-    if (mode === 'wiki') return { hits: await search('wiki') };
-    if (this.vectorStore.queryHybrid) {
-      const { rag, wiki } = await this.vectorStore.queryHybrid(embedding, limit, root ?? this.source.key);
-      return { hits: fuseRankings(rag, wiki, limit) };
+
+    const candidateLimit = rerank.enabled
+      ? Math.max(limit, rerank.candidateTopK ?? Math.max(limit * 3, 12))
+      : limit;
+
+    let candidates: VectorQueryResult[];
+    if (mode === 'rag') {
+      candidates = await this.vectorStore.query(embedding, candidateLimit, root, 'rag', storeFilter);
+    } else {
+      const search = (kind: KnowledgeKind) =>
+        this.vectorStore.query(embedding, candidateLimit, root ?? this.source.key, kind, storeFilter);
+      if (mode === 'wiki') {
+        candidates = await search('wiki');
+      } else if (this.vectorStore.queryHybrid) {
+        const { rag, wiki } = await this.vectorStore.queryHybrid(
+          embedding,
+          candidateLimit,
+          root ?? this.source.key,
+          storeFilter,
+        );
+        candidates = fuseRankings(rag, wiki, candidateLimit);
+      } else {
+        const [raw, wiki] = await Promise.all([search('rag'), search('wiki')]);
+        candidates = fuseRankings(raw, wiki, candidateLimit);
+      }
     }
-    const [raw, wiki] = await Promise.all([search('rag'), search('wiki')]);
-    return { hits: fuseRankings(raw, wiki, limit) };
+
+    // 纵深防御：即使自定义 VectorStore 忽略 filter 参数，仍在返回前执行精确 ACL 复验
+    if (effectiveFilters.length > 0) {
+      candidates = candidates.filter(hit => matchesRagFilters(hit, effectiveFilters));
+    }
+
+    if (rerank.enabled) {
+      const reranked = await applyRerank(query, candidates, limit, rerank, options?.signal);
+      return { hits: reranked };
+    }
+
+    return { hits: candidates.slice(0, limit) };
+  }
+
+  private resolveEffectiveFilters(options?: RetrieveOptions): RagFilter[] | typeof ACL_DENY_ALL {
+    const ragOptions = resolveRagOptions(this.configService);
+    const filters: RagFilter[] = [];
+    if (options?.enforceAcl !== false) {
+      const aclFilter = buildAclFilter(ragOptions.acl, options?.scope);
+      if (aclFilter === ACL_DENY_ALL) {
+        return ACL_DENY_ALL;
+      }
+      if (aclFilter) {
+        filters.push(aclFilter);
+      }
+    }
+    if (options?.filter) {
+      filters.push(...normalizeRagFilters(options.filter));
+    }
+    return filters;
   }
 
   private mutate<T>(operation: () => Promise<T>): Promise<T> {
@@ -157,9 +256,16 @@ export class RetrieverService {
       const sourceMeta = { ...source.meta, docId, ...(filePath === undefined ? {} : { filePath }) };
       let text: string;
       let chunks: Chunk[];
+      let docMetadata: Record<string, unknown> = {};
       try {
         text = await read();
-        chunks = chunker.chunk(text, { ...sourceMeta });
+        if (!docId.toLowerCase().endsWith('.json')) {
+          const parsed = extractDocumentFrontmatter(text);
+          if (parsed.hasFrontmatter) {
+            docMetadata = parsed.metadata;
+          }
+        }
+        chunks = chunker.chunk(text, { ...docMetadata, ...sourceMeta });
       } catch {
         result.failed.push({ docId, stage: 'read' });
         continue;
@@ -187,7 +293,7 @@ export class RetrieverService {
             root,
             text: chunk.text,
             embedding: embeddings[index],
-            meta: { ...meta, ...sourceMeta, relativePath: docId, version, ...location },
+            meta: { ...docMetadata, ...meta, ...sourceMeta, relativePath: docId, version, ...location },
           };
         });
         for (const record of documentRecords) records.push(record);

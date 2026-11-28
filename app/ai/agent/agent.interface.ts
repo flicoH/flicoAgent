@@ -1,3 +1,5 @@
+import type { RagFilter } from '../rag/rag.interface';
+
 const AGENT_LOOP_MODES = ['react', 'plan-and-execute', 'reflection'] as const;
 
 export type AgentLoopMode = typeof AGENT_LOOP_MODES[number];
@@ -92,6 +94,9 @@ export interface AgentDefinition {
 
   /** 同轮多 tool_calls 受控并发上限，默认继承 ai.runtime.toolConcurrency（4）；设为 1 强制串行。 */
   toolConcurrency?: number;
+
+  /** 当前 Agent 强制附加的 RAG 元数据/ACL 过滤条件（与调用方 ragFilter 和全局 ACL 取交集）。 */
+  ragFilter?: RagFilter;
 
   /** 当前 Agent 可直接委派的 Agent 注册名。 */
   delegates?: string[];

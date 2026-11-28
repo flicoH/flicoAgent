@@ -30,7 +30,13 @@ import {
   RunResult,
   RuntimeEvent,
 } from './contracts';
-import { resolveGuardrailRuleSet } from './guardrail/internal/load-guardrail-config';
+import { resolveQuotaConfig } from './governance/load-quota-config';
+import { QuotaService } from './governance/quota.service';
+import { GuardrailService } from './guardrail/guardrail.service';
+import {
+  resolveGuardrailConfig,
+  resolveGuardrailRuleSet,
+} from './guardrail/internal/load-guardrail-config';
 import { CheckpointService } from './memory/checkpoint.service';
 import {
   resolveMemoryMaxContextTokens,
@@ -62,6 +68,7 @@ import {
 import { SkillScannerService } from './skill/skill-scanner.service';
 import {
   CapabilityApprovalRequired,
+  CapabilityGuardrailBlocked,
   CapabilityInputInvalid,
   CapabilityTimeoutError,
   ExecutorService,
@@ -72,6 +79,11 @@ import {
   resolveToolGuardOptions,
 } from './tool/internal/load-tools-config';
 import { ToolRegistryService } from './tool/tool-registry.service';
+import {
+  calculateUsageCost,
+  listConfiguredPricingModels,
+  resolveModelPricing,
+} from './trace/token-usage';
 import { TraceService } from './trace/trace.service';
 
 const ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -183,59 +195,116 @@ export class AiController {
     @Optional() private readonly planner?: LangChainPlannerService,
     @Optional() private readonly threadService?: ThreadService,
     @Optional() private readonly checkpointService?: CheckpointService,
+    @Optional() private readonly guardrail?: GuardrailService,
+    @Optional() private readonly quotaService?: QuotaService,
   ) {}
 
   @Post('chat')
-  async chat(@Body() body: ChatRequest): Promise<LlmChatResult> {
+  async chat(@Body() body: ChatRequest, @Req() request?: Request): Promise<LlmChatResult> {
     const { messages, model, tools } = resolveChatMessages(body);
-    if (this.planner) {
-      return this.planner.chat(messages, { model, tools });
-    }
-    const resolved = resolveLlm(this.configService, model);
-    if (resolved.kind === 'custom') {
-      const result = await resolved.provider.chat(messages, { model, tools });
-      if (Symbol.asyncIterator in result) {
-        let output = '';
-        for await (const chunk of result) output += chunk;
-        return { output };
-      }
-      return result;
+    const preparedMessages = this.inspectChatInputMessages(messages);
+    if (preparedMessages.blocked) {
+      return {
+        output: preparedMessages.reason,
+        message: { role: 'assistant', content: preparedMessages.reason },
+      };
     }
 
-    const lcMessages = toLangChainMessages(messages);
-    const aiMessage = await resolved.model.invoke(lcMessages);
-    const output = typeof aiMessage.content === 'string' ? aiMessage.content : JSON.stringify(aiMessage.content ?? '');
-    const metadata = aiMessage.usage_metadata;
-    const usage = metadata ? {
-      inputTokens: metadata.input_tokens,
-      outputTokens: metadata.output_tokens,
-      totalTokens: metadata.total_tokens,
-    } : undefined;
-    return {
-      output,
-      message: { role: 'assistant', content: output },
-      ...(usage ? { usage } : {}),
-    };
+    let result: LlmChatResult;
+    if (this.planner) {
+      result = await this.planner.chat(preparedMessages.messages, { model, tools });
+    } else {
+      const resolved = resolveLlm(this.configService, model);
+      if (resolved.kind === 'custom') {
+        const res = await resolved.provider.chat(preparedMessages.messages, { model, tools });
+        if (Symbol.asyncIterator in res) {
+          let output = '';
+          for await (const chunk of res) output += chunk;
+          result = { output };
+        } else {
+          result = res;
+        }
+      } else {
+        const lcMessages = toLangChainMessages(preparedMessages.messages);
+        const aiMessage = await resolved.model.invoke(lcMessages);
+        const output = typeof aiMessage.content === 'string' ? aiMessage.content : JSON.stringify(aiMessage.content ?? '');
+        const metadata = aiMessage.usage_metadata;
+        const usage = metadata ? {
+          inputTokens: metadata.input_tokens,
+          outputTokens: metadata.output_tokens,
+          totalTokens: metadata.total_tokens,
+        } : undefined;
+        result = {
+          output,
+          message: { role: 'assistant', content: output },
+          ...(usage ? { usage } : {}),
+        };
+      }
+    }
+
+    result = this.applyChatOutputGuardrail(result);
+    const pricing = resolveModelPricing(this.configService, model);
+    const cost = result.usage && pricing ? calculateUsageCost(result.usage, pricing) : undefined;
+    if (cost) {
+      result = { ...result, cost };
+    }
+    const access = request?.agentRunAccess;
+    if (result.usage?.totalTokens || cost?.totalCost) {
+      await this.quotaService?.recordUsage(
+        { scope: access?.scope, keyId: access?.keyId, accessQuota: access?.quota },
+        { tokens: result.usage?.totalTokens, cost: cost?.totalCost },
+      ).catch(() => undefined);
+    }
+    return result;
   }
 
   @Post('chat/stream')
-  async chatStream(@Body() body: ChatRequest, @Res() response: Response): Promise<void> {
+  async chatStream(@Body() body: ChatRequest, @Res() response: Response, @Req() request?: Request): Promise<void> {
     const { messages, model, tools } = resolveChatMessages(body);
+    const preparedMessages = this.inspectChatInputMessages(messages);
+    if (preparedMessages.blocked) {
+      this.initSseResponse(response);
+      this.sendSseEvent(response, 'delta', { content: preparedMessages.reason });
+      this.sendSseEvent(response, 'done', { output: preparedMessages.reason });
+      response.end();
+      return;
+    }
+
+    const bufferOutput = Boolean(this.guardrail?.requiresOutputBuffering());
+    const access = request?.agentRunAccess;
+
     if (this.planner) {
       resolveLlmCandidates(this.configService, model);
       this.initSseResponse(response);
       const heartbeat = this.startHeartbeat(response);
       try {
-        const result = await this.planner.chatStream(messages, {
+        let result = await this.planner.chatStream(preparedMessages.messages, {
           model,
           tools,
           onDelta: (content) => {
-            this.sendSseEvent(response, 'delta', { content });
+            if (!bufferOutput) {
+              this.sendSseEvent(response, 'delta', { content });
+            }
           },
           resetDelta: () => {
-            this.sendSseEvent(response, 'delta_reset', {});
+            if (!bufferOutput) {
+              this.sendSseEvent(response, 'delta_reset', {});
+            }
           },
         });
+        result = this.applyChatOutputGuardrail(result);
+        const pricing = resolveModelPricing(this.configService, model);
+        const cost = result.usage && pricing ? calculateUsageCost(result.usage, pricing) : undefined;
+        if (cost) result = { ...result, cost };
+        if (bufferOutput && result.output) {
+          this.sendSseEvent(response, 'delta', { content: result.output });
+        }
+        if (result.usage?.totalTokens || cost?.totalCost) {
+          await this.quotaService?.recordUsage(
+            { scope: access?.scope, keyId: access?.keyId, accessQuota: access?.quota },
+            { tokens: result.usage?.totalTokens, cost: cost?.totalCost },
+          ).catch(() => undefined);
+        }
         this.sendSseEvent(response, 'done', result);
       } catch {
         this.sendSseEvent(response, 'error', { success: false, message: 'Chat stream failed', code: 500 });
@@ -252,28 +321,32 @@ export class AiController {
     try {
       let output = '';
       if (resolved.kind === 'custom') {
-        const result = await resolved.provider.chat(messages, { model, tools, stream: true });
+        const result = await resolved.provider.chat(preparedMessages.messages, { model, tools, stream: true });
         if (Symbol.asyncIterator in result) {
           for await (const chunk of result) {
             output += chunk;
-            this.sendSseEvent(response, 'delta', { content: chunk });
+            if (!bufferOutput) this.sendSseEvent(response, 'delta', { content: chunk });
           }
-          this.sendSseEvent(response, 'done', { output });
+          const finalResult = this.applyChatOutputGuardrail({ output });
+          if (bufferOutput && finalResult.output) this.sendSseEvent(response, 'delta', { content: finalResult.output });
+          this.sendSseEvent(response, 'done', finalResult);
         } else {
-          output = result.output;
-          if (output) this.sendSseEvent(response, 'delta', { content: output });
-          this.sendSseEvent(response, 'done', result);
+          const finalResult = this.applyChatOutputGuardrail(result);
+          if (finalResult.output) this.sendSseEvent(response, 'delta', { content: finalResult.output });
+          this.sendSseEvent(response, 'done', finalResult);
         }
       } else {
-        const stream = await resolved.model.stream(toLangChainMessages(messages));
+        const stream = await resolved.model.stream(toLangChainMessages(preparedMessages.messages));
         for await (const chunk of stream) {
           const text = typeof chunk.content === 'string' ? chunk.content : '';
           if (text) {
             output += text;
-            this.sendSseEvent(response, 'delta', { content: text });
+            if (!bufferOutput) this.sendSseEvent(response, 'delta', { content: text });
           }
         }
-        this.sendSseEvent(response, 'done', { output });
+        const finalResult = this.applyChatOutputGuardrail({ output });
+        if (bufferOutput && finalResult.output) this.sendSseEvent(response, 'delta', { content: finalResult.output });
+        this.sendSseEvent(response, 'done', finalResult);
       }
     } catch {
       this.sendSseEvent(response, 'error', { success: false, message: 'Chat stream failed', code: 500 });
@@ -392,6 +465,7 @@ export class AiController {
           createdAt: run.createdAt,
           updatedAt: run.updatedAt,
           ...(run.usage ? { usage: run.usage } : {}),
+          ...(run.cost ? { cost: run.cost } : {}),
           ...(typeof run.modelDurationMs === 'number' ? { modelDurationMs: run.modelDurationMs } : {}),
           ...(run.failure ? { failure: run.failure } : {}),
           ...(run.approval ? { approval: run.approval } : {}),
@@ -499,7 +573,7 @@ export class AiController {
       });
       return { success: true as const, data: output };
     } catch (error) {
-      if (error instanceof CapabilityApprovalRequired) {
+      if (error instanceof CapabilityApprovalRequired || error instanceof CapabilityGuardrailBlocked) {
         throw new ForbiddenException(error.message);
       }
       if (error instanceof CapabilityInputInvalid) {
@@ -516,6 +590,7 @@ export class AiController {
   async listThreads(
     @Query('limit') rawLimit?: unknown,
     @Query('offset') rawOffset?: unknown,
+    @Query('agent') rawAgent?: unknown,
     @Req() request?: Request,
   ) {
     if (!this.checkpointService || !this.threadService) {
@@ -526,9 +601,24 @@ export class AiController {
       throw new BadRequestException('Invalid limit');
     }
     const offset = parseNonNegativeInt(rawOffset, 0, 100_000, 'offset');
+    let agentFilter: string | undefined;
+    if (rawAgent !== undefined && rawAgent !== '') {
+      if (typeof rawAgent !== 'string' || !ID_PATTERN.test(rawAgent.trim())) {
+        throw new BadRequestException('Invalid agent');
+      }
+      agentFilter = rawAgent.trim();
+    }
     const access = request?.agentRunAccess;
+    if (agentFilter && access?.agents && !access.agents.includes(agentFilter)) {
+      return {
+        success: true as const,
+        data: { limit, offset, items: [] },
+      };
+    }
     const checkpoints = await this.checkpointService.list({
       scope: access?.scope,
+      ...(agentFilter ? { agent: agentFilter } : {}),
+      ...(access?.agents ? { agents: access.agents } : {}),
       offset,
       limit,
     });
@@ -550,9 +640,10 @@ export class AiController {
     if (!this.checkpointService || !this.threadService) {
       throw new NotFoundException('Thread memory service is unavailable');
     }
-    const { checkpointId } = this.resolveThreadKey(threadId, request?.agentRunAccess);
+    const access = request?.agentRunAccess;
+    const { checkpointId } = this.resolveThreadKey(threadId, access);
     const checkpoint = await this.checkpointService.load(checkpointId);
-    if (!checkpoint || checkpoint.scope !== request?.agentRunAccess?.scope) {
+    if (!checkpoint || !this.canAccessThread(checkpoint, access)) {
       throw new NotFoundException(`Thread "${threadId}" does not exist`);
     }
     return {
@@ -579,7 +670,7 @@ export class AiController {
 
     const updated = await this.checkpointService.runTurn(checkpointId, async () => {
       const checkpoint = await this.checkpointService!.load(checkpointId);
-      if (!checkpoint || checkpoint.scope !== access?.scope) {
+      if (!checkpoint || !this.canAccessThread(checkpoint, access)) {
         throw new NotFoundException(`Thread "${threadId}" does not exist`);
       }
       const next = {
@@ -611,7 +702,7 @@ export class AiController {
 
     const cleared = await this.checkpointService.runTurn(checkpointId, async () => {
       const checkpoint = await this.checkpointService!.load(checkpointId);
-      if (!checkpoint || checkpoint.scope !== access?.scope) {
+      if (!checkpoint || !this.canAccessThread(checkpoint, access)) {
         throw new NotFoundException(`Thread "${threadId}" does not exist`);
       }
       const next = {
@@ -644,7 +735,7 @@ export class AiController {
 
     await this.checkpointService.runTurn(checkpointId, async () => {
       const checkpoint = await this.checkpointService!.load(checkpointId);
-      if (!checkpoint || checkpoint.scope !== access?.scope) {
+      if (!checkpoint || !this.canAccessThread(checkpoint, access)) {
         throw new NotFoundException(`Thread "${threadId}" does not exist`);
       }
       await this.checkpointService!.delete(checkpointId);
@@ -657,6 +748,20 @@ export class AiController {
         deleted: true,
       },
     };
+  }
+
+  @Get('quota')
+  async getQuota(@Req() request?: Request) {
+    if (!this.quotaService) {
+      throw new NotFoundException('Quota service is unavailable');
+    }
+    const access = request?.agentRunAccess;
+    const data = await this.quotaService.getQuotaStatus({
+      scope: access?.scope,
+      keyId: access?.keyId,
+      accessQuota: access?.quota,
+    });
+    return { success: true as const, data };
   }
 
   @Get('agent/graph')
@@ -681,7 +786,11 @@ export class AiController {
     const run = await this.findTraceOrThrow(runId, request?.agentRunAccess);
     return {
       success: true,
-      data: { runId: run.runId, usage: run.usage ?? null },
+      data: {
+        runId: run.runId,
+        usage: run.usage ?? null,
+        ...(run.cost ? { cost: run.cost } : {}),
+      },
     };
   }
 
@@ -737,6 +846,9 @@ export class AiController {
     const vectorObj = vectorConfig && typeof vectorConfig === 'object' ? vectorConfig : undefined;
     const vectorDriver = vectorObj?.driver === 'mysql' || vectorObj?.driver === 'qdrant' ? vectorObj.driver : 'file';
     const guardrail = resolveGuardrailRuleSet(this.configService);
+    const fullGuardrail = resolveGuardrailConfig(this.configService);
+    const quotaConfig = resolveQuotaConfig(this.configService);
+    const pricingModels = listConfiguredPricingModels(this.configService);
 
     const llmConfig = readLlmConfig(this.configService);
     const llmFallbacks = Array.isArray(llmConfig?.fallbacks)
@@ -791,6 +903,7 @@ export class AiController {
         default: defaultLlm,
         models: modelNames(llm?.models),
         ...(llmFallbacks.length ? { fallbacks: llmFallbacks } : {}),
+        ...(pricingModels.length ? { pricingModels } : {}),
         ...(llmCircuitBreaker ? { circuitBreaker: llmCircuitBreaker } : {}),
       },
       embedding: {
@@ -800,7 +913,13 @@ export class AiController {
       rag: {
         mode: ragOptions.mode,
         topK: ragOptions.topK,
-        chunk: ragOptions.chunk,
+        chunk: {
+          size: ragOptions.chunk.size,
+          overlap: ragOptions.chunk.overlap,
+          ...(ragOptions.chunk.strategy && ragOptions.chunk.strategy !== 'fixed'
+            ? { strategy: ragOptions.chunk.strategy } : {}),
+          ...(ragOptions.chunk.prependHeading === true ? { prependHeading: true } : {}),
+        },
         tool: ragOptions.tool,
         wiki: { model: wikiModel },
         source: {
@@ -817,6 +936,24 @@ export class AiController {
           ...(vectorDriver === 'qdrant' && typeof vectorObj?.dimensions === 'number'
             ? { dimensions: vectorObj.dimensions } : {}),
         },
+        ...(ragOptions.rerank.enabled ? {
+          rerank: {
+            enabled: true,
+            provider: ragOptions.rerank.use ? ('custom' as const) : ragOptions.rerank.provider,
+            ...(ragOptions.rerank.model ? { model: ragOptions.rerank.model } : {}),
+            ...(ragOptions.rerank.candidateTopK !== undefined ? { candidateTopK: ragOptions.rerank.candidateTopK } : {}),
+            ...(ragOptions.rerank.minScore !== undefined ? { minScore: ragOptions.rerank.minScore } : {}),
+            fallbackOnError: ragOptions.rerank.fallbackOnError,
+          },
+        } : {}),
+        ...(ragOptions.acl.enforceScope ? {
+          acl: {
+            enforceScope: true,
+            scopeField: ragOptions.acl.scopeField,
+            ...(ragOptions.acl.publicScopeValue ? { publicScopeValue: ragOptions.acl.publicScopeValue } : {}),
+            denyUnscoped: ragOptions.acl.denyUnscoped,
+          },
+        } : {}),
       },
       mcp: {
         enabled: Boolean(mcp?.enabled),
@@ -828,9 +965,84 @@ export class AiController {
           : [],
       },
       guardrail: {
-        enabled: Boolean(guardrail.blockedKeywords?.length || guardrail.blockedPatterns?.length),
+        enabled: Boolean(
+          guardrail.blockedKeywords?.length
+          || guardrail.blockedPatterns?.length
+          || fullGuardrail.output.enabled
+          || fullGuardrail.toolOutput.enabled
+          || fullGuardrail.toolInput.enabled
+          || fullGuardrail.pii.enabled,
+        ),
+        ...(fullGuardrail.output.enabled ? {
+          output: { enabled: true, action: fullGuardrail.output.action },
+        } : {}),
+        ...(fullGuardrail.toolOutput.enabled ? {
+          toolOutput: { enabled: true, action: fullGuardrail.toolOutput.action },
+        } : {}),
+        ...(fullGuardrail.toolInput.enabled ? {
+          toolInput: { enabled: true },
+        } : {}),
+        ...(fullGuardrail.pii.enabled ? {
+          pii: {
+            enabled: true,
+            mode: fullGuardrail.pii.mode,
+            types: fullGuardrail.pii.types,
+            scopes: fullGuardrail.pii.scopes,
+          },
+        } : {}),
       },
+      ...(quotaConfig.enabled ? {
+        quota: {
+          enabled: true,
+          driver: quotaConfig.store.driver,
+          hasDefault: Boolean(
+            quotaConfig.default.qps
+            || quotaConfig.default.rpm
+            || quotaConfig.default.dailyTokens
+            || quotaConfig.default.dailyCost,
+          ),
+          scopes: Object.keys(quotaConfig.scopes),
+          keys: Object.keys(quotaConfig.keys),
+          agents: Object.keys(quotaConfig.agents),
+        },
+      } : {}),
     };
+  }
+
+  private inspectChatInputMessages(
+    messages: LlmMessage[],
+  ): { blocked: true; reason: string } | { blocked: false; messages: LlmMessage[] } {
+    if (!this.guardrail) {
+      return { blocked: false, messages };
+    }
+    const processed: LlmMessage[] = [];
+    for (const msg of messages) {
+      if (msg.role === 'user' && typeof msg.content === 'string') {
+        const inspected = this.guardrail.inspectInput(msg.content);
+        if (!inspected.safe) {
+          return { blocked: true, reason: inspected.reason || '输入内容触发安全规则，已被拦截。' };
+        }
+        processed.push(inspected.redacted ? { ...msg, content: inspected.value } : msg);
+      } else {
+        processed.push(msg);
+      }
+    }
+    return { blocked: false, messages: processed };
+  }
+
+  private applyChatOutputGuardrail(result: LlmChatResult): LlmChatResult {
+    if (!this.guardrail || typeof result.output !== 'string') {
+      return result;
+    }
+    const inspected = this.guardrail.inspectOutput(result.output);
+    if (!inspected.safe || inspected.redacted) {
+      return {
+        ...result,
+        output: inspected.value,
+        ...(result.message ? { message: { ...result.message, content: inspected.value } } : {}),
+      };
+    }
+    return result;
   }
 
   private initSseResponse(response: Response): void {
@@ -852,6 +1064,19 @@ export class AiController {
 
   private sendSseEvent(response: Response, event: string, data: unknown): void {
     response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  }
+
+  private canAccessThread(
+    checkpoint: { scope?: string; agent?: string },
+    access?: AgentRunAccess,
+  ): boolean {
+    if (checkpoint.scope !== access?.scope) {
+      return false;
+    }
+    if (access?.agents && checkpoint.agent && !access.agents.includes(checkpoint.agent)) {
+      return false;
+    }
+    return true;
   }
 
   private resolveThreadKey(

@@ -85,6 +85,8 @@ export class MysqlMemoryStore implements MemoryStore {
       try {
         const checkpoint = JSON.parse(row.payload) as ThreadCheckpoint;
         if (!checkpoint || checkpoint.scope !== query.scope) continue;
+        if (query.agent !== undefined && checkpoint.agent !== query.agent) continue;
+        if (query.agents && checkpoint.agent && !query.agents.includes(checkpoint.agent)) continue;
         matched.push(checkpoint);
         if (matched.length >= offset + limit) break;
       } catch {

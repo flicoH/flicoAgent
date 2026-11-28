@@ -2,6 +2,7 @@ import type { BuiltinToolFactory } from '../tool.interface';
 import { ConfigService } from '../../../config/config.service';
 import { retrievalOutput } from '../../rag/citations';
 import { DEFAULT_RAG_OPTIONS, resolveRagOptions } from '../../rag/internal/load-rag-config';
+import type { RagFilter } from '../../rag/rag.interface';
 import { RetrieverService } from '../../rag/retriever.service';
 
 /**
@@ -50,14 +51,21 @@ const retrieveTool: BuiltinToolFactory = ({ moduleRef }) => {
       },
       required: ['query'],
     },
-    async execute(input: unknown): Promise<unknown> {
+    async execute(input: unknown, ctx?: Record<string, unknown>): Promise<unknown> {
       const query = parseRetrieveInput(input);
       const retriever = moduleRef.get(RetrieverService, { strict: false });
       if (!retriever) {
         throw new Error('RetrieverService is not available in moduleRef');
       }
 
-      const { hits } = await retriever.preview(undefined, query);
+      const scope = typeof ctx?.scope === 'string' ? ctx.scope : undefined;
+      const ragFilter = ctx?.ragFilter as RagFilter | readonly RagFilter[] | undefined;
+      const signal = ctx?.signal instanceof AbortSignal ? ctx.signal : undefined;
+      const hasOptions = scope !== undefined || ragFilter !== undefined || signal !== undefined;
+
+      const { hits } = hasOptions
+        ? await retriever.preview(undefined, query, undefined, { scope, filter: ragFilter, signal })
+        : await retriever.preview(undefined, query);
       return retrievalOutput(hits);
     },
   };

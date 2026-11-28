@@ -1,6 +1,6 @@
 import type { NonceStoreOptions } from '../ai/access/nonce-store';
 import type { AgentRunAccess, EmbeddingProvider, LlmProvider } from '../ai/contracts';
-import type { GuardrailRuleSet } from '../ai/guardrail/guardrail.interface';
+import type { GuardrailConfig } from '../ai/guardrail/guardrail.interface';
 import type { McpConfig } from '../ai/mcp/mcp.types';
 import type { RagOptions } from '../ai/rag/rag.interface';
 import type { RedisLikeClient } from '../ai/store/reference/redis-store';
@@ -33,6 +33,19 @@ export interface LlmCircuitBreakerOptions {
   halfOpenMaxCalls?: number;
 }
 
+export interface LlmModelPricing {
+  /** 每百万输入 Token 单价（优先于 inputPer1k） */
+  inputPerMillion?: number;
+  /** 每百万输出 Token 单价（优先于 outputPer1k） */
+  outputPerMillion?: number;
+  /** 每千输入 Token 单价别名 */
+  inputPer1k?: number;
+  /** 每千输出 Token 单价别名 */
+  outputPer1k?: number;
+  /** 货币单位，默认 'USD'（如 'CNY' / 'USD'） */
+  currency?: string;
+}
+
 export interface LlmModelOptions extends LlmGenerationOptions {
   provider?: string;
   baseURL?: string;
@@ -40,6 +53,8 @@ export interface LlmModelOptions extends LlmGenerationOptions {
   apiKey?: string;
   /** 模型级备用模型注册名链（按顺序切备） */
   fallbacks?: string[];
+  /** 模型单价配置（用于自动折算运行费用） */
+  pricing?: LlmModelPricing;
   use?: LlmProvider | (new (config: LlmModelOptions) => LlmProvider);
 }
 
@@ -49,6 +64,8 @@ export interface LlmOptions extends LlmGenerationOptions {
   fallbacks?: string[];
   /** 模型级熔断器配置 */
   circuitBreaker?: LlmCircuitBreakerOptions;
+  /** 按模型注册名或底层模型名映射的单价表 */
+  pricing?: Record<string, LlmModelPricing>;
   models?: Record<string, LlmModelOptions>;
 }
 
@@ -207,6 +224,41 @@ export interface ApiSignVerifyOptions {
   whiteList?: string[];
 }
 
+export interface QuotaLimits {
+  /** 每秒允许最大请求数 (QPS) */
+  qps?: number;
+  /** 每分钟允许最大请求数 (RPM) */
+  rpm?: number;
+  /** 每日（UTC 自然日）最大 Token 预算 */
+  dailyTokens?: number;
+  /** 每日（UTC 自然日）最大费用预算 */
+  dailyCost?: number;
+}
+
+export interface AiQuotaStoreOptions {
+  /** 限流与配额计数存储后端：'memory'（默认）或 'redis' */
+  driver?: 'memory' | 'redis';
+  /** Redis 键前缀，默认 'flico' */
+  prefix?: string;
+  /** 可选 Redis 客户端（复用 ioredis / node-redis 兼容接口） */
+  client?: RedisLikeClient;
+}
+
+export interface AiQuotaOptions {
+  /** 是否启用限流与配额控制；配置了任意规则且未显式设 false 时自动启用 */
+  enabled?: boolean;
+  /** 全局默认限流/配额规则 */
+  default?: QuotaLimits;
+  /** 按 scope 覆盖的限流/配额规则 */
+  scopes?: Record<string, QuotaLimits>;
+  /** 按 keyId 覆盖的限流/配额规则 */
+  keys?: Record<string, QuotaLimits>;
+  /** 按目标 Agent 名称覆盖的限流/配额规则 */
+  agents?: Record<string, QuotaLimits>;
+  /** 计数存储后端配置 */
+  store?: AiQuotaStoreOptions;
+}
+
 export interface AiOptions {
   llm?: LlmOptions;
   embedding?: EmbeddingOptions;
@@ -215,7 +267,8 @@ export interface AiOptions {
   memory?: Pick<MemoryStoreOptions, 'path' | 'maxTurns' | 'maxContextTokens' | 'summarization' | 'threadEnabled'>;
   tools?: AiToolsOptions;
   mcp?: Partial<McpConfig>;
-  guardrail?: GuardrailRuleSet & { rules?: GuardrailRuleSet };
+  guardrail?: GuardrailConfig;
+  quota?: AiQuotaOptions;
   runtime?: AiRuntimeOptions;
   access?: AgentAccessOptions;
   agentConfig?: AgentConfigOptions;
