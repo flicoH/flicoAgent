@@ -1,6 +1,7 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import type { QuotaLimits } from '../../config/bootstrap-options';
 import { ConfigService } from '../../config/config.service';
+import { AccessControlService } from '../access/access-control.service';
 import type { QuotaStatusResponse } from '../contracts';
 import {
   hasAnyQuotaLimit,
@@ -13,6 +14,7 @@ import {
   QUOTA_STORE,
   type QuotaCheckResult,
   type QuotaContext,
+  type QuotaDailyUsage,
   type QuotaStore,
 } from './quota.interface';
 import { InMemoryQuotaStore } from './quota-store';
@@ -38,10 +40,12 @@ function roundCost(value: number): number {
  * 租户限流与日预算配额治理服务 (QuotaService)
  *
  * 【维度与优先级】
- * 1. 调用方桶（Caller Bucket）：合并 default -> scopes[scope] -> keys[keyId] -> access.quota；
- *    标识按 key:<keyId>（配置了 key 级或 access.quota 时）> scope:<scope> > global 隔离；
- * 2. Agent 桶（Agent Bucket）：若配置了 ai.quota.agents[agent]，独立追加校验与计量；
- * 3. 请求前先检查日 Token/费用预算，再校验 QPS/RPM 窗口计数，避免超配额请求误伤限流窗口。
+ * 1. 租户级动态覆盖：合并 ai.quota.scopes[scope] 与动态租户策略（AccessControlService）中的配额；
+ * 2. 调用方桶（Caller Bucket）：合并 default -> scopeLimits -> keys[keyId] -> access.quota；
+ *    隔离标识按 key:<keyId> > user:<userId> > scope:<scope> > global；
+ * 3. 双层租户兜底：当调用方桶为 key:<keyId> 或 user:<userId> 且所属 scope 显式配置了租户总配额时，
+ *    同时校验并计量 scope:<scope> 租户总桶，防止多用户/多密钥合力刷爆租户预算；
+ * 4. Agent 桶（Agent Bucket）：若配置了 ai.quota.agents[agent]，独立追加校验与计量。
  */
 @Injectable()
 export class QuotaService {
@@ -50,6 +54,7 @@ export class QuotaService {
   constructor(
     private readonly config: ConfigService,
     @Optional() @Inject(QUOTA_STORE) store?: QuotaStore,
+    @Optional() private readonly accessControl?: AccessControlService,
   ) {
     this.store = store ?? new InMemoryQuotaStore();
   }
@@ -59,14 +64,20 @@ export class QuotaService {
     return cfg.enabled || hasAnyQuotaLimit(sanitizeQuotaLimits(ctx?.accessQuota));
   }
 
+  private async isEnabledAsync(ctx?: QuotaContext): Promise<boolean> {
+    if (this.isEnabled(ctx)) return true;
+    const dynamicScopeQuota = await this.accessControl?.getDynamicScopeQuota(ctx?.scope);
+    return hasAnyQuotaLimit(dynamicScopeQuota);
+  }
+
   /**
    * 请求准入校验（日 Token/费用预检 + QPS/RPM 原子限流 + 请求次数累计）
    */
   async checkAndConsumeRequest(ctx: QuotaContext, now = Date.now()): Promise<QuotaCheckResult> {
-    if (!this.isEnabled(ctx)) {
+    if (!(await this.isEnabledAsync(ctx))) {
       return { allowed: true };
     }
-    const buckets = this.resolveBuckets(ctx);
+    const buckets = await this.resolveBucketsAsync(ctx);
     if (buckets.length === 0) {
       return { allowed: true };
     }
@@ -155,7 +166,7 @@ export class QuotaService {
     usage: { tokens?: number; cost?: number },
     now = Date.now(),
   ): Promise<void> {
-    if (!this.isEnabled(ctx)) {
+    if (!(await this.isEnabledAsync(ctx))) {
       return;
     }
     const tokens = typeof usage.tokens === 'number' && Number.isFinite(usage.tokens) && usage.tokens > 0
@@ -168,7 +179,7 @@ export class QuotaService {
       return;
     }
 
-    const buckets = this.resolveBuckets(ctx);
+    const buckets = await this.resolveBucketsAsync(ctx);
     if (buckets.length === 0) return;
 
     const day = utcDayKey(now);
@@ -178,16 +189,26 @@ export class QuotaService {
   }
 
   /**
+   * 供管理台读取任意主体（scope:<id> / key:<id> / user:<id>）当日实时用量
+   */
+  async getUsageForSubject(subject: string, now = Date.now()): Promise<QuotaDailyUsage> {
+    return this.store.getDailyUsage(subject, utcDayKey(now));
+  }
+
+  /**
    * 查询当前调用方的限额、当日已用及剩余预算
    */
   async getQuotaStatus(ctx: QuotaContext, now = Date.now()): Promise<QuotaStatusResponse> {
-    const enabled = this.isEnabled(ctx);
+    const enabled = await this.isEnabledAsync(ctx);
     const day = utcDayKey(now);
     const resetAt = nextUtcMidnightIso(now);
-    const callerBucket = this.resolveCallerBucket(ctx);
+    const dynamicScopeQuota = await this.accessControl?.getDynamicScopeQuota(ctx.scope);
+    const callerBucket = this.resolveCallerBucket(ctx, dynamicScopeQuota);
 
     if (!enabled || !callerBucket) {
-      const subject = ctx.keyId ? `key:${ctx.keyId}` : (ctx.scope ? `scope:${ctx.scope}` : 'global');
+      const subject = ctx.keyId
+        ? `key:${ctx.keyId}`
+        : (ctx.userId ? `user:${ctx.userId}` : (ctx.scope ? `scope:${ctx.scope}` : 'global'));
       return {
         enabled,
         subject,
@@ -219,11 +240,24 @@ export class QuotaService {
     };
   }
 
-  private resolveCallerBucket(ctx: QuotaContext): ResolvedBucket | null {
+  private resolveEffectiveScopeLimits(
+    ctx: QuotaContext,
+    dynamicScopeQuota?: QuotaLimits,
+  ): QuotaLimits | undefined {
+    const cfg = resolveQuotaConfig(this.config);
+    const staticScope = ctx.scope ? cfg.scopes[ctx.scope] : undefined;
+    const merged = mergeLimits(staticScope ?? {}, dynamicScopeQuota);
+    return hasAnyQuotaLimit(merged) ? merged : undefined;
+  }
+
+  private resolveCallerBucket(
+    ctx: QuotaContext,
+    dynamicScopeQuota?: QuotaLimits,
+  ): ResolvedBucket | null {
     const cfg = resolveQuotaConfig(this.config);
     const accessLimits = sanitizeQuotaLimits(ctx.accessQuota);
     const keyLimits = ctx.keyId ? cfg.keys[ctx.keyId] : undefined;
-    const scopeLimits = ctx.scope ? cfg.scopes[ctx.scope] : undefined;
+    const scopeLimits = this.resolveEffectiveScopeLimits(ctx, dynamicScopeQuota);
 
     let limits = mergeLimits(cfg.default, scopeLimits);
     limits = mergeLimits(limits, keyLimits);
@@ -234,20 +268,46 @@ export class QuotaService {
     }
 
     const hasKeySpecific = Boolean(keyLimits || hasAnyQuotaLimit(accessLimits));
-    const subject = (hasKeySpecific && ctx.keyId)
-      ? `key:${ctx.keyId}`
-      : (ctx.scope ? `scope:${ctx.scope}` : (ctx.keyId ? `key:${ctx.keyId}` : 'global'));
+    let subject: string;
+    if (hasKeySpecific && ctx.keyId) {
+      subject = `key:${ctx.keyId}`;
+    } else if (hasAnyQuotaLimit(accessLimits) && ctx.userId) {
+      subject = `user:${ctx.userId}`;
+    } else if (ctx.scope) {
+      subject = `scope:${ctx.scope}`;
+    } else if (ctx.keyId) {
+      subject = `key:${ctx.keyId}`;
+    } else if (ctx.userId) {
+      subject = `user:${ctx.userId}`;
+    } else {
+      subject = 'global';
+    }
 
     return { subject, limits };
   }
 
-  private resolveBuckets(ctx: QuotaContext): ResolvedBucket[] {
+  private async resolveBucketsAsync(ctx: QuotaContext): Promise<ResolvedBucket[]> {
     const cfg = resolveQuotaConfig(this.config);
+    const dynamicScopeQuota = await this.accessControl?.getDynamicScopeQuota(ctx.scope);
+    const scopeLimits = this.resolveEffectiveScopeLimits(ctx, dynamicScopeQuota);
     const buckets: ResolvedBucket[] = [];
 
-    const caller = this.resolveCallerBucket(ctx);
+    const caller = this.resolveCallerBucket(ctx, dynamicScopeQuota);
     if (caller) {
       buckets.push(caller);
+    }
+
+    // 当调用方使用 key:<id> 或 user:<id> 独立桶时，若所属 scope 也显式配置了租户总配额，则叠加租户总桶校验
+    if (
+      ctx.scope
+      && scopeLimits
+      && caller
+      && caller.subject !== `scope:${ctx.scope}`
+    ) {
+      buckets.push({
+        subject: `scope:${ctx.scope}`,
+        limits: scopeLimits,
+      });
     }
 
     if (ctx.agent && cfg.agents[ctx.agent]) {

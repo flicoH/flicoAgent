@@ -27,6 +27,11 @@ const routes = [
     component: () => import('./views/analytics-view.vue'),
   },
   {
+    path: '/view/ai-studio/access',
+    name: 'ai-studio-access',
+    component: () => import('./views/access-view.vue'),
+  },
+  {
     path: '/view/ai-studio/:pathMatch(.*)*',
     redirect: '/view/ai-studio/playground',
   },

@@ -297,14 +297,34 @@ export const aiApi = {
       auth,
     });
   },
-  listRagDocuments(auth) {
-    return aiRequest({ method: 'GET', path: '/api/ai/rag/documents', auth });
+  listRagDocuments(auth, options) {
+    const query = options && options.includeMeta ? { includeMeta: 'true' } : undefined;
+    return aiRequest({ method: 'GET', path: '/api/ai/rag/documents', query, auth });
+  },
+  upsertRagDocument(body, auth) {
+    return aiRequest({ method: 'POST', path: '/api/ai/rag/documents', body, auth });
   },
   deleteRagDocument(docId, auth) {
     return aiRequest({ method: 'DELETE', path: '/api/ai/rag/documents', body: { docId }, auth });
   },
+  updateRagDocumentTags(body, auth) {
+    return aiRequest({ method: 'PATCH', path: '/api/ai/rag/documents/tags', body, auth });
+  },
   rebuildRag(auth) {
     return aiRequest({ method: 'POST', path: '/api/ai/rag/rebuild', auth });
+  },
+  rebuildRagAsync(auth) {
+    return aiRequest({ method: 'POST', path: '/api/ai/rag/rebuild/async', auth });
+  },
+  listRagRebuildJobs(auth) {
+    return aiRequest({ method: 'GET', path: '/api/ai/rag/rebuild/jobs', auth });
+  },
+  getRagRebuildJob(jobId, auth) {
+    return aiRequest({
+      method: 'GET',
+      path: `/api/ai/rag/rebuild/jobs/${encodeURIComponent(jobId)}`,
+      auth,
+    });
   },
   previewRag(body, auth) {
     return aiRequest({ method: 'POST', path: '/api/ai/rag/preview', body, auth });
@@ -312,10 +332,61 @@ export const aiApi = {
   getRagChunk(id, auth) {
     return aiRequest({ method: 'GET', path: '/api/ai/rag/chunk', query: { id }, auth });
   },
+  listRagChunks(query, auth) {
+    return aiRequest({ method: 'GET', path: '/api/ai/rag/chunks', query, auth });
+  },
+  updateRagChunksTags(body, auth) {
+    return aiRequest({ method: 'PATCH', path: '/api/ai/rag/chunks/tags', body, auth });
+  },
+  listRagTags(auth) {
+    return aiRequest({ method: 'GET', path: '/api/ai/rag/tags', auth });
+  },
+  getRagTaggingRules(auth) {
+    return aiRequest({ method: 'GET', path: '/api/ai/rag/tagging/rules', auth });
+  },
+  autoTagRag(body, auth) {
+    return aiRequest({ method: 'POST', path: '/api/ai/rag/tags/auto', body, auth });
+  },
   listWikiPages(auth) {
     return aiRequest({ method: 'GET', path: '/api/ai/rag/wiki/pages', auth });
   },
   getWikiPage(id, auth) {
     return aiRequest({ method: 'GET', path: '/api/ai/rag/wiki/page', query: { id }, auth });
+  },
+  getAccessMe(auth) {
+    return aiRequest({ method: 'GET', path: '/api/ai/access/me', auth });
+  },
+  getAccessOverview(auth) {
+    return aiRequest({ method: 'GET', path: '/api/ai/access/overview', auth });
+  },
+  saveAccessScope(body, auth) {
+    return aiRequest({ method: 'POST', path: '/api/ai/access/scopes', body, auth });
+  },
+  deleteAccessScope(scope, auth) {
+    return aiRequest({ method: 'DELETE', path: `/api/ai/access/scopes/${encodeURIComponent(scope)}`, auth });
+  },
+  createAccessKey(body, auth) {
+    return aiRequest({ method: 'POST', path: '/api/ai/access/keys', body, auth });
+  },
+  updateAccessKey(keyId, body, auth) {
+    return aiRequest({ method: 'PATCH', path: `/api/ai/access/keys/${encodeURIComponent(keyId)}`, body, auth });
+  },
+  rotateAccessKey(keyId, body, auth) {
+    return aiRequest({ method: 'POST', path: `/api/ai/access/keys/${encodeURIComponent(keyId)}/rotate`, body: body || {}, auth });
+  },
+  deleteAccessKey(keyId, auth) {
+    return aiRequest({ method: 'DELETE', path: `/api/ai/access/keys/${encodeURIComponent(keyId)}`, auth });
+  },
+  createAccessBinding(body, auth) {
+    return aiRequest({ method: 'POST', path: '/api/ai/access/bindings', body, auth });
+  },
+  updateAccessBinding(id, body, auth) {
+    return aiRequest({ method: 'PATCH', path: `/api/ai/access/bindings/${encodeURIComponent(id)}`, body, auth });
+  },
+  deleteAccessBinding(id, auth) {
+    return aiRequest({ method: 'DELETE', path: `/api/ai/access/bindings/${encodeURIComponent(id)}`, auth });
+  },
+  previewAccess(body, auth) {
+    return aiRequest({ method: 'POST', path: '/api/ai/access/preview', body, auth });
   },
 };

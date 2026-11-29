@@ -179,7 +179,7 @@ export class LangGraphOrchestratorService {
     try {
       const checkpointId = this.computeCheckpointId(run.scope, threadId);
       const threadEnabled = this.threadService.isThreadEnabled();
-      const quotaAccess = access ? { keyId: access.keyId, accessQuota: access.quota } : undefined;
+      const quotaAccess = access ? { keyId: access.keyId, userId: access.userId, accessQuota: access.quota } : undefined;
       const execute = () => this.executeRun(agent, run, budget, [agentName], emit, controller.signal, access?.ragFilter, quotaAccess);
       return threadEnabled && typeof this.checkpointService?.runTurn === 'function'
         ? await this.checkpointService.runTurn(checkpointId, execute)
@@ -220,7 +220,7 @@ export class LangGraphOrchestratorService {
         await this.markRunning(run.runId);
         const checkpointId = this.computeCheckpointId(run.scope, resolvedThreadId);
         const threadEnabled = this.threadService.isThreadEnabled();
-        const quotaAccess = access ? { keyId: access.keyId, accessQuota: access.quota } : undefined;
+        const quotaAccess = access ? { keyId: access.keyId, userId: access.userId, accessQuota: access.quota } : undefined;
         const task = () => this.executeRun(agent, current, budget, [agentName], undefined, signal, access?.ragFilter, quotaAccess);
         if (threadEnabled) {
           await this.checkpointService.runTurn(checkpointId, task);
@@ -571,7 +571,7 @@ export class LangGraphOrchestratorService {
     emit?: (event: RuntimeEvent) => void | Promise<void>,
     signal?: AbortSignal,
     accessRagFilter?: RagFilter,
-    quotaAccess?: { keyId?: string; accessQuota?: QuotaLimits },
+    quotaAccess?: { keyId?: string; userId?: string; accessQuota?: QuotaLimits },
   ): Promise<RunResult> {
     const { input, threadId } = run;
     const agentName = agent.name;
@@ -697,7 +697,7 @@ export class LangGraphOrchestratorService {
     userInputText: string;
     retrieveTool: string;
     accessRagFilter?: RagFilter;
-    quotaAccess?: { keyId?: string; accessQuota?: QuotaLimits };
+    quotaAccess?: { keyId?: string; userId?: string; accessQuota?: QuotaLimits };
     emit?: (event: RuntimeEvent) => void | Promise<void>;
     signal?: AbortSignal;
   }): Promise<RunResult> {
@@ -1005,6 +1005,7 @@ export class LangGraphOrchestratorService {
         {
           scope: run.scope,
           keyId: quotaAccess?.keyId,
+          userId: quotaAccess?.userId,
           agent: agentName,
           accessQuota: quotaAccess?.accessQuota,
         },

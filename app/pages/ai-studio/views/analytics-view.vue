@@ -150,10 +150,11 @@
           / <code>{{ (config.rag && config.rag.vector && config.rag.vector.driver) || '-' }}</code>
           / source: <code>{{ (config.rag && config.rag.source && config.rag.source.driver) || '-' }}</code>
         </el-descriptions-item>
-        <el-descriptions-item label="切分策略 / Rerank / ACL">
+        <el-descriptions-item label="切分策略 / Rerank / ACL / 打标">
           <span>chunk={{ (config.rag && config.rag.chunk && config.rag.chunk.strategy) || 'fixed' }}</span>
           <span> · rerank={{ (config.rag && config.rag.rerank && config.rag.rerank.enabled) ? config.rag.rerank.provider : 'off' }}</span>
           <span> · acl={{ (config.rag && config.rag.acl && config.rag.acl.enforceScope) ? 'enforced' : 'off' }}</span>
+          <span> · tagging={{ (config.rag && config.rag.tagging && config.rag.tagging.enabled) ? `rules:${config.rag.tagging.rulesCount}${config.rag.tagging.llmEnabled ? '+llm' : ''}` : 'off' }}</span>
         </el-descriptions-item>
 
         <el-descriptions-item label="执行并发 / 迭代上限">

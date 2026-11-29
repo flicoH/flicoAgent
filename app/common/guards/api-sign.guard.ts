@@ -1,6 +1,7 @@
 import {
   CanActivate,
   ExecutionContext,
+  ForbiddenException,
   HttpException,
   HttpStatus,
   Injectable,
@@ -10,22 +11,19 @@ import {
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
-import { NonceStore, NonceStoreOptions, resolveNonceStore } from '../../ai/access/nonce-store';
+import { AccessControlService } from '../../ai/access/access-control.service';
+import { NonceStore, resolveNonceStore } from '../../ai/access/nonce-store';
 import { agentRequestSignature } from '../../ai/access/request-signature';
 import type { AgentRunAccess } from '../../ai/contracts';
+import type { AgentAccessOptions } from '../../config/bootstrap-options';
 import { ConfigService } from '../../config/config.service';
 import { DatabaseProvider } from '../../extend/database.provider';
 
 const agentRoute = /^\/api\/ai\/(?:agent\/(?:run(?:\/stream)?|runs(?:\/[^/]+(?:\/(?:events|cancel|approval))?)?)|trace\/[^/]+(?:\/usage)?|chat(?:\/stream)?|skill\/[^/]+\/invoke|threads(?:\/[^/]+(?:\/clear)?)?|quota)\/?$/i;
-const ragRoute = /^\/api\/ai\/rag\/(?:documents|rebuild|preview|chunk|wiki\/(?:pages|page))\/?$/i;
+const ragRoute = /^\/api\/ai\/rag\/(?:documents(?:\/tags)?|rebuild(?:\/(?:async|jobs(?:\/[^/]+)?))?|preview|chunk|chunks(?:\/tags)?|tags(?:\/auto)?|tagging\/rules|wiki\/(?:pages|page))\/?$/i;
+const accessRoute = /^\/api\/ai\/access(?:\/.*)?$/i;
 const signingWindowMs = 5 * 60 * 1000;
 const REQUEST_VERIFIED = Symbol('ApiSignGuardVerified');
-
-interface AgentAccessConfig {
-  keys?: Record<string, AgentRunAccess & { secret: string }>;
-  authorize?: (request: Request) => AgentRunAccess | null | Promise<AgentRunAccess | null>;
-  nonceStore?: NonceStoreOptions;
-}
 
 @Injectable()
 export class ApiSignGuard implements CanActivate {
@@ -34,6 +32,7 @@ export class ApiSignGuard implements CanActivate {
   constructor(
     private readonly config: ConfigService,
     @Optional() private readonly database?: DatabaseProvider,
+    @Optional() private readonly accessControl?: AccessControlService,
   ) {}
 
   canActivate(context: ExecutionContext): boolean | Promise<boolean> {
@@ -43,30 +42,56 @@ export class ApiSignGuard implements CanActivate {
     }
 
     const ragManagement = ragRoute.test(request.path);
-    if (ragManagement || agentRoute.test(request.path)) {
-      const access = this.config.get<AgentAccessConfig>('ai.access');
+    const accessManagement = accessRoute.test(request.path);
+    if (ragManagement || accessManagement || agentRoute.test(request.path)) {
+      const access = this.config.get<AgentAccessOptions>('ai.access');
       if (request.headers['x-agent-key-id'] !== undefined || request.headers['x-agent-nonce'] !== undefined) {
         return this.verifyAgentSignature(request, access?.keys).then(() => {
           request[REQUEST_VERIFIED] = true;
           return true;
         });
       }
-      if (access?.authorize) {
+      if (access?.authorize || access?.resolveIdentity) {
         try {
           this.verifyLegacySignature(request);
         } catch (error) {
           if (ragManagement) throw new UnauthorizedException('RAG signing credentials required');
+          if (accessManagement) throw new UnauthorizedException('Access signing credentials required');
           throw error;
         }
-        return this.authorizeSession(request, access.authorize).then((ok) => {
+        return this.authorizeSession(request, access).then((ok) => {
           if (ok) request[REQUEST_VERIFIED] = true;
           return ok;
         });
       }
-      if (ragManagement || (access?.keys && Object.keys(access.keys).length > 0)) {
+      const hasStaticKeys = Boolean(access?.keys && Object.keys(access.keys).length > 0);
+      if (ragManagement || hasStaticKeys) {
         throw new UnauthorizedException('Agent signing credentials required');
       }
+      if (this.accessControl) {
+        return this.accessControl.hasActiveDynamicKeys().then((hasDynamic) => {
+          if (hasDynamic) {
+            throw new UnauthorizedException('Agent signing credentials required');
+          }
+          if (accessManagement) {
+            this.verifyLegacySignature(request);
+            request[REQUEST_VERIFIED] = true;
+            return true;
+          }
+          return this.verifyStandardApi(request);
+        });
+      }
+      if (accessManagement) {
+        this.verifyLegacySignature(request);
+        request[REQUEST_VERIFIED] = true;
+        return true;
+      }
     }
+
+    return this.verifyStandardApi(request);
+  }
+
+  private verifyStandardApi(request: RawBodyRequest<Request> & { [REQUEST_VERIFIED]?: boolean }): boolean {
     if (!request.path.startsWith('/api/')) {
       return true;
     }
@@ -106,19 +131,98 @@ export class ApiSignGuard implements CanActivate {
     }
   }
 
-  private async authorizeSession(request: Request, authorize: NonNullable<AgentAccessConfig['authorize']>): Promise<boolean> {
-    const access = await authorize(request);
-    if (!access?.scope) {
-      throw new UnauthorizedException('Agent session is unauthorized');
+  private async authorizeSession(request: Request, config: AgentAccessOptions): Promise<boolean> {
+    // 1. 优先支持既有 authorize 回调，并在携带 userId/roles/department 或动态租户策略时自动叠加动态绑定
+    if (config.authorize) {
+      const baseAccess = await config.authorize(request);
+      if (!baseAccess?.scope) {
+        throw new UnauthorizedException('Agent session is unauthorized');
+      }
+      if (this.accessControl) {
+        const identity = config.resolveIdentity ? await config.resolveIdentity(request) : null;
+        const shouldResolve = Boolean(
+          identity
+          || baseAccess.userId
+          || baseAccess.department
+          || (baseAccess.roles && baseAccess.roles.length > 0),
+        );
+        if (shouldResolve) {
+          const resolved = await this.accessControl.resolveBusinessIdentityAccess(
+            identity ?? {
+              userId: baseAccess.userId,
+              roles: baseAccess.roles,
+              department: baseAccess.department,
+              scope: baseAccess.scope,
+              admin: baseAccess.admin,
+            },
+            baseAccess,
+          );
+          if (!resolved.allowed) {
+            throw new ForbiddenException(`Agent session access denied (${resolved.reason})`);
+          }
+          request.agentRunAccess = resolved.access;
+          return true;
+        }
+        // 即便未提供用户身份，也检查对应动态租户（scope）是否被禁用或配置了强制 ragFilter
+        const snapshot = await this.accessControl.loadSnapshot();
+        const scopePolicy = snapshot.scopes[baseAccess.scope];
+        if (scopePolicy) {
+          if (scopePolicy.enabled === false) {
+            throw new ForbiddenException(`Tenant scope "${baseAccess.scope}" is disabled`);
+          }
+          const mergedRagFilter = scopePolicy.ragFilter
+            ? { ...(baseAccess.ragFilter ?? {}), ...scopePolicy.ragFilter }
+            : baseAccess.ragFilter;
+          request.agentRunAccess = {
+            ...baseAccess,
+            ...(baseAccess.agents === undefined && scopePolicy.defaultAgents ? { agents: [...scopePolicy.defaultAgents] } : {}),
+            ...(baseAccess.skills === undefined && scopePolicy.defaultSkills ? { skills: [...scopePolicy.defaultSkills] } : {}),
+            ...(mergedRagFilter ? { ragFilter: mergedRagFilter } : {}),
+          };
+          return true;
+        }
+      }
+      request.agentRunAccess = baseAccess;
+      return true;
     }
-    request.agentRunAccess = access;
-    return true;
+
+    // 2. 纯模式 B：由 ai.access.resolveIdentity 提取业务用户身份，交由动态绑定表计算权限与配额
+    if (config.resolveIdentity) {
+      const identity = await config.resolveIdentity(request);
+      if (!identity) {
+        throw new UnauthorizedException('Agent session is unauthorized');
+      }
+      if (!this.accessControl) {
+        if (!identity.scope) {
+          throw new UnauthorizedException('Agent session is unauthorized');
+        }
+        request.agentRunAccess = {
+          scope: identity.scope,
+          ...(identity.userId ? { userId: identity.userId } : {}),
+          ...(identity.roles ? { roles: identity.roles } : {}),
+          ...(identity.department ? { department: identity.department } : {}),
+          ...(identity.admin === true ? { admin: true } : {}),
+        };
+        return true;
+      }
+      const resolved = await this.accessControl.resolveBusinessIdentityAccess(identity);
+      if (!resolved.allowed) {
+        if (resolved.reason === 'unmapped') {
+          throw new UnauthorizedException('Business user is not mapped to any tenant scope');
+        }
+        throw new ForbiddenException(`Business user access denied (${resolved.reason})`);
+      }
+      request.agentRunAccess = resolved.access;
+      return true;
+    }
+
+    throw new UnauthorizedException('Agent session is unauthorized');
   }
 
-  private async verifyAgentSignature(request: RawBodyRequest<Request>, keys?: AgentAccessConfig['keys']): Promise<void> {
+  private async verifyAgentSignature(request: RawBodyRequest<Request>, keys?: AgentAccessOptions['keys']): Promise<void> {
     const { 'x-agent-key-id': keyId, 'x-agent-nonce': nonce, s_t: timestamp, s_sign: signature } = request.headers;
     const now = Date.now();
-    if (typeof keyId !== 'string' || !keys || !Object.hasOwn(keys, keyId)
+    if (typeof keyId !== 'string' || !keyId.trim()
       || typeof nonce !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(nonce)
       || typeof timestamp !== 'string' || !/^\d{13}$/.test(timestamp)
       || Math.abs(now - Number(timestamp)) > signingWindowMs
@@ -128,12 +232,46 @@ export class ApiSignGuard implements CanActivate {
       throw new UnauthorizedException('Invalid Agent signature');
     }
 
-    const key = keys[keyId];
-    if (typeof key?.secret !== 'string' || !key.secret.trim()) {
-      throw new UnauthorizedException('Invalid Agent signature');
+    let secret: string;
+    let resolvedAccess: AgentRunAccess;
+    let isDynamic = false;
+
+    if (this.accessControl) {
+      const resolved = await this.accessControl.resolveApiKeyForAuth(keyId);
+      if (!resolved.allowed) {
+        if (resolved.reason === 'disabled' || resolved.reason === 'expired' || resolved.reason === 'scope_disabled') {
+          throw new ForbiddenException(`API key "${keyId}" is unavailable (${resolved.reason})`);
+        }
+        throw new UnauthorizedException('Invalid Agent signature');
+      }
+      secret = resolved.secret;
+      resolvedAccess = resolved.access;
+      isDynamic = resolved.source === 'dynamic';
+    } else {
+      if (!keys || !Object.hasOwn(keys, keyId)) {
+        throw new UnauthorizedException('Invalid Agent signature');
+      }
+      const key = keys[keyId];
+      if (typeof key?.secret !== 'string' || !key.secret.trim()) {
+        throw new UnauthorizedException('Invalid Agent signature');
+      }
+      secret = key.secret;
+      resolvedAccess = {
+        scope: key.scope || keyId,
+        keyId,
+        agents: key.agents,
+        ...(key.skills ? { skills: key.skills } : {}),
+        ...(key.ragRead === true ? { ragRead: true } : {}),
+        ...(key.ingest === true ? { ingest: true } : {}),
+        ...(key.approve === true ? { approve: true } : {}),
+        ...(key.admin === true ? { admin: true } : {}),
+        ...(key.ragFilter ? { ragFilter: key.ragFilter } : {}),
+        ...(key.quota ? { quota: key.quota } : {}),
+      };
     }
+
     const expected = agentRequestSignature(
-      key.secret, keyId, request.method, request.originalUrl, timestamp, nonce, request.rawBody ?? '',
+      secret, keyId, request.method, request.originalUrl, timestamp, nonce, request.rawBody ?? '',
     );
     if (!timingSafeEqual(expected, Buffer.from(signature, 'hex'))) {
       throw new UnauthorizedException('Invalid Agent signature');
@@ -146,16 +284,10 @@ export class ApiSignGuard implements CanActivate {
       throw new UnauthorizedException('Agent signature nonce was already used');
     }
 
-    request.agentRunAccess = {
-      scope: key.scope || keyId,
-      keyId,
-      agents: key.agents,
-      ...(key.skills ? { skills: key.skills } : {}),
-      ...(key.ragRead === true ? { ragRead: true } : {}),
-      ...(key.ingest === true ? { ingest: true } : {}),
-      ...(key.approve === true ? { approve: true } : {}),
-      ...(key.ragFilter ? { ragFilter: key.ragFilter } : {}),
-      ...(key.quota ? { quota: key.quota } : {}),
-    };
+    if (isDynamic) {
+      this.accessControl?.touchDynamicKeyUsage(keyId);
+    }
+
+    request.agentRunAccess = resolvedAccess;
   }
 }

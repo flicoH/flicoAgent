@@ -1,5 +1,6 @@
+import type { AccessPolicyStore } from '../ai/access/access-policy.interface';
 import type { NonceStoreOptions } from '../ai/access/nonce-store';
-import type { AgentRunAccess, EmbeddingProvider, LlmProvider } from '../ai/contracts';
+import type { AgentRunAccess, BusinessIdentity, EmbeddingProvider, LlmProvider } from '../ai/contracts';
 import type { GuardrailConfig } from '../ai/guardrail/guardrail.interface';
 import type { McpConfig } from '../ai/mcp/mcp.types';
 import type { RagOptions } from '../ai/rag/rag.interface';
@@ -147,10 +148,42 @@ export interface AiStoreOptions {
   memory?: string | MemoryStoreOptions;
 }
 
+export type AccessPolicyStoreDriver = 'file' | 'memory' | 'mysql' | 'redis';
+
+export interface AccessPolicyStoreOptions {
+  /** 动态访问策略存储后端：'file'（默认）、'memory'、'mysql'、'redis' */
+  driver?: AccessPolicyStoreDriver;
+  /** file 驱动落盘路径，默认 'data/access-policies.json' */
+  path?: string;
+  /** mysql / redis 命名空间隔离键，默认 'default' */
+  namespace?: string;
+  /** redis 键前缀，默认 'flico' */
+  prefix?: string;
+  /** redis 客户端实例 */
+  client?: RedisLikeClient;
+  /** 业务自定义 AccessPolicyStore 实例或工厂 */
+  use?: AccessPolicyStore | ((config: ConfigService) => AccessPolicyStore | Promise<AccessPolicyStore>);
+}
+
+export interface AccessManagementOptions {
+  /** 是否启用 /api/ai/access/* 动态管理接口，默认 true */
+  enabled?: boolean;
+  /** 未配置任何静态鉴权且尚无动态管理员时，是否允许本地开发模式通过 Legacy Session 签名访问管理接口，默认 true */
+  allowLocalAdmin?: boolean;
+}
+
 export interface AgentAccessOptions {
   authorize?: (request: any) => AgentRunAccess | null | Promise<AgentRunAccess | null>;
+  /** 模式 B 业务身份解析回调：返回当前登录用户的 userId / roles / department / scope，由框架自动匹配动态绑定与配额 */
+  resolveIdentity?: (request: any) => BusinessIdentity | null | Promise<BusinessIdentity | null>;
   keys?: Record<string, AgentRunAccess & { secret: string }>;
   nonceStore?: NonceStoreOptions;
+  /** 动态租户/API Key/业务账号绑定持久化存储配置 */
+  store?: string | AccessPolicyStoreOptions;
+  /** 动态 API Key Secret 落盘加密主密钥（AES-256-GCM，缺省尝试读取 FLICO_ACCESS_ENCRYPTION_KEY） */
+  encryptionKey?: string;
+  /** 管理接口开关与本地引导选项 */
+  management?: AccessManagementOptions;
 }
 
 export interface HttpToolOptions {
@@ -280,6 +313,8 @@ export interface BootstrapOptions {
   port?: number;
   host?: string;
   shutdownHooks?: boolean;
+  /** HTTP JSON 请求体大小上限（支持多格式 Base64 文档上传），默认 '20mb' */
+  bodyLimit?: string;
   db?: unknown;
   apiSignVerify?: ApiSignVerifyOptions;
   agentConfig?: AgentConfigOptions;

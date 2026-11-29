@@ -1,9 +1,21 @@
 {
   "openapi": "3.1.0",
-  "info": {"title": "flicoAgent AI HTTP API", "version": "1.0.1"},
+  "info": {
+    "title": "flicoAgent AI HTTP API",
+    "version": "1.0.1"
+  },
   "security": [
-    {"signature": [], "timestamp": [], "keyId": [], "nonce": []},
-    {"signature": [], "timestamp": [], "session": []}
+    {
+      "signature": [],
+      "timestamp": [],
+      "keyId": [],
+      "nonce": []
+    },
+    {
+      "signature": [],
+      "timestamp": [],
+      "session": []
+    }
   ],
   "paths": {
     "/api/ai/quota": {
@@ -17,15 +29,24 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "success": {"const": true},
-                    "data": {"$ref": "#/components/schemas/QuotaStatus"}
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/QuotaStatus"
+                    }
                   },
-                  "required": ["success", "data"]
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "401": {"description": "未通过 AI 身份验证。"}
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          }
         }
       }
     },
@@ -36,11 +57,34 @@
           {
             "name": "limit",
             "in": "query",
-            "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            },
             "required": false
           },
-          {"name": "offset", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 0}, "required": false},
-          {"name": "agent", "in": "query", "schema": {"type": "string", "minLength": 1, "maxLength": 128}, "required": false}
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            },
+            "required": false
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "required": false
+          }
         ],
         "responses": {
           "200": {
@@ -50,31 +94,64 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "success": {"const": true},
+                    "success": {
+                      "const": true
+                    },
                     "data": {
                       "type": "object",
                       "properties": {
-                        "limit": {"type": "integer", "minimum": 1},
-                        "offset": {"type": "integer", "minimum": 0},
-                        "items": {"type": "array", "items": {"$ref": "#/components/schemas/ThreadSummary"}}
+                        "limit": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "offset": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/ThreadSummary"
+                          }
+                        }
                       },
-                      "required": ["limit", "offset", "items"]
+                      "required": [
+                        "limit",
+                        "offset",
+                        "items"
+                      ]
                     }
                   },
-                  "required": ["success", "data"]
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "400": {"description": "分页参数无效。"},
-          "401": {"description": "未通过 AI 身份验证。"}
+          "400": {
+            "description": "分页参数无效。"
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          }
         }
       }
     },
     "/api/ai/threads/{threadId}": {
       "get": {
         "summary": "查询单个会话线程的历史消息与摘要",
-        "parameters": [{"name": "threadId", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "parameters": [
+          {
+            "name": "threadId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功。",
@@ -82,28 +159,61 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "properties": {"success": {"const": true}, "data": {"$ref": "#/components/schemas/ThreadDetail"}},
-                  "required": ["success", "data"]
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/ThreadDetail"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "400": {"description": "threadId 无效。"},
-          "401": {"description": "未通过 AI 身份验证。"},
-          "404": {"description": "线程不存在或无权访问。"}
+          "400": {
+            "description": "threadId 无效。"
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "404": {
+            "description": "线程不存在或无权访问。"
+          }
         }
       },
       "patch": {
         "summary": "更新会话线程标题",
-        "parameters": [{"name": "threadId", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "parameters": [
+          {
+            "name": "threadId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 200}},
-                "required": ["title"]
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  }
+                },
+                "required": [
+                  "title"
+                ]
               }
             }
           }
@@ -115,20 +225,45 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "properties": {"success": {"const": true}, "data": {"$ref": "#/components/schemas/ThreadSummary"}},
-                  "required": ["success", "data"]
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/ThreadSummary"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "400": {"description": "title 或 threadId 无效。"},
-          "401": {"description": "未通过 AI 身份验证。"},
-          "404": {"description": "线程不存在或无权访问。"}
+          "400": {
+            "description": "title 或 threadId 无效。"
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "404": {
+            "description": "线程不存在或无权访问。"
+          }
         }
       },
       "delete": {
         "summary": "删除会话线程及其历史记忆",
-        "parameters": [{"name": "threadId", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "parameters": [
+          {
+            "name": "threadId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功。",
@@ -137,28 +272,58 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "success": {"const": true},
+                    "success": {
+                      "const": true
+                    },
                     "data": {
                       "type": "object",
-                      "properties": {"threadId": {"type": "string"}, "deleted": {"const": true}},
-                      "required": ["threadId", "deleted"]
+                      "properties": {
+                        "threadId": {
+                          "type": "string"
+                        },
+                        "deleted": {
+                          "const": true
+                        }
+                      },
+                      "required": [
+                        "threadId",
+                        "deleted"
+                      ]
                     }
                   },
-                  "required": ["success", "data"]
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "400": {"description": "threadId 无效。"},
-          "401": {"description": "未通过 AI 身份验证。"},
-          "404": {"description": "线程不存在或无权访问。"}
+          "400": {
+            "description": "threadId 无效。"
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "404": {
+            "description": "线程不存在或无权访问。"
+          }
         }
       }
     },
     "/api/ai/threads/{threadId}/clear": {
       "post": {
         "summary": "清空会话线程消息与摘要（保留线程记录与标题）",
-        "parameters": [{"name": "threadId", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "parameters": [
+          {
+            "name": "threadId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功。",
@@ -166,15 +331,31 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "properties": {"success": {"const": true}, "data": {"$ref": "#/components/schemas/ThreadSummary"}},
-                  "required": ["success", "data"]
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/ThreadSummary"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "400": {"description": "threadId 无效。"},
-          "401": {"description": "未通过 AI 身份验证。"},
-          "404": {"description": "线程不存在或无权访问。"}
+          "400": {
+            "description": "threadId 无效。"
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "404": {
+            "description": "线程不存在或无权访问。"
+          }
         }
       }
     },
@@ -185,10 +366,24 @@
           {
             "name": "limit",
             "in": "query",
-            "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            },
             "required": false
           },
-          {"name": "offset", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 0}, "required": false}
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            },
+            "required": false
+          }
         ],
         "responses": {
           "200": {
@@ -198,128 +393,58 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "success": {"const": true},
+                    "success": {
+                      "const": true
+                    },
                     "data": {
                       "type": "object",
                       "properties": {
-                        "limit": {"type": "integer", "minimum": 0},
-                        "offset": {"type": "integer", "minimum": 0},
-                        "items": {"type": "array", "items": {"$ref": "#/components/schemas/RunSummary"}}
+                        "limit": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "offset": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/RunSummary"
+                          }
+                        }
                       },
-                      "required": ["limit", "offset", "items"]
+                      "required": [
+                        "limit",
+                        "offset",
+                        "items"
+                      ]
                     }
                   },
-                  "required": ["success", "data"]
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "401": {"description": "未通过 AI 身份验证。"},
-          "400": {"description": "分页参数无效。"}
+          "400": {
+            "description": "分页参数无效。"
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          }
         }
       },
       "post": {
         "summary": "异步提交 Agent 运行",
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AgentRunRequest"}}}},
-        "responses": {
-          "202": {
-            "description": "成功。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {"success": {"const": true}, "data": {"$ref": "#/components/schemas/RunSummary"}},
-                  "required": ["success", "data"]
-                }
-              }
-            }
-          },
-          "401": {"description": "未通过 AI 身份验证。"},
-          "403": {"description": "调用方缺少此操作所需权限。"},
-          "404": {"description": "Agent 未注册。"},
-          "429": {"description": "后台运行队列已满，可稍后重试。"}
-        }
-      }
-    },
-    "/api/ai/agent/runs/{runId}": {
-      "get": {
-        "summary": "查询运行详情",
-        "parameters": [{"name": "runId", "in": "path", "required": true, "schema": {"type": "string"}}],
-        "responses": {
-          "200": {
-            "description": "成功。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "success": {"const": true},
-                    "data": {"allOf": [{"$ref": "#/components/schemas/RunSummary"}, {"$ref": "#/components/schemas/RunResult"}]}
-                  },
-                  "required": ["success", "data"]
-                }
-              }
-            }
-          },
-          "401": {"description": "未通过 AI 身份验证。"},
-          "404": {"description": "运行不存在或无权访问。"}
-        }
-      }
-    },
-    "/api/ai/agent/runs/{runId}/events": {
-      "get": {
-        "summary": "订阅按 ID 持久化的运行",
-        "description": "断开订阅不取消后台运行。",
-        "parameters": [
-          {"name": "runId", "in": "path", "required": true, "schema": {"type": "string"}},
-          {"name": "after", "in": "query", "schema": {"type": "integer", "minimum": 0}, "required": false}
-        ],
-        "responses": {
-          "200": {
-            "description": "start → step（带 sequence）/ status → done。事件数据是 JSON。",
-            "content": {"text/event-stream": {"schema": {"type": "string"}}}
-          },
-          "401": {"description": "未通过 AI 身份验证。"},
-          "404": {"description": "运行不存在或无权访问。"},
-          "400": {"description": "步骤序号无效。"}
-        }
-      }
-    },
-    "/api/ai/agent/runs/{runId}/cancel": {
-      "post": {
-        "summary": "取消运行",
-        "parameters": [{"name": "runId", "in": "path", "required": true, "schema": {"type": "string"}}],
-        "responses": {
-          "200": {
-            "description": "成功。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {"success": {"const": true}, "data": {"$ref": "#/components/schemas/RunSummary"}},
-                  "required": ["success", "data"]
-                }
-              }
-            }
-          },
-          "401": {"description": "未通过 AI 身份验证。"},
-          "404": {"description": "运行不存在或无权访问。"},
-          "409": {"description": "运行已进入其他终态。"}
-        }
-      }
-    },
-    "/api/ai/agent/runs/{runId}/approval": {
-      "post": {
-        "summary": "批准或拒绝一个待批调用",
-        "parameters": [{"name": "runId", "in": "path", "required": true, "schema": {"type": "string"}}],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "properties": {"approvalId": {"type": "string", "format": "uuid"}, "approved": {"type": "boolean"}},
-                "required": ["approvalId", "approved"]
+                "$ref": "#/components/schemas/AgentRunRequest"
               }
             }
           }
@@ -331,17 +456,257 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "properties": {"success": {"const": true}, "data": {"$ref": "#/components/schemas/RunSummary"}},
-                  "required": ["success", "data"]
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/RunSummary"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "401": {"description": "未通过 AI 身份验证。"},
-          "403": {"description": "调用方缺少此操作所需权限。"},
-          "404": {"description": "运行不存在或无权访问。"},
-          "409": {"description": "审批 ID 已失效或已被处理。"},
-          "429": {"description": "后台运行队列已满，可稍后重试。"}
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "403": {
+            "description": "调用方缺少此操作所需权限。"
+          },
+          "404": {
+            "description": "Agent 未注册。"
+          },
+          "429": {
+            "description": "后台运行队列已满，可稍后重试。"
+          }
+        }
+      }
+    },
+    "/api/ai/agent/runs/{runId}": {
+      "get": {
+        "summary": "查询运行详情",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/RunSummary"
+                        },
+                        {
+                          "$ref": "#/components/schemas/RunResult"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "404": {
+            "description": "运行不存在或无权访问。"
+          }
+        }
+      }
+    },
+    "/api/ai/agent/runs/{runId}/events": {
+      "get": {
+        "summary": "订阅按 ID 持久化的运行",
+        "description": "断开订阅不取消后台运行。",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "start → step（带 sequence）/ status → done。事件数据是 JSON。",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "步骤序号无效。"
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "404": {
+            "description": "运行不存在或无权访问。"
+          }
+        }
+      }
+    },
+    "/api/ai/agent/runs/{runId}/cancel": {
+      "post": {
+        "summary": "取消运行",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/RunSummary"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "404": {
+            "description": "运行不存在或无权访问。"
+          },
+          "409": {
+            "description": "运行已进入其他终态。"
+          }
+        }
+      }
+    },
+    "/api/ai/agent/runs/{runId}/approval": {
+      "post": {
+        "summary": "批准或拒绝一个待批调用",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "approvalId": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "approved": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "approvalId",
+                  "approved"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/RunSummary"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "403": {
+            "description": "调用方缺少此操作所需权限。"
+          },
+          "404": {
+            "description": "运行不存在或无权访问。"
+          },
+          "409": {
+            "description": "审批 ID 已失效或已被处理。"
+          },
+          "429": {
+            "description": "后台运行队列已满，可稍后重试。"
+          }
         }
       }
     },
@@ -357,23 +722,43 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "success": {"const": true},
+                    "success": {
+                      "const": true
+                    },
                     "data": {
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "properties": {"docId": {"type": "string"}, "chunks": {"type": "integer", "minimum": 0}},
-                        "required": ["docId", "chunks"]
+                        "properties": {
+                          "docId": {
+                            "type": "string"
+                          },
+                          "chunks": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        },
+                        "required": [
+                          "docId",
+                          "chunks"
+                        ]
                       }
                     }
                   },
-                  "required": ["success", "data"]
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "401": {"description": "未通过 AI 身份验证。"},
-          "403": {"description": "调用方缺少此操作所需权限。"}
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "403": {
+            "description": "调用方缺少此操作所需权限。"
+          }
         }
       },
       "delete": {
@@ -382,7 +767,21 @@
         "requestBody": {
           "required": true,
           "content": {
-            "application/json": {"schema": {"type": "object", "properties": {"docId": {"type": "string", "minLength": 1, "maxLength": 1024}}, "required": ["docId"]}}
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "docId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  }
+                },
+                "required": [
+                  "docId"
+                ]
+              }
+            }
           }
         },
         "responses": {
@@ -393,22 +792,63 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "success": {"const": true},
+                    "success": {
+                      "const": true
+                    },
                     "data": {
                       "type": "object",
-                      "properties": {"docId": {"type": "string"}, "removed": {"type": "integer", "minimum": 0}},
-                      "required": ["docId", "removed"]
+                      "properties": {
+                        "docId": {
+                          "type": "string"
+                        },
+                        "removed": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "docId",
+                        "removed"
+                      ]
                     }
                   },
-                  "required": ["success", "data"]
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "401": {"description": "未通过 AI 身份验证。"},
-          "403": {"description": "调用方缺少此操作所需权限。"},
-          "400": {"description": "docId 参数无效。"},
-          "404": {"description": "文档未建立索引。"}
+          "400": {
+            "description": "docId 参数无效。"
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "403": {
+            "description": "调用方缺少此操作所需权限。"
+          },
+          "404": {
+            "description": "文档未建立索引。"
+          }
+        }
+      },
+      "post": {
+        "summary": "单文档增量入库（支持纯文本或 Base64 多格式 PDF/DOCX/XLSX/CSV/HTML 上传及自动打标）",
+        "tags": [
+          "RAG"
+        ],
+        "responses": {
+          "201": {
+            "description": "增量入库成功"
+          },
+          "400": {
+            "description": "参数非法"
+          },
+          "403": {
+            "description": "权限不足或跨 scope 越权"
+          }
         }
       }
     },
@@ -423,15 +863,31 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "properties": {"success": {"const": true}, "data": {"$ref": "#/components/schemas/RagIngestResult"}},
-                  "required": ["success", "data"]
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/RagIngestResult"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "401": {"description": "未通过 AI 身份验证。"},
-          "403": {"description": "调用方缺少此操作所需权限。"},
-          "404": {"description": "配置的本地源目录不存在，旧索引保留。"}
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "403": {
+            "description": "调用方缺少此操作所需权限。"
+          },
+          "404": {
+            "description": "配置的本地源目录不存在，旧索引保留。"
+          }
         }
       }
     },
@@ -446,11 +902,23 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "query": {"type": "string", "minLength": 1, "maxLength": 4096},
-                  "topK": {"type": "integer", "minimum": 1, "maximum": 100},
-                  "filter": {"$ref": "#/components/schemas/RagFilter"}
+                  "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                  },
+                  "topK": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "filter": {
+                    "$ref": "#/components/schemas/RagFilter"
+                  }
                 },
-                "required": ["query"]
+                "required": [
+                  "query"
+                ]
               }
             }
           }
@@ -463,21 +931,41 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "success": {"const": true},
+                    "success": {
+                      "const": true
+                    },
                     "data": {
                       "type": "object",
-                      "properties": {"hits": {"type": "array", "items": {"$ref": "#/components/schemas/RagHit"}}},
-                      "required": ["hits"]
+                      "properties": {
+                        "hits": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/RagHit"
+                          }
+                        }
+                      },
+                      "required": [
+                        "hits"
+                      ]
                     }
                   },
-                  "required": ["success", "data"]
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "400": {"description": "query、topK 或 filter 参数无效。"},
-          "401": {"description": "未通过 AI 身份验证。"},
-          "403": {"description": "调用方缺少此操作所需权限。"}
+          "400": {
+            "description": "query、topK 或 filter 参数无效。"
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "403": {
+            "description": "调用方缺少此操作所需权限。"
+          }
         }
       }
     },
@@ -485,7 +973,18 @@
       "get": {
         "summary": "按引用的 chunkId 定位切片",
         "description": "需要 ragRead 或 ingest 权限。只查询当前索引，历史版本可通过运行 Trace 回看。",
-        "parameters": [{"name": "id", "in": "query", "schema": {"type": "string", "minLength": 1, "maxLength": 4096}, "required": true}],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "required": true
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功。",
@@ -493,16 +992,34 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "properties": {"success": {"const": true}, "data": {"$ref": "#/components/schemas/RagChunk"}},
-                  "required": ["success", "data"]
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/RagChunk"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "400": {"description": "id 参数无效。"},
-          "401": {"description": "未通过 AI 身份验证。"},
-          "403": {"description": "调用方缺少此操作所需权限。"},
-          "404": {"description": "切片不存在于当前索引。"}
+          "400": {
+            "description": "id 参数无效。"
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "403": {
+            "description": "调用方缺少此操作所需权限。"
+          },
+          "404": {
+            "description": "切片不存在于当前索引。"
+          }
         }
       }
     },
@@ -518,16 +1035,30 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "success": {"const": true},
-                    "data": {"type": "array", "items": {"$ref": "#/components/schemas/WikiPageSummary"}}
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/WikiPageSummary"
+                      }
+                    }
                   },
-                  "required": ["success", "data"]
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "401": {"description": "未通过 AI 身份验证。"},
-          "403": {"description": "调用方缺少此操作所需权限。"}
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "403": {
+            "description": "调用方缺少此操作所需权限。"
+          }
         }
       }
     },
@@ -535,7 +1066,18 @@
       "get": {
         "summary": "读取 Wiki 页面与原文依据",
         "description": "需要 ragRead 或 ingest 权限。",
-        "parameters": [{"name": "id", "in": "query", "schema": {"type": "string", "minLength": 1, "maxLength": 80}, "required": true}],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "required": true
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功。",
@@ -543,16 +1085,34 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "properties": {"success": {"const": true}, "data": {"$ref": "#/components/schemas/WikiPage"}},
-                  "required": ["success", "data"]
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/WikiPage"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "400": {"description": "id 参数无效。"},
-          "401": {"description": "未通过 AI 身份验证。"},
-          "403": {"description": "调用方缺少此操作所需权限。"},
-          "404": {"description": "页面不存在于当前 Wiki 索引。"}
+          "400": {
+            "description": "id 参数无效。"
+          },
+          "401": {
+            "description": "未通过 AI 身份验证。"
+          },
+          "403": {
+            "description": "调用方缺少此操作所需权限。"
+          },
+          "404": {
+            "description": "页面不存在于当前 Wiki 索引。"
+          }
         }
       }
     },
@@ -561,19 +1121,41 @@
         "summary": "模型对话",
         "requestBody": {
           "required": true,
-          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ChatRequest"}}}
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatRequest"
+              }
+            }
+          }
         },
         "responses": {
-          "201": {
-            "description": "成功。",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ChatResult"}}}
-          },
           "200": {
             "description": "框架级业务错误。",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
-          "401": {"description": "缺少有效的 AI 请求签名或业务登录授权。"},
-          "400": {"description": "缺少有效消息或消息结构错误。"}
+          "201": {
+            "description": "成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "缺少有效消息或消息结构错误。"
+          },
+          "401": {
+            "description": "缺少有效的 AI 请求签名或业务登录授权。"
+          }
         }
       }
     },
@@ -582,19 +1164,41 @@
         "summary": "流式模型对话",
         "requestBody": {
           "required": true,
-          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ChatRequest"}}}
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatRequest"
+              }
+            }
+          }
         },
         "responses": {
-          "201": {
-            "description": "delta → done，或 error。事件数据是 JSON。",
-            "content": {"text/event-stream": {"schema": {"type": "string"}}}
-          },
           "200": {
             "description": "请求 DTO 校验或框架级失败，返回业务错误。",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
-          "401": {"description": "缺少有效的 AI 请求签名或业务登录授权。"},
-          "400": {"description": "消息结构错误。"}
+          "201": {
+            "description": "delta → done，或 error。事件数据是 JSON。",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "消息结构错误。"
+          },
+          "401": {
+            "description": "缺少有效的 AI 请求签名或业务登录授权。"
+          }
         }
       }
     },
@@ -603,29 +1207,59 @@
         "summary": "运行 Agent",
         "requestBody": {
           "required": true,
-          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AgentRunRequest"}}}
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentRunRequest"
+              }
+            }
+          }
         },
         "responses": {
+          "200": {
+            "description": "框架级业务错误。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "201": {
             "description": "成功。",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "properties": {"success": {"const": true}, "data": {"$ref": "#/components/schemas/RunResult"}},
-                  "required": ["success", "data"]
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/RunResult"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
                 }
               }
             }
           },
-          "200": {
-            "description": "框架级业务错误。",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          "400": {
+            "description": "缺少输入。"
           },
-          "401": {"description": "缺少有效的 AI 请求签名或业务登录授权。"},
-          "400": {"description": "缺少输入。"},
-          "403": {"description": "无权运行该 Agent。"},
-          "404": {"description": "Agent 未注册。"}
+          "401": {
+            "description": "缺少有效的 AI 请求签名或业务登录授权。"
+          },
+          "403": {
+            "description": "无权运行该 Agent。"
+          },
+          "404": {
+            "description": "Agent 未注册。"
+          }
         }
       }
     },
@@ -634,20 +1268,44 @@
         "summary": "流式运行 Agent",
         "requestBody": {
           "required": true,
-          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AgentRunRequest"}}}
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentRunRequest"
+              }
+            }
+          }
         },
         "responses": {
-          "201": {
-            "description": "start、step、delta、delta_reset、done 或 error。delta_reset 清除当前回答的临时文本，done 的数据与同步接口相同。",
-            "content": {"text/event-stream": {"schema": {"type": "string"}}}
-          },
           "200": {
             "description": "请求 DTO 校验或框架级失败，返回业务错误。",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
-          "401": {"description": "缺少有效的 AI 请求签名或业务登录授权。"},
-          "400": {"description": "缺少输入。"},
-          "403": {"description": "无权运行该 Agent。"}
+          "201": {
+            "description": "start、step、delta、delta_reset、done 或 error。delta_reset 清除当前回答的临时文本，done 的数据与同步接口相同。",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "缺少输入。"
+          },
+          "401": {
+            "description": "缺少有效的 AI 请求签名或业务登录授权。"
+          },
+          "403": {
+            "description": "无权运行该 Agent。"
+          }
         }
       }
     },
@@ -658,15 +1316,31 @@
           {
             "name": "mode",
             "in": "query",
-            "schema": {"type": "string", "enum": ["react", "plan-and-execute", "reflection"], "default": "react"}
+            "schema": {
+              "type": "string",
+              "enum": [
+                "react",
+                "plan-and-execute",
+                "reflection"
+              ],
+              "default": "react"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "成功。",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Graph"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Graph"
+                }
+              }
+            }
           },
-          "401": {"description": "缺少有效的 AI 请求签名或业务登录授权。"}
+          "401": {
+            "description": "缺少有效的 AI 请求签名或业务登录授权。"
+          }
         }
       }
     },
@@ -677,10 +1351,19 @@
           "200": {
             "description": "成功。",
             "content": {
-              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Agent"}}}
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Agent"
+                  }
+                }
+              }
             }
           },
-          "401": {"description": "缺少有效的 AI 请求签名或业务登录授权。"}
+          "401": {
+            "description": "缺少有效的 AI 请求签名或业务登录授权。"
+          }
         }
       }
     },
@@ -691,10 +1374,16 @@
           "200": {
             "description": "成功。",
             "content": {
-              "application/json": {"schema": {"$ref": "#/components/schemas/AgentConfig"}}
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentConfig"
+                }
+              }
             }
           },
-          "401": {"description": "缺少有效的 AI 请求签名或业务登录授权。"}
+          "401": {
+            "description": "缺少有效的 AI 请求签名或业务登录授权。"
+          }
         }
       }
     },
@@ -705,10 +1394,19 @@
           "200": {
             "description": "成功。",
             "content": {
-              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Tool"}}}
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Tool"
+                  }
+                }
+              }
             }
           },
-          "401": {"description": "缺少有效的 AI 请求签名或业务登录授权。"}
+          "401": {
+            "description": "缺少有效的 AI 请求签名或业务登录授权。"
+          }
         }
       }
     },
@@ -716,7 +1414,14 @@
       "get": {
         "summary": "查询单次 Agent 运行上报的 token 用量",
         "parameters": [
-          {"name": "runId", "in": "path", "required": true, "schema": {"type": "string"}}
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
           "200": {
@@ -728,25 +1433,48 @@
                     {
                       "type": "object",
                       "properties": {
-                        "success": {"const": true},
+                        "success": {
+                          "const": true
+                        },
                         "data": {
                           "type": "object",
                           "properties": {
-                            "runId": {"type": "string"},
-                            "usage": {"oneOf": [{"$ref": "#/components/schemas/TokenUsage"}, {"type": "null"}]}
+                            "runId": {
+                              "type": "string"
+                            },
+                            "usage": {
+                              "oneOf": [
+                                {
+                                  "$ref": "#/components/schemas/TokenUsage"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
                           },
-                          "required": ["runId", "usage"]
+                          "required": [
+                            "runId",
+                            "usage"
+                          ]
                         }
                       },
-                      "required": ["success", "data"]
+                      "required": [
+                        "success",
+                        "data"
+                      ]
                     },
-                    {"$ref": "#/components/schemas/Error"}
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
                   ]
                 }
               }
             }
           },
-          "401": {"description": "缺少有效的 AI 请求签名或业务登录授权。"}
+          "401": {
+            "description": "缺少有效的 AI 请求签名或业务登录授权。"
+          }
         }
       }
     },
@@ -758,7 +1486,10 @@
             "name": "runId",
             "in": "path",
             "required": true,
-            "schema": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,128}$"}
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+            }
           }
         ],
         "responses": {
@@ -770,33 +1501,618 @@
                   "oneOf": [
                     {
                       "type": "object",
-                      "properties": {"success": {"const": true}, "data": {"$ref": "#/components/schemas/Trace"}},
-                      "required": ["success", "data"]
+                      "properties": {
+                        "success": {
+                          "const": true
+                        },
+                        "data": {
+                          "$ref": "#/components/schemas/Trace"
+                        }
+                      },
+                      "required": [
+                        "success",
+                        "data"
+                      ]
                     },
-                    {"$ref": "#/components/schemas/Error"}
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
                   ]
                 }
               }
             }
           },
-          "401": {"description": "缺少有效的 AI 请求签名或业务登录授权。"}
+          "401": {
+            "description": "缺少有效的 AI 请求签名或业务登录授权。"
+          }
         }
       }
     },
     "/api/ai/skill/{name}/invoke": {
       "post": {
         "summary": "直接调用 Skill",
-        "parameters": [{"name": "name", "in": "path", "required": true, "schema": {"type": "string"}}],
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {}}}},
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        },
         "responses": {
-          "201": {"description": "成功。", "content": {"application/json": {"schema": {}}}},
           "200": {
             "description": "框架级业务错误。",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
-          "401": {"description": "缺少有效的 AI 请求签名或业务登录授权。"},
-          "400": {"description": "参数不符合 Skill 的 JSON Schema。"},
-          "403": {"description": "无权直接调用该 Skill。"}
+          "201": {
+            "description": "成功。",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "参数不符合 Skill 的 JSON Schema。"
+          },
+          "401": {
+            "description": "缺少有效的 AI 请求签名或业务登录授权。"
+          },
+          "403": {
+            "description": "无权直接调用该 Skill。"
+          }
+        }
+      }
+    },
+    "/api/ai/access/me": {
+      "get": {
+        "summary": "Get current authenticated identity and access management eligibility",
+        "responses": {
+          "200": {
+            "description": "Current caller identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ai/access/overview": {
+      "get": {
+        "summary": "Get dual-mode multi-tenant access overview (scopes, API keys, user bindings, live daily usage)",
+        "responses": {
+          "200": {
+            "description": "Access overview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin permission required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ai/access/scopes": {
+      "get": {
+        "summary": "List managed tenant scope policies",
+        "responses": {
+          "200": {
+            "description": "Scope policies",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create or update a tenant scope policy",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved scope policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ai/access/scopes/{scope}": {
+      "patch": {
+        "summary": "Update a tenant scope policy",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated scope policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a tenant scope policy",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted scope policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ai/access/keys": {
+      "get": {
+        "summary": "List static and dynamic API keys (desensitized)",
+        "responses": {
+          "200": {
+            "description": "API keys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create a dynamic API key (returns plaintext secret once)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created API key with one-time secret",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ai/access/keys/{keyId}": {
+      "patch": {
+        "summary": "Update a dynamic API key",
+        "parameters": [
+          {
+            "name": "keyId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a dynamic API key",
+        "parameters": [
+          {
+            "name": "keyId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ai/access/keys/{keyId}/rotate": {
+      "post": {
+        "summary": "Rotate a dynamic API key secret (returns new plaintext secret once)",
+        "parameters": [
+          {
+            "name": "keyId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rotated API key with one-time secret",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ai/access/bindings": {
+      "get": {
+        "summary": "List business user/role/department bindings (Mode B)",
+        "responses": {
+          "200": {
+            "description": "User bindings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create a business user/role/department binding",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created binding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ai/access/bindings/{id}": {
+      "patch": {
+        "summary": "Update a business binding",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated binding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a business binding",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted binding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ai/access/preview": {
+      "post": {
+        "summary": "Simulate effective permissions, RAG ACL, and quotas for a key or business identity",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preview result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ai/rag/documents/tags": {
+      "patch": {
+        "summary": "在线修改文档级标签（set / add / remove，原地更新切片元数据）",
+        "tags": [
+          "RAG"
+        ],
+        "responses": {
+          "200": {
+            "description": "标签更新成功"
+          },
+          "404": {
+            "description": "文档不存在或无权限"
+          }
+        }
+      }
+    },
+    "/api/ai/rag/rebuild/async": {
+      "post": {
+        "summary": "异步发起知识库全量重建任务",
+        "tags": [
+          "RAG"
+        ],
+        "responses": {
+          "202": {
+            "description": "已受理异步重建任务并返回 jobId"
+          }
+        }
+      }
+    },
+    "/api/ai/rag/rebuild/jobs": {
+      "get": {
+        "summary": "查询近期异步重建任务列表",
+        "tags": [
+          "RAG"
+        ],
+        "responses": {
+          "200": {
+            "description": "任务列表"
+          }
+        }
+      }
+    },
+    "/api/ai/rag/rebuild/jobs/{jobId}": {
+      "get": {
+        "summary": "查询指定异步重建任务状态与进度",
+        "tags": [
+          "RAG"
+        ],
+        "responses": {
+          "200": {
+            "description": "任务详情与进度"
+          },
+          "404": {
+            "description": "任务不存在"
+          }
+        }
+      }
+    },
+    "/api/ai/rag/chunks": {
+      "get": {
+        "summary": "按文档或标签分页查询当前 ACL 可见的切片列表",
+        "tags": [
+          "RAG"
+        ],
+        "responses": {
+          "200": {
+            "description": "切片分页结果"
+          }
+        }
+      }
+    },
+    "/api/ai/rag/chunks/tags": {
+      "patch": {
+        "summary": "在线修改单个或批量切片标签（set / add / remove）",
+        "tags": [
+          "RAG"
+        ],
+        "responses": {
+          "200": {
+            "description": "切片标签更新成功"
+          },
+          "404": {
+            "description": "切片不存在或无权限"
+          }
+        }
+      }
+    },
+    "/api/ai/rag/tags": {
+      "get": {
+        "summary": "聚合当前 ACL 可见范围的标签统计与打标配置摘要",
+        "tags": [
+          "RAG"
+        ],
+        "responses": {
+          "200": {
+            "description": "标签统计与打标配置"
+          }
+        }
+      }
+    },
+    "/api/ai/rag/tagging/rules": {
+      "get": {
+        "summary": "查询服务端规则打标器与 LLM 自动打标配置",
+        "tags": [
+          "RAG"
+        ],
+        "responses": {
+          "200": {
+            "description": "规则与 LLM 打标配置摘要"
+          }
+        }
+      }
+    },
+    "/api/ai/rag/tags/auto": {
+      "post": {
+        "summary": "在线对已索引文档或切片运行规则打标器 / LLM 自动打标签（支持临时规则与 dryRun 预览）",
+        "tags": [
+          "RAG"
+        ],
+        "responses": {
+          "201": {
+            "description": "自动打标或试跑预览结果"
+          }
         }
       }
     }
@@ -809,14 +2125,24 @@
         "name": "s_sign",
         "description": "浏览器会话模式使用兼容签名，服务间调用使用 HMAC-SHA256。"
       },
-      "timestamp": {"type": "apiKey", "in": "header", "name": "s_t", "description": "13 位 Unix 毫秒时间戳。"},
+      "timestamp": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "s_t",
+        "description": "13 位 Unix 毫秒时间戳。"
+      },
       "keyId": {
         "type": "apiKey",
         "in": "header",
         "name": "x-agent-key-id",
         "description": "服务间调用方的 key ID。"
       },
-      "nonce": {"type": "apiKey", "in": "header", "name": "x-agent-nonce", "description": "每个服务间请求的唯一随机值。"},
+      "nonce": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-agent-nonce",
+        "description": "每个服务间请求的唯一随机值。"
+      },
       "session": {
         "type": "apiKey",
         "in": "cookie",
@@ -828,108 +2154,313 @@
       "Citation": {
         "type": "object",
         "properties": {
-          "ref": {"type": "string"}, "docId": {"type": "string"}, "chunkId": {"type": "string"}, "score": {"type": "number"},
-          "kind": {"const": "wiki"},
-          "pageId": {"type": "string", "description": "Wiki 引用所属的页面 ID。"}
+          "ref": {
+            "type": "string"
+          },
+          "docId": {
+            "type": "string"
+          },
+          "chunkId": {
+            "type": "string"
+          },
+          "score": {
+            "type": "number"
+          },
+          "kind": {
+            "const": "wiki"
+          },
+          "pageId": {
+            "type": "string",
+            "description": "Wiki 引用所属的页面 ID。"
+          }
         },
-        "required": ["ref", "docId", "chunkId", "score"]
+        "required": [
+          "ref",
+          "docId",
+          "chunkId",
+          "score"
+        ]
       },
       "PendingApproval": {
         "type": "object",
-        "properties": {"id": {"type": "string", "format": "uuid"}, "kind": {"enum": ["skill", "tool"]}, "name": {"type": "string"}, "input": {}},
-        "required": ["id", "kind", "name", "input"]
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "enum": [
+              "skill",
+              "tool"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "input": {}
+        },
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "input"
+        ]
       },
       "RunSummary": {
         "type": "object",
         "properties": {
-          "runId": {"type": "string"},
-          "agent": {"type": "string"},
-          "threadId": {"type": "string"},
-          "status": {"enum": ["queued", "running", "waiting_approval", "succeeded", "failed", "cancelled", "interrupted"]},
-          "createdAt": {"type": "string", "format": "date-time"},
-          "updatedAt": {"type": "string", "format": "date-time"},
-          "usage": {"$ref": "#/components/schemas/TokenUsage"},
-          "modelDurationMs": {"type": "integer", "minimum": 0},
-          "failure": {"$ref": "#/components/schemas/StepError"},
-          "parentRunId": {"type": "string"},
-          "rootRunId": {"type": "string"}
+          "runId": {
+            "type": "string"
+          },
+          "agent": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "running",
+              "waiting_approval",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/TokenUsage"
+          },
+          "modelDurationMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failure": {
+            "$ref": "#/components/schemas/StepError"
+          },
+          "parentRunId": {
+            "type": "string"
+          },
+          "rootRunId": {
+            "type": "string"
+          }
         },
-        "required": ["runId", "agent", "threadId", "status", "createdAt", "updatedAt"]
+        "required": [
+          "runId",
+          "agent",
+          "threadId",
+          "status",
+          "createdAt",
+          "updatedAt"
+        ]
       },
       "RagChunk": {
         "type": "object",
         "properties": {
-          "id": {"type": "string"},
-          "docId": {"type": "string"},
-          "text": {"type": "string"},
-          "citation": {"type": "string"},
+          "id": {
+            "type": "string"
+          },
+          "docId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "citation": {
+            "type": "string"
+          },
           "meta": {
             "type": "object",
             "properties": {
-              "relativePath": {"type": "string", "description": "文件来源的相对路径，数据库来源的文档 ID。"},
-              "source": {"type": "string", "enum": ["file", "mysql"]},
-              "collection": {"type": "string", "description": "MySQL 原文所属集合。"},
-              "kind": {"const": "wiki"},
+              "relativePath": {
+                "type": "string",
+                "description": "文件来源的相对路径，数据库来源的文档 ID。"
+              },
+              "source": {
+                "type": "string",
+                "enum": [
+                  "file",
+                  "mysql"
+                ]
+              },
+              "collection": {
+                "type": "string",
+                "description": "MySQL 原文所属集合。"
+              },
+              "kind": {
+                "const": "wiki"
+              },
               "wiki": {
                 "type": "object",
                 "properties": {
-                  "pageId": {"type": "string"},
-                  "title": {"type": "string"},
-                  "heading": {"type": "string"},
-                  "sources": {"type": "array", "items": {"$ref": "#/components/schemas/WikiSourceReference"}}
+                  "pageId": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "heading": {
+                    "type": "string"
+                  },
+                  "sources": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/WikiSourceReference"
+                    }
+                  }
                 },
-                "required": ["pageId", "title", "heading", "sources"]
+                "required": [
+                  "pageId",
+                  "title",
+                  "heading",
+                  "sources"
+                ]
               },
-              "version": {"type": "string", "description": "原文内容的 SHA-256 十六进制摘要。"},
-              "start": {"type": "integer", "minimum": 0, "description": "原文 UTF-16 起始下标。"},
-              "end": {"type": "integer", "minimum": 0, "description": "原文 UTF-16 结束下标，切片范围不含这个位置。"}
+              "version": {
+                "type": "string",
+                "description": "原文内容的 SHA-256 十六进制摘要。"
+              },
+              "start": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "原文 UTF-16 起始下标。"
+              },
+              "end": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "原文 UTF-16 结束下标，切片范围不含这个位置。"
+              }
             },
-            "required": ["relativePath"]
+            "required": [
+              "relativePath"
+            ]
           }
         },
-        "required": ["id", "docId", "text", "citation", "meta"]
+        "required": [
+          "id",
+          "docId",
+          "text",
+          "citation",
+          "meta"
+        ]
       },
       "RagHit": {
         "allOf": [
-          {"$ref": "#/components/schemas/RagChunk"},
-          {"type": "object", "properties": {"score": {"type": "number"}}, "required": ["score"]}
+          {
+            "$ref": "#/components/schemas/RagChunk"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "score": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "score"
+            ]
+          }
         ]
       },
       "WikiSourceReference": {
         "type": "object",
         "properties": {
-          "chunkId": {"type": "string"},
-          "docId": {"type": "string"},
-          "version": {"type": "string"},
-          "text": {"type": "string", "description": "生成章节时引用的原文切片。"},
-          "start": {"type": "integer", "minimum": 0},
-          "end": {"type": "integer", "minimum": 0},
-          "source": {"type": "string", "enum": ["file", "mysql"]},
-          "collection": {"type": "string"}
+          "chunkId": {
+            "type": "string"
+          },
+          "docId": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string",
+            "description": "生成章节时引用的原文切片。"
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "file",
+              "mysql"
+            ]
+          },
+          "collection": {
+            "type": "string"
+          }
         },
-        "required": ["chunkId", "docId", "version", "text"]
+        "required": [
+          "chunkId",
+          "docId",
+          "version",
+          "text"
+        ]
       },
       "WikiPageSummary": {
         "type": "object",
         "properties": {
-          "id": {"type": "string"},
-          "title": {"type": "string"},
-          "sections": {"type": "integer", "minimum": 1}
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "sections": {
+            "type": "integer",
+            "minimum": 1
+          }
         },
-        "required": ["id", "title", "sections"]
+        "required": [
+          "id",
+          "title",
+          "sections"
+        ]
       },
       "WikiPage": {
         "type": "object",
         "properties": {
-          "id": {"type": "string"},
-          "title": {"type": "string"},
-          "markdown": {"type": "string"},
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "markdown": {
+            "type": "string"
+          },
           "links": {
             "type": "array",
             "items": {
               "type": "object",
-              "properties": {"id": {"type": "string"}, "title": {"type": "string"}},
-              "required": ["id", "title"]
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title"
+              ]
             }
           },
           "sections": {
@@ -937,519 +2468,1445 @@
             "items": {
               "type": "object",
               "properties": {
-                "chunkId": {"type": "string"},
-                "heading": {"type": "string"},
-                "sources": {"type": "array", "items": {"$ref": "#/components/schemas/WikiSourceReference"}}
+                "chunkId": {
+                  "type": "string"
+                },
+                "heading": {
+                  "type": "string"
+                },
+                "sources": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/WikiSourceReference"
+                  }
+                }
               },
-              "required": ["chunkId", "heading", "sources"]
+              "required": [
+                "chunkId",
+                "heading",
+                "sources"
+              ]
             }
           }
         },
-        "required": ["id", "title", "markdown", "links", "sections"]
+        "required": [
+          "id",
+          "title",
+          "markdown",
+          "links",
+          "sections"
+        ]
       },
       "Error": {
         "type": "object",
-        "properties": {"success": {"const": false}, "message": {"type": "string"}, "code": {"type": "integer"}},
-        "required": ["success", "message", "code"]
+        "properties": {
+          "success": {
+            "const": false
+          },
+          "message": {
+            "type": "string"
+          },
+          "code": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "success",
+          "message",
+          "code"
+        ]
       },
       "ChatRequest": {
         "type": "object",
         "properties": {
-          "message": {"type": "string"},
-          "messages": {"type": "array", "items": {"$ref": "#/components/schemas/ChatMessage"}, "minItems": 1},
-          "model": {"type": "string", "maxLength": 128},
-          "tools": {"type": "array", "items": {}}
+          "message": {
+            "type": "string"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            },
+            "minItems": 1
+          },
+          "model": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "tools": {
+            "type": "array",
+            "items": {}
+          }
         },
-        "anyOf": [{"required": ["message"]}, {"required": ["messages"]}]
+        "anyOf": [
+          {
+            "required": [
+              "message"
+            ]
+          },
+          {
+            "required": [
+              "messages"
+            ]
+          }
+        ]
       },
       "ChatMessage": {
         "oneOf": [
           {
             "type": "object",
-            "properties": {"role": {"enum": ["user", "system"]}, "content": {"type": "string"}},
-            "required": ["role", "content"]
+            "properties": {
+              "role": {
+                "enum": [
+                  "user",
+                  "system"
+                ]
+              },
+              "content": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "role",
+              "content"
+            ]
           },
           {
             "type": "object",
             "properties": {
-              "role": {"const": "assistant"},
-              "content": {"type": ["string", "null"]},
+              "role": {
+                "const": "assistant"
+              },
+              "content": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "tool_calls": {
                 "type": "array",
                 "items": {
                   "type": "object",
                   "properties": {
-                    "id": {"type": "string"},
-                    "type": {"const": "function"},
+                    "id": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "const": "function"
+                    },
                     "function": {
                       "type": "object",
-                      "properties": {"name": {"type": "string"}, "arguments": {"type": "string"}},
-                      "required": ["name", "arguments"]
+                      "properties": {
+                        "name": {
+                          "type": "string"
+                        },
+                        "arguments": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "arguments"
+                      ]
                     }
                   },
-                  "required": ["id", "type", "function"]
+                  "required": [
+                    "id",
+                    "type",
+                    "function"
+                  ]
                 }
               }
             },
-            "required": ["role", "content"]
+            "required": [
+              "role",
+              "content"
+            ]
           },
           {
             "type": "object",
             "properties": {
-              "role": {"const": "tool"},
-              "content": {"type": "string"},
-              "tool_call_id": {"type": "string"}
+              "role": {
+                "const": "tool"
+              },
+              "content": {
+                "type": "string"
+              },
+              "tool_call_id": {
+                "type": "string"
+              }
             },
-            "required": ["role", "content", "tool_call_id"]
+            "required": [
+              "role",
+              "content",
+              "tool_call_id"
+            ]
           }
         ]
       },
       "TokenUsage": {
         "type": "object",
         "properties": {
-          "inputTokens": {"type": "integer", "minimum": 0},
-          "outputTokens": {"type": "integer", "minimum": 0},
-          "totalTokens": {"type": "integer", "minimum": 0}
+          "inputTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "outputTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalTokens": {
+            "type": "integer",
+            "minimum": 0
+          }
         },
-        "required": ["inputTokens", "outputTokens", "totalTokens"]
+        "required": [
+          "inputTokens",
+          "outputTokens",
+          "totalTokens"
+        ]
       },
       "ChatResult": {
         "type": "object",
-        "properties": {"usage": {"$ref": "#/components/schemas/TokenUsage"}, "output": {"type": "string"}, "message": {"$ref": "#/components/schemas/ChatMessage"}},
-        "required": ["output"]
+        "properties": {
+          "usage": {
+            "$ref": "#/components/schemas/TokenUsage"
+          },
+          "output": {
+            "type": "string"
+          },
+          "message": {
+            "$ref": "#/components/schemas/ChatMessage"
+          }
+        },
+        "required": [
+          "output"
+        ]
       },
       "AgentRunRequest": {
         "type": "object",
         "properties": {
-          "agent": {"type": "string", "minLength": 1, "maxLength": 128},
+          "agent": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
           "input": {},
-          "threadId": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,128}$"}
+          "threadId": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+          }
         },
-        "required": ["agent", "input"]
+        "required": [
+          "agent",
+          "input"
+        ]
       },
       "RunResult": {
         "type": "object",
         "properties": {
-              "status": {"enum": ["queued", "running", "waiting_approval", "succeeded", "failed", "cancelled", "interrupted"]},
-              "failure": {"$ref": "#/components/schemas/StepError"},
-              "approval": {"$ref": "#/components/schemas/PendingApproval"},
-              "modelDurationMs": {"type": "integer", "minimum": 0},
-              "citations": {"type": "array", "items": {"$ref": "#/components/schemas/Citation"}},
-          "usage": {"$ref": "#/components/schemas/TokenUsage"},
-          "runId": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,128}$"},
-          "threadId": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,128}$"},
-          "output": {"type": "string"},
+          "status": {
+            "enum": [
+              "queued",
+              "running",
+              "waiting_approval",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "failure": {
+            "$ref": "#/components/schemas/StepError"
+          },
+          "approval": {
+            "$ref": "#/components/schemas/PendingApproval"
+          },
+          "modelDurationMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/TokenUsage"
+          },
+          "runId": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+          },
+          "threadId": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+          },
+          "output": {
+            "type": "string"
+          },
           "structuredOutput": {},
-          "steps": {"type": "array", "items": {"$ref": "#/components/schemas/Step"}}
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Step"
+            }
+          }
         },
-        "required": ["runId", "threadId", "output", "steps"]
+        "required": [
+          "runId",
+          "threadId",
+          "output",
+          "steps"
+        ]
       },
       "Trace": {
         "allOf": [
-          {"$ref": "#/components/schemas/RunResult"},
+          {
+            "$ref": "#/components/schemas/RunResult"
+          },
           {
             "type": "object",
             "properties": {
-              "agent": {"type": "string"},
+              "agent": {
+                "type": "string"
+              },
               "input": {},
-              "parentRunId": {"type": "string"},
-              "rootRunId": {"type": "string"},
-              "delegationDepth": {"type": "integer", "minimum": 1},
-              "createdAt": {"type": "string", "format": "date-time"},
-              "updatedAt": {"type": "string", "format": "date-time"}
+              "parentRunId": {
+                "type": "string"
+              },
+              "rootRunId": {
+                "type": "string"
+              },
+              "delegationDepth": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "createdAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "updatedAt": {
+                "type": "string",
+                "format": "date-time"
+              }
             },
-            "required": ["agent", "input", "createdAt", "updatedAt"]
+            "required": [
+              "agent",
+              "input",
+              "createdAt",
+              "updatedAt"
+            ]
           }
         ]
       },
       "Step": {
         "type": "object",
         "properties": {
-          "usage": {"oneOf": [{"$ref": "#/components/schemas/TokenUsage"}, {"type": "null"}]},
-          "type": {"enum": ["plan", "skill", "tool", "observe", "final", "guardrail", "approval", "fallback"]},
-          "iteration": {"type": "integer"},
-          "name": {"type": "string"},
-          "model": {"type": "string"},
-          "source": {"enum": ["builtin", "mcp"]},
+          "usage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TokenUsage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "enum": [
+              "plan",
+              "skill",
+              "tool",
+              "observe",
+              "final",
+              "guardrail",
+              "approval",
+              "fallback"
+            ]
+          },
+          "iteration": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "builtin",
+              "mcp"
+            ]
+          },
           "input": {},
           "output": {},
-          "truncated": {"type": "boolean"},
-          "error": {"$ref": "#/components/schemas/StepError"},
-          "childRunId": {"type": "string"},
-          "citations": {"type": "array", "items": {"$ref": "#/components/schemas/Citation"}},
-          "modelDurationMs": {"type": "integer", "minimum": 0},
-          "toolCallId": {"type": "string"},
-          "timestamp": {"type": "string", "format": "date-time"},
-          "node": {"enum": ["plan", "execute", "observe", "make-plan", "synthesize", "review", "validate-output"]},
-          "planner": {"const": "langchain"}
+          "truncated": {
+            "type": "boolean"
+          },
+          "error": {
+            "$ref": "#/components/schemas/StepError"
+          },
+          "childRunId": {
+            "type": "string"
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            }
+          },
+          "modelDurationMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "toolCallId": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "node": {
+            "enum": [
+              "plan",
+              "execute",
+              "observe",
+              "make-plan",
+              "synthesize",
+              "review",
+              "validate-output"
+            ]
+          },
+          "planner": {
+            "const": "langchain"
+          }
         },
-        "required": ["type", "iteration", "timestamp"]
+        "required": [
+          "type",
+          "iteration",
+          "timestamp"
+        ]
       },
       "StepError": {
         "type": "object",
-        "properties": {"code": {"type": "string"}, "message": {"type": "string"}},
-        "required": ["code", "message"]
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ]
       },
       "RagIngestResult": {
         "type": "object",
         "properties": {
-          "ingested": {"type": "integer", "minimum": 0, "description": "扫描到的文档数。"},
-          "chunks": {"type": "integer", "minimum": 0, "description": "本次写入的切片数。"},
-          "succeeded": {"type": "array", "items": {"type": "string"}},
-          "skipped": {"type": "array", "items": {"type": "string"}},
+          "ingested": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "扫描到的文档数。"
+          },
+          "chunks": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "本次写入的切片数。"
+          },
+          "succeeded": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "wiki": {
             "type": "object",
             "properties": {
-              "pages": {"type": "integer", "minimum": 0},
-              "sections": {"type": "integer", "minimum": 0},
-              "generatedSections": {"type": "integer", "minimum": 0}
+              "pages": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "sections": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "generatedSections": {
+                "type": "integer",
+                "minimum": 0
+              }
             },
-            "required": ["pages", "sections", "generatedSections"]
+            "required": [
+              "pages",
+              "sections",
+              "generatedSections"
+            ]
           },
           "failed": {
             "type": "array",
             "items": {
               "type": "object",
-              "properties": {"docId": {"type": "string"}, "stage": {"enum": ["read", "embed"]}},
-              "required": ["docId", "stage"]
+              "properties": {
+                "docId": {
+                  "type": "string"
+                },
+                "stage": {
+                  "enum": [
+                    "read",
+                    "embed"
+                  ]
+                }
+              },
+              "required": [
+                "docId",
+                "stage"
+              ]
             }
           }
         },
-        "required": ["ingested", "chunks", "succeeded", "skipped", "failed"]
+        "required": [
+          "ingested",
+          "chunks",
+          "succeeded",
+          "skipped",
+          "failed"
+        ]
       },
       "Tool": {
         "type": "object",
         "properties": {
-          "approval": {"const": "required"},
-          "name": {"type": "string"},
-          "description": {"type": "string"},
+          "approval": {
+            "const": "required"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
           "inputSchema": {},
-          "source": {"enum": ["builtin", "mcp"]}
+          "source": {
+            "enum": [
+              "builtin",
+              "mcp"
+            ]
+          }
         },
-        "required": ["name", "description", "inputSchema"]
+        "required": [
+          "name",
+          "description",
+          "inputSchema"
+        ]
       },
       "Agent": {
         "type": "object",
         "properties": {
-          "name": {"type": "string"},
-          "skills": {"type": "array", "items": {"type": "string"}},
-          "tools": {"type": "array", "items": {"type": "string"}},
-          "prompt": {"type": "string"},
-          "promptFile": {"type": "string"},
-          "delegates": {"type": "array", "items": {"type": "string"}},
-          "delegationOnly": {"type": "boolean"},
-          "mode": {"type": "string", "enum": ["react", "plan-and-execute", "reflection"], "default": "react"},
-          "maxReflectionRevisions": {"type": "integer", "minimum": 0, "default": 1},
-          "model": {"type": "string"},
-          "fallbacks": {"type": "array", "items": {"type": "string"}},
-          "temperature": {"type": "number", "minimum": 0},
-          "maxTokens": {"type": "integer", "minimum": 1},
-          "topP": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
-          "timeoutMs": {"type": "integer", "minimum": 1},
-          "outputSchema": {"type": "object"},
-          "maxOutputRetries": {"type": "integer", "minimum": 0, "default": 2},
-          "toolConcurrency": {"type": "integer", "minimum": 1, "default": 4}
+          "name": {
+            "type": "string"
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "promptFile": {
+            "type": "string"
+          },
+          "delegates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "delegationOnly": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "react",
+              "plan-and-execute",
+              "reflection"
+            ],
+            "default": "react"
+          },
+          "maxReflectionRevisions": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 1
+          },
+          "model": {
+            "type": "string"
+          },
+          "fallbacks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "temperature": {
+            "type": "number",
+            "minimum": 0
+          },
+          "maxTokens": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "topP": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "outputSchema": {
+            "type": "object"
+          },
+          "maxOutputRetries": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 2
+          },
+          "toolConcurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 4
+          }
         },
-        "required": ["name", "skills", "tools"]
+        "required": [
+          "name",
+          "skills",
+          "tools"
+        ]
       },
       "AgentConfig": {
         "type": "object",
         "properties": {
-          "threadEnabled": {"type": "boolean"},
-          "maxIterations": {"type": "integer", "minimum": 1},
-          "toolConcurrency": {"type": "integer", "minimum": 1},
+          "threadEnabled": {
+            "type": "boolean"
+          },
+          "maxIterations": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "toolConcurrency": {
+            "type": "integer",
+            "minimum": 1
+          },
           "memory": {
             "type": "object",
             "properties": {
-              "maxTurns": {"type": "integer", "minimum": 1},
-              "maxContextTokens": {"type": "integer", "minimum": 1},
+              "maxTurns": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "maxContextTokens": {
+                "type": "integer",
+                "minimum": 1
+              },
               "summarization": {
                 "type": "object",
                 "properties": {
-                  "enabled": {"type": "boolean"},
-                  "model": {"type": "string"},
-                  "triggerTokens": {"type": "integer", "minimum": 1},
-                  "keepRecentMessages": {"type": "integer", "minimum": 2},
-                  "maxSummaryChars": {"type": "integer", "minimum": 1}
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "triggerTokens": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "keepRecentMessages": {
+                    "type": "integer",
+                    "minimum": 2
+                  },
+                  "maxSummaryChars": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
                 },
-                "required": ["enabled", "triggerTokens", "keepRecentMessages", "maxSummaryChars"]
+                "required": [
+                  "enabled",
+                  "triggerTokens",
+                  "keepRecentMessages",
+                  "maxSummaryChars"
+                ]
               }
             },
-            "required": ["maxTurns"]
+            "required": [
+              "maxTurns"
+            ]
           },
           "tools": {
             "type": "object",
             "properties": {
-              "timeoutMs": {"type": "integer", "minimum": 1},
-              "maxOutputChars": {"type": "integer", "minimum": 1},
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "maxOutputChars": {
+                "type": "integer",
+                "minimum": 1
+              },
               "http": {
                 "type": "object",
                 "properties": {
-                  "enabled": {"type": "boolean"},
-                  "allowedHosts": {"type": "array", "items": {"type": "string"}},
-                  "allowedMethods": {"type": "array", "items": {"type": "string"}},
-                  "allowPrivateNetworks": {"type": "boolean"},
-                  "timeoutMs": {"type": "integer", "minimum": 1},
-                  "maxResponseBytes": {"type": "integer", "minimum": 1}
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "allowedHosts": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "allowedMethods": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "allowPrivateNetworks": {
+                    "type": "boolean"
+                  },
+                  "timeoutMs": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "maxResponseBytes": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
                 },
-                "required": ["enabled", "allowedHosts", "allowedMethods", "allowPrivateNetworks", "timeoutMs", "maxResponseBytes"]
+                "required": [
+                  "enabled",
+                  "allowedHosts",
+                  "allowedMethods",
+                  "allowPrivateNetworks",
+                  "timeoutMs",
+                  "maxResponseBytes"
+                ]
               },
               "sql": {
                 "type": "object",
                 "properties": {
-                  "enabled": {"type": "boolean"},
-                  "maxRows": {"type": "integer", "minimum": 1},
-                  "timeoutMs": {"type": "integer", "minimum": 1},
-                  "allowedTables": {"type": "array", "items": {"type": "string"}}
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "maxRows": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "timeoutMs": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "allowedTables": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
                 },
-                "required": ["enabled", "maxRows", "timeoutMs"]
+                "required": [
+                  "enabled",
+                  "maxRows",
+                  "timeoutMs"
+                ]
               }
             },
-            "required": ["timeoutMs", "maxOutputChars", "http", "sql"]
+            "required": [
+              "timeoutMs",
+              "maxOutputChars",
+              "http",
+              "sql"
+            ]
           },
           "llm": {
             "type": "object",
             "properties": {
-              "default": {"type": ["string", "null"]},
-              "models": {"type": "array", "items": {"type": "string"}},
-              "fallbacks": {"type": "array", "items": {"type": "string"}},
+              "default": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "models": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "fallbacks": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
               "circuitBreaker": {
                 "type": "object",
                 "properties": {
-                  "enabled": {"type": "boolean"},
-                  "failureThreshold": {"type": "integer", "minimum": 1},
-                  "cooldownMs": {"type": "integer", "minimum": 1},
-                  "halfOpenMaxCalls": {"type": "integer", "minimum": 1}
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "failureThreshold": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "cooldownMs": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "halfOpenMaxCalls": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
                 },
-                "required": ["enabled", "failureThreshold", "cooldownMs", "halfOpenMaxCalls"]
+                "required": [
+                  "enabled",
+                  "failureThreshold",
+                  "cooldownMs",
+                  "halfOpenMaxCalls"
+                ]
               }
             },
-            "required": ["default", "models"]
+            "required": [
+              "default",
+              "models"
+            ]
           },
           "embedding": {
             "type": "object",
             "properties": {
-              "default": {"type": ["string", "null"]},
-              "models": {"type": "array", "items": {"type": "string"}}
+              "default": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "models": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
             },
-            "required": ["default", "models"]
+            "required": [
+              "default",
+              "models"
+            ]
           },
           "rag": {
             "type": "object",
             "properties": {
-              "mode": {"type": "string", "enum": ["rag", "wiki", "hybrid"]},
-              "topK": {"type": "integer", "minimum": 1},
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "rag",
+                  "wiki",
+                  "hybrid"
+                ]
+              },
+              "topK": {
+                "type": "integer",
+                "minimum": 1
+              },
               "chunk": {
                 "type": "object",
                 "properties": {
-                  "size": {"type": "integer", "minimum": 1},
-                  "overlap": {"type": "integer", "minimum": 0},
-                  "strategy": {"type": "string", "enum": ["fixed", "markdown"]},
-                  "prependHeading": {"type": "boolean"}
+                  "size": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "overlap": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "strategy": {
+                    "type": "string",
+                    "enum": [
+                      "fixed",
+                      "markdown"
+                    ]
+                  },
+                  "prependHeading": {
+                    "type": "boolean"
+                  }
                 },
-                "required": ["size", "overlap"]
+                "required": [
+                  "size",
+                  "overlap"
+                ]
               },
               "tool": {
                 "type": "object",
-                "properties": {"name": {"type": "string"}, "description": {"type": "string"}},
-                "required": ["name", "description"]
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "description"
+                ]
               },
               "wiki": {
                 "type": "object",
-                "properties": {"model": {"type": ["string", "null"]}},
-                "required": ["model"]
+                "properties": {
+                  "model": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "model"
+                ]
               },
               "source": {
                 "type": "object",
                 "properties": {
-                  "driver": {"type": "string", "enum": ["file", "mysql"]},
-                  "collection": {"type": "string"}
+                  "driver": {
+                    "type": "string",
+                    "enum": [
+                      "file",
+                      "mysql"
+                    ]
+                  },
+                  "collection": {
+                    "type": "string"
+                  }
                 },
-                "required": ["driver"]
+                "required": [
+                  "driver"
+                ]
               },
               "vector": {
                 "type": "object",
                 "properties": {
-                  "driver": {"type": "string", "enum": ["file", "mysql", "qdrant"]},
-                  "namespace": {"type": "string"},
-                  "dimensions": {"type": "integer", "minimum": 1}
+                  "driver": {
+                    "type": "string",
+                    "enum": [
+                      "file",
+                      "mysql",
+                      "qdrant"
+                    ]
+                  },
+                  "namespace": {
+                    "type": "string"
+                  },
+                  "dimensions": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
                 },
-                "required": ["driver"]
+                "required": [
+                  "driver"
+                ]
               },
               "rerank": {
                 "type": "object",
                 "properties": {
-                  "enabled": {"type": "boolean"},
-                  "provider": {"type": "string", "enum": ["http", "lexical", "custom"]},
-                  "model": {"type": "string"},
-                  "candidateTopK": {"type": "integer", "minimum": 1},
-                  "minScore": {"type": "number"},
-                  "fallbackOnError": {"type": "boolean"}
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "provider": {
+                    "type": "string",
+                    "enum": [
+                      "http",
+                      "lexical",
+                      "custom"
+                    ]
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "candidateTopK": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "minScore": {
+                    "type": "number"
+                  },
+                  "fallbackOnError": {
+                    "type": "boolean"
+                  }
                 },
-                "required": ["enabled", "provider", "fallbackOnError"]
+                "required": [
+                  "enabled",
+                  "provider",
+                  "fallbackOnError"
+                ]
               },
               "acl": {
                 "type": "object",
                 "properties": {
-                  "enforceScope": {"type": "boolean"},
-                  "scopeField": {"type": "string"},
-                  "publicScopeValue": {"type": "string"},
-                  "denyUnscoped": {"type": "boolean"}
+                  "enforceScope": {
+                    "type": "boolean"
+                  },
+                  "scopeField": {
+                    "type": "string"
+                  },
+                  "publicScopeValue": {
+                    "type": "string"
+                  },
+                  "denyUnscoped": {
+                    "type": "boolean"
+                  }
                 },
-                "required": ["enforceScope", "scopeField", "denyUnscoped"]
+                "required": [
+                  "enforceScope",
+                  "scopeField",
+                  "denyUnscoped"
+                ]
               }
             },
-            "required": ["mode", "topK", "chunk", "tool", "wiki", "source", "vector"]
+            "required": [
+              "mode",
+              "topK",
+              "chunk",
+              "tool",
+              "wiki",
+              "source",
+              "vector"
+            ]
           },
           "mcp": {
             "type": "object",
             "properties": {
-              "enabled": {"type": "boolean"},
-              "servers": {"type": "array", "items": {"type": "string"}}
+              "enabled": {
+                "type": "boolean"
+              },
+              "servers": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
             },
-            "required": ["enabled", "servers"]
+            "required": [
+              "enabled",
+              "servers"
+            ]
           },
           "guardrail": {
             "type": "object",
             "properties": {
-              "enabled": {"type": "boolean"},
+              "enabled": {
+                "type": "boolean"
+              },
               "output": {
                 "type": "object",
-                "properties": {"enabled": {"type": "boolean"}, "action": {"type": "string", "enum": ["block", "redact"]}},
-                "required": ["enabled", "action"]
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "block",
+                      "redact"
+                    ]
+                  }
+                },
+                "required": [
+                  "enabled",
+                  "action"
+                ]
               },
               "toolOutput": {
                 "type": "object",
-                "properties": {"enabled": {"type": "boolean"}, "action": {"type": "string", "enum": ["block", "redact"]}},
-                "required": ["enabled", "action"]
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "block",
+                      "redact"
+                    ]
+                  }
+                },
+                "required": [
+                  "enabled",
+                  "action"
+                ]
               },
               "toolInput": {
                 "type": "object",
-                "properties": {"enabled": {"type": "boolean"}},
-                "required": ["enabled"]
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "enabled"
+                ]
               },
               "pii": {
                 "type": "object",
                 "properties": {
-                  "enabled": {"type": "boolean"},
-                  "mode": {"type": "string", "enum": ["mask", "tag"]},
-                  "types": {"type": "array", "items": {"type": "string"}},
-                  "scopes": {"type": "array", "items": {"type": "string"}}
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "mask",
+                      "tag"
+                    ]
+                  },
+                  "types": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "scopes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
                 },
-                "required": ["enabled", "mode", "types", "scopes"]
+                "required": [
+                  "enabled",
+                  "mode",
+                  "types",
+                  "scopes"
+                ]
               }
             },
-            "required": ["enabled"]
+            "required": [
+              "enabled"
+            ]
           },
           "quota": {
             "type": "object",
             "properties": {
-              "enabled": {"type": "boolean"},
-              "driver": {"type": "string", "enum": ["memory", "redis"]},
-              "hasDefault": {"type": "boolean"},
-              "scopes": {"type": "array", "items": {"type": "string"}},
-              "keys": {"type": "array", "items": {"type": "string"}},
-              "agents": {"type": "array", "items": {"type": "string"}}
+              "enabled": {
+                "type": "boolean"
+              },
+              "driver": {
+                "type": "string",
+                "enum": [
+                  "memory",
+                  "redis"
+                ]
+              },
+              "hasDefault": {
+                "type": "boolean"
+              },
+              "scopes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "keys": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "agents": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
             },
-            "required": ["enabled", "driver", "hasDefault", "scopes", "keys", "agents"]
+            "required": [
+              "enabled",
+              "driver",
+              "hasDefault",
+              "scopes",
+              "keys",
+              "agents"
+            ]
           }
         },
-        "required": ["threadEnabled", "maxIterations", "memory", "llm", "embedding", "rag", "mcp", "guardrail"]
+        "required": [
+          "threadEnabled",
+          "maxIterations",
+          "memory",
+          "llm",
+          "embedding",
+          "rag",
+          "mcp",
+          "guardrail"
+        ]
       },
       "CostEstimate": {
         "type": "object",
         "properties": {
-          "inputCost": {"type": "number", "minimum": 0},
-          "outputCost": {"type": "number", "minimum": 0},
-          "totalCost": {"type": "number", "minimum": 0},
-          "currency": {"type": "string"}
+          "inputCost": {
+            "type": "number",
+            "minimum": 0
+          },
+          "outputCost": {
+            "type": "number",
+            "minimum": 0
+          },
+          "totalCost": {
+            "type": "number",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string"
+          }
         },
-        "required": ["inputCost", "outputCost", "totalCost", "currency"]
+        "required": [
+          "inputCost",
+          "outputCost",
+          "totalCost",
+          "currency"
+        ]
       },
       "QuotaStatus": {
         "type": "object",
         "properties": {
-          "enabled": {"type": "boolean"},
-          "subject": {"type": "string"},
-          "day": {"type": "string"},
-          "resetAt": {"type": "string", "format": "date-time"},
+          "enabled": {
+            "type": "boolean"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "day": {
+            "type": "string"
+          },
+          "resetAt": {
+            "type": "string",
+            "format": "date-time"
+          },
           "limits": {
             "type": "object",
             "properties": {
-              "qps": {"type": "integer", "minimum": 1},
-              "rpm": {"type": "integer", "minimum": 1},
-              "dailyTokens": {"type": "integer", "minimum": 1},
-              "dailyCost": {"type": "number", "exclusiveMinimum": 0}
+              "qps": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "rpm": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "dailyTokens": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "dailyCost": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
             }
           },
           "used": {
             "type": "object",
             "properties": {
-              "tokens": {"type": "integer", "minimum": 0},
-              "cost": {"type": "number", "minimum": 0},
-              "requests": {"type": "integer", "minimum": 0}
+              "tokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "cost": {
+                "type": "number",
+                "minimum": 0
+              },
+              "requests": {
+                "type": "integer",
+                "minimum": 0
+              }
             },
-            "required": ["tokens", "cost", "requests"]
+            "required": [
+              "tokens",
+              "cost",
+              "requests"
+            ]
           },
           "remaining": {
             "type": "object",
             "properties": {
-              "tokens": {"type": "integer", "minimum": 0},
-              "cost": {"type": "number", "minimum": 0}
+              "tokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "cost": {
+                "type": "number",
+                "minimum": 0
+              }
             }
           }
         },
-        "required": ["enabled", "subject", "day", "resetAt", "limits", "used", "remaining"]
+        "required": [
+          "enabled",
+          "subject",
+          "day",
+          "resetAt",
+          "limits",
+          "used",
+          "remaining"
+        ]
       },
       "RagFilter": {
         "type": "object",
         "properties": {
-          "docIds": {"type": "array", "items": {"type": "string"}},
-          "docIdPrefix": {"type": "string"},
-          "scope": {"type": "string"},
-          "tenant": {"type": "string"},
-          "department": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
-          "tags": {"type": "array", "items": {"type": "string"}},
-          "effectiveAt": {"oneOf": [{"type": "string"}, {"type": "number"}]},
-          "metadata": {"type": "object", "additionalProperties": true}
+          "docIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "docIdPrefix": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "department": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "effectiveAt": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              }
+            ]
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": true
+          }
         },
         "additionalProperties": false
       },
       "ThreadSummary": {
         "type": "object",
         "properties": {
-          "threadId": {"type": "string"},
-          "title": {"type": "string"},
-          "agent": {"type": "string"},
-          "messageCount": {"type": "integer", "minimum": 0},
-          "summarizedCount": {"type": "integer", "minimum": 0},
-          "hasSummary": {"type": "boolean"},
-          "estimatedTokens": {"type": "integer", "minimum": 0},
-          "createdAt": {"type": "integer"},
-          "updatedAt": {"type": "integer"}
+          "threadId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "agent": {
+            "type": "string"
+          },
+          "messageCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "summarizedCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hasSummary": {
+            "type": "boolean"
+          },
+          "estimatedTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdAt": {
+            "type": "integer"
+          },
+          "updatedAt": {
+            "type": "integer"
+          }
         },
-        "required": ["threadId", "messageCount", "summarizedCount", "hasSummary", "estimatedTokens", "updatedAt"]
+        "required": [
+          "threadId",
+          "messageCount",
+          "summarizedCount",
+          "hasSummary",
+          "estimatedTokens",
+          "updatedAt"
+        ]
       },
       "ThreadDetail": {
         "allOf": [
-          {"$ref": "#/components/schemas/ThreadSummary"},
+          {
+            "$ref": "#/components/schemas/ThreadSummary"
+          },
           {
             "type": "object",
             "properties": {
-              "summary": {"type": "string"},
+              "summary": {
+                "type": "string"
+              },
               "messages": {
                 "type": "array",
                 "items": {
                   "type": "object",
                   "properties": {
-                    "role": {"enum": ["user", "assistant"]},
-                    "content": {"type": "string"}
+                    "role": {
+                      "enum": [
+                        "user",
+                        "assistant"
+                      ]
+                    },
+                    "content": {
+                      "type": "string"
+                    }
                   },
-                  "required": ["role", "content"]
+                  "required": [
+                    "role",
+                    "content"
+                  ]
                 }
               }
             },
-            "required": ["messages"]
+            "required": [
+              "messages"
+            ]
           }
         ]
       },
@@ -1460,8 +3917,18 @@
             "type": "array",
             "items": {
               "type": "object",
-              "properties": {"id": {"type": "string"}, "name": {"type": "string"}},
-              "required": ["id", "name"]
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "name"
+              ]
             }
           },
           "edges": {
@@ -1469,15 +3936,28 @@
             "items": {
               "type": "object",
               "properties": {
-                "source": {"type": "string"},
-                "target": {"type": "string"},
-                "conditional": {"type": "boolean"}
+                "source": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                },
+                "conditional": {
+                  "type": "boolean"
+                }
               },
-              "required": ["source", "target", "conditional"]
+              "required": [
+                "source",
+                "target",
+                "conditional"
+              ]
             }
           }
         },
-        "required": ["nodes", "edges"]
+        "required": [
+          "nodes",
+          "edges"
+        ]
       }
     }
   }

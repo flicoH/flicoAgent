@@ -1,4 +1,5 @@
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
 import { ElpisModule } from './elpis.module';
 import { RequestValidationPipe } from './common/validation/request-validation.pipe';
@@ -24,7 +25,11 @@ export function resolveListenPort(
 }
 
 export async function bootstrap(options: BootstrapOptions = {}) {
-  const app = await NestFactory.create(AppModule.register(options), { rawBody: true });
+  const app = await NestFactory.create<NestExpressApplication>(AppModule.register(options), { rawBody: true });
+  const bodyLimit = options.bodyLimit ?? '20mb';
+  if (typeof app.useBodyParser === 'function') {
+    app.useBodyParser('json', { limit: bodyLimit });
+  }
   ElpisModule.configureStatic(app);
   app.useGlobalPipes(new RequestValidationPipe());
   app.useGlobalInterceptors(new ProjKeyInterceptor());

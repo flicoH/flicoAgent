@@ -4,7 +4,15 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { matchesRagFilters } from '../../rag/internal/metadata-filter';
 import type { RagFilter } from '../../rag/rag.interface';
 import { knowledgeKind, wikiOwner } from '../store.interface';
-import type { IndexedChunk, IndexedDocument, KnowledgeKind, VectorQueryResult, VectorRecord, VectorStore } from '../store.interface';
+import type {
+  IndexedChunk,
+  IndexedDocument,
+  KnowledgeKind,
+  VectorChunkListOptions,
+  VectorQueryResult,
+  VectorRecord,
+  VectorStore,
+} from '../store.interface';
 import { rankVectors } from '../vector-similarity';
 
 function belongsToDirectory(record: VectorRecord, root: string): boolean {
@@ -130,12 +138,74 @@ export class FileVectorStore implements VectorStore {
     });
   }
 
+  async replaceDocument(root: string, docId: string, records: VectorRecord[]): Promise<void> {
+    return this.write(async () => {
+      const next = new Map(this.memoryRecords);
+      for (const [id, record] of next) {
+        if (!belongsToDirectory(record, root)) continue;
+        if (wikiOwner(record) === docId || (knowledgeKind(record) === 'rag' && record.docId === docId)) {
+          next.delete(id);
+        }
+      }
+      for (const record of records) {
+        next.set(record.id, { ...record, root });
+      }
+      await this.publish(next);
+    });
+  }
+
   async loadChunk(root: string, id: string): Promise<IndexedChunk | null> {
     await this.ensureLoaded();
     const record = this.memoryRecords.get(id);
     if (!record || !belongsToDirectory(record, root)) return null;
     const { docId, text, meta } = record;
     return { id, docId, text, meta };
+  }
+
+  async listChunks(root: string, options: VectorChunkListOptions = {}): Promise<IndexedChunk[]> {
+    await this.ensureLoaded();
+    const kind = options.kind ?? 'rag';
+    const matched: IndexedChunk[] = [];
+    for (const record of this.memoryRecords.values()) {
+      if (!belongsToDirectory(record, root)) continue;
+      if (knowledgeKind(record) !== kind) continue;
+      if (options.docId !== undefined && record.docId !== options.docId) continue;
+      if (options.filter && !matchesRagFilters(record, options.filter)) continue;
+      const { id, docId, text, meta } = record;
+      matched.push({ id, docId, text, meta });
+    }
+    matched.sort((a, b) => {
+      const docCmp = a.docId.localeCompare(b.docId);
+      if (docCmp !== 0) return docCmp;
+      const startA = typeof a.meta?.start === 'number' ? a.meta.start : Number.MAX_SAFE_INTEGER;
+      const startB = typeof b.meta?.start === 'number' ? b.meta.start : Number.MAX_SAFE_INTEGER;
+      if (startA !== startB) return startA - startB;
+      return a.id.localeCompare(b.id);
+    });
+    const offset = Math.max(0, Math.floor(options.offset ?? 0));
+    if (options.limit !== undefined && options.limit >= 0) {
+      return matched.slice(offset, offset + Math.floor(options.limit));
+    }
+    return offset > 0 ? matched.slice(offset) : matched;
+  }
+
+  async updateChunksMeta(
+    root: string,
+    updates: Array<{ id: string; meta: Record<string, unknown> }>,
+  ): Promise<number> {
+    if (!updates.length) return 0;
+    return this.write(async () => {
+      const next = new Map(this.memoryRecords);
+      let updated = 0;
+      for (const item of updates) {
+        const existing = next.get(item.id);
+        if (!existing || !belongsToDirectory(existing, root)) continue;
+        next.set(item.id, { ...existing, meta: item.meta });
+        updated++;
+      }
+      if (updated > 0) await this.publish(next);
+      return updated;
+    });
   }
 
   async wikiChunks(root: string): Promise<IndexedChunk[]> {

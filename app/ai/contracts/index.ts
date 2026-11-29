@@ -305,6 +305,14 @@ export interface AgentRunAccess {
   scope?: string;
   /** 签名鉴权命中的调用方 keyId（用于按 keyId 维度的限流与配额隔离） */
   keyId?: string;
+  /** 业务会话鉴权命中的用户 ID（模式 B，用于按 userId 维度的配额与追踪隔离） */
+  userId?: string;
+  /** 业务用户所属角色列表（模式 B，用于角色绑定匹配） */
+  roles?: readonly string[];
+  /** 业务用户所属部门（模式 B，用于部门绑定匹配） */
+  department?: string;
+  /** 是否具备访问控制与多租户配置管理权限（允许操作 /api/ai/access/*） */
+  admin?: boolean;
   agents?: readonly string[];
   skills?: readonly string[];
   ragRead?: boolean;
@@ -314,6 +322,123 @@ export interface AgentRunAccess {
   ragFilter?: RagFilter;
   /** 调用方专属限流与日配额覆盖 */
   quota?: QuotaLimits;
+}
+
+/** 业务系统身份解析结果（模式 B：由 ai.access.resolveIdentity 返回） */
+export interface BusinessIdentity {
+  userId?: string;
+  username?: string;
+  displayName?: string;
+  roles?: readonly string[];
+  department?: string;
+  scope?: string;
+  admin?: boolean;
+}
+
+export type AccessSubjectType = 'user' | 'role' | 'department';
+
+/** 租户（Scope）级动态治理策略 */
+export interface ManagedScopePolicy {
+  scope: string;
+  displayName?: string;
+  description?: string;
+  enabled: boolean;
+  defaultAgents?: string[];
+  defaultSkills?: string[];
+  ragFilter?: RagFilter;
+  quota?: QuotaLimits;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 模式 A：动态 API Key 存储记录（secret 可选 AES-256-GCM 加密落盘，对外永不直接返回明文） */
+export interface ManagedApiKey {
+  keyId: string;
+  name?: string;
+  description?: string;
+  scope: string;
+  secret: string;
+  secretPreview: string;
+  enabled: boolean;
+  agents?: string[];
+  skills?: string[];
+  ragRead?: boolean;
+  ingest?: boolean;
+  approve?: boolean;
+  admin?: boolean;
+  ragFilter?: RagFilter;
+  quota?: QuotaLimits;
+  expiresAt?: string;
+  lastUsedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 对外脱敏后的 API Key 视图（包含静态只读与动态可管记录） */
+export interface PublicApiKey {
+  keyId: string;
+  name?: string;
+  description?: string;
+  scope: string;
+  source: 'static' | 'dynamic';
+  secretPreview: string;
+  encrypted?: boolean;
+  enabled: boolean;
+  agents?: string[];
+  skills?: string[];
+  ragRead?: boolean;
+  ingest?: boolean;
+  approve?: boolean;
+  admin?: boolean;
+  ragFilter?: RagFilter;
+  quota?: QuotaLimits;
+  expiresAt?: string;
+  lastUsedAt?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+/** 模式 B：业务账号 / 角色 / 部门与租户/权限/配额的动态绑定 */
+export interface ManagedUserBinding {
+  id: string;
+  subjectType: AccessSubjectType;
+  subjectId: string;
+  displayName?: string;
+  description?: string;
+  scope?: string;
+  enabled: boolean;
+  agents?: string[];
+  skills?: string[];
+  ragRead?: boolean;
+  ingest?: boolean;
+  approve?: boolean;
+  admin?: boolean;
+  ragFilter?: RagFilter;
+  quota?: QuotaLimits;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 动态访问策略完整快照 */
+export interface AccessPolicySnapshot {
+  version: 1;
+  updatedAt: string;
+  scopes: Record<string, ManagedScopePolicy>;
+  keys: Record<string, ManagedApiKey>;
+  bindings: Record<string, ManagedUserBinding>;
+}
+
+/** 权限与配额模拟器返回结果 */
+export interface AccessPreviewResult {
+  allowed: boolean;
+  reason?: string;
+  mode: 'key' | 'user';
+  access?: AgentRunAccess;
+  effectiveQuota?: QuotaLimits;
+  quotaSubject?: string;
+  matchedScopePolicy?: ManagedScopePolicy;
+  matchedBindings?: ManagedUserBinding[];
+  sources: string[];
 }
 
 /** 持久化存储的完整运行链路。 */
@@ -591,6 +716,21 @@ export interface AgentConfigResponse {
       publicScopeValue?: string;
       denyUnscoped: boolean;
     };
+    tagging?: {
+      enabled: boolean;
+      rulesCount: number;
+      llmEnabled: boolean;
+      llmModel?: string;
+      llmLevel?: 'doc' | 'chunk' | 'both';
+      taxonomyCount?: number;
+      strictTaxonomy?: boolean;
+      hasCustomTagger?: boolean;
+    };
+    parsers?: {
+      maxFileSizeBytes: number;
+      hasCustom: boolean;
+      customExtensions?: string[];
+    };
   };
   mcp: {
     enabled: boolean;
@@ -623,6 +763,19 @@ export interface AgentConfigResponse {
     scopes: string[];
     keys: string[];
     agents: string[];
+  };
+  access?: {
+    managementEnabled: boolean;
+    storeDriver: string;
+    hasStaticKeys: boolean;
+    hasAuthorize: boolean;
+    hasResolveIdentity: boolean;
+    encryptionEnabled: boolean;
+    dynamicCounts: {
+      scopes: number;
+      keys: number;
+      bindings: number;
+    };
   };
 }
 

@@ -29,6 +29,168 @@ export type RagSourceDriver = 'file' | 'mysql';
 
 export type ChunkStrategy = 'fixed' | 'markdown';
 
+export type DocumentFormat =
+  | 'md'
+  | 'txt'
+  | 'json'
+  | 'csv'
+  | 'tsv'
+  | 'html'
+  | 'pdf'
+  | 'docx'
+  | 'xlsx'
+  | 'custom';
+
+export interface ParsedDocument {
+  /** 解析后的正文文本 */
+  text: string;
+  /** 识别出的文档格式 */
+  format: DocumentFormat;
+  /** 文档解析器提取的结构化元数据（如 title、author、keywords、pages、sheets 等） */
+  metadata: Record<string, unknown>;
+}
+
+export interface DocumentParseContext {
+  docId?: string;
+  filename?: string;
+  extension?: string;
+  mimeType?: string;
+}
+
+export type DocumentParserFn = (
+  buffer: Buffer,
+  context: DocumentParseContext,
+) => ParsedDocument | string | Promise<ParsedDocument | string>;
+
+export interface DocumentParser {
+  parse(buffer: Buffer, context: DocumentParseContext): ParsedDocument | string | Promise<ParsedDocument | string>;
+}
+
+export interface RagParsersOptions {
+  /** 单文件最大字节数，默认 15MB */
+  maxFileSizeBytes?: number;
+  /** 按扩展名覆盖/扩展文档解析器（如 { '.pdf': myPdfParser }） */
+  byExtension?: Record<string, DocumentParserFn | DocumentParser>;
+  /** 全局自定义文档解析器（实例、构造器或工厂函数） */
+  use?: DocumentParser
+    | (new (options?: RagParsersOptions) => DocumentParser)
+    | ((options?: RagParsersOptions) => DocumentParser);
+}
+
+/**
+ * 标签来源标识
+ */
+export type TagSource = 'frontmatter' | 'parser' | 'rule' | 'llm' | 'manual' | 'custom';
+
+/**
+ * 规则打标器单条规则定义 (TagRule)
+ */
+export interface TagRule {
+  /** 规则唯一标识 */
+  id?: string;
+  /** 规则说明 */
+  description?: string;
+  /** 规则命中后赋予的标签列表 */
+  tags: string[];
+  /** 作用层级：'doc'（整篇文档与所有切片继承）、'chunk'（仅命中的切片）、'both'（默认 'both'） */
+  scope?: 'doc' | 'chunk' | 'both';
+  /** 按 docId 前缀匹配 */
+  docIdPrefix?: string | string[];
+  /** 按 docId 正则匹配 */
+  docIdPattern?: string | RegExp;
+  /** 按文档格式匹配（如 ['pdf', 'docx', 'xlsx']） */
+  formats?: string[];
+  /** 按关键词匹配正文 */
+  keywords?: string[];
+  /** 关键词匹配模式：'any'（任一命中，默认）或 'all'（全部命中） */
+  matchMode?: 'any' | 'all';
+  /** 按正则表达式匹配正文 */
+  patterns?: Array<string | RegExp>;
+  /** 按标题路径（headingPath / heading）匹配 */
+  headingPatterns?: Array<string | RegExp>;
+  /** 按已有元数据字段匹配 */
+  metadata?: Record<string, RagFilterScalar | RagFilterScalar[]>;
+  /** 是否区分大小写，默认 false */
+  caseSensitive?: boolean;
+  /** 是否启用，默认 true */
+  enabled?: boolean;
+}
+
+/**
+ * 入库阶段 LLM 自动打标签配置 (RagLlmTaggingOptions)
+ */
+export interface RagLlmTaggingOptions {
+  /** 是否在入库阶段启用 LLM 自动打标，默认 false */
+  enabled?: boolean;
+  /** 指定使用的 ai.llm.models 模型名，缺省使用 ai.llm.default */
+  model?: string;
+  /** 打标粒度：'doc'（文档级，默认）、'chunk'（逐片批量）、'both'（文档+切片） */
+  level?: 'doc' | 'chunk' | 'both';
+  /** 可选候选标签词表，引导模型优先从中选择 */
+  taxonomy?: string[];
+  /** 是否严格限制仅输出 taxonomy 内的标签，默认 false */
+  strictTaxonomy?: boolean;
+  /** 附加提示词要求 */
+  prompt?: string;
+  /** 单篇文档最多提取的 LLM 标签数，默认 5 */
+  maxDocTags?: number;
+  /** 单个切片最多提取的 LLM 标签数，默认 4 */
+  maxChunkTags?: number;
+  /** 切片级批量打标每批切片数，默认 8 */
+  chunkBatchSize?: number;
+  /** 文档级打标送入 LLM 的最大正文字符数，默认 4000 */
+  maxDocChars?: number;
+  /** 模型异常时是否优雅降级跳过而不阻断入库，默认 true */
+  fallbackOnError?: boolean;
+  /** 自定义 LLM 打标实现 */
+  use?: RagTaggerProvider
+    | (new (options?: RagTaggingOptions) => RagTaggerProvider)
+    | ((options?: RagTaggingOptions) => RagTaggerProvider);
+}
+
+export interface TaggingInput {
+  docId: string;
+  text: string;
+  format?: DocumentFormat;
+  docMetadata?: Record<string, unknown>;
+  chunks: Array<{ index: number; id?: string; text: string; meta?: Record<string, unknown> }>;
+}
+
+export interface TaggingOutput {
+  docTags?: string[];
+  chunkTags?: Record<number, string[]>;
+  matchedRules?: {
+    doc?: string[];
+    chunks?: Record<number, string[]>;
+  };
+}
+
+export interface RagTaggerProvider {
+  tag(input: TaggingInput): Promise<TaggingOutput> | TaggingOutput;
+}
+
+/**
+ * RAG 智能打标总配置 (RagTaggingOptions)
+ */
+export interface RagTaggingOptions {
+  /** 是否启用入库自动打标（配置了 rules / llm.enabled / use 时默认启用） */
+  enabled?: boolean;
+  /** 规则打标器规则清单 */
+  rules?: TagRule[];
+  /** LLM 自动打标配置 */
+  llm?: RagLlmTaggingOptions;
+  /** 单文档最大总标签数，默认 20 */
+  maxTagsPerDoc?: number;
+  /** 单切片最大总标签数，默认 16 */
+  maxTagsPerChunk?: number;
+  /** 是否统一转小写，默认 false */
+  lowercase?: boolean;
+  /** 业务自定义打标器（实例、构造器或工厂函数） */
+  use?: RagTaggerProvider
+    | (new (options?: RagTaggingOptions) => RagTaggerProvider)
+    | ((options?: RagTaggingOptions) => RagTaggerProvider);
+}
+
 export type RagFilterScalar = string | number | boolean;
 
 /**
@@ -206,4 +368,8 @@ export interface RagOptions {
   rerank?: RagRerankOptions;
   /** 可选全局 ACL 元数据隔离配置 */
   acl?: RagAclOptions;
+  /** 可选多格式文档解析器配置 */
+  parsers?: RagParsersOptions;
+  /** 可选规则打标与 LLM 自动打标配置 */
+  tagging?: RagTaggingOptions;
 }

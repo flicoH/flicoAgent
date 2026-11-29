@@ -39,6 +39,7 @@ export class QuotaGuard implements CanActivate {
     const decision = await this.quota.checkAndConsumeRequest({
       scope: access?.scope,
       keyId: access?.keyId,
+      userId: access?.userId,
       agent,
       accessQuota: access?.quota,
     });

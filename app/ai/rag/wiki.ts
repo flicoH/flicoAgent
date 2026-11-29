@@ -122,6 +122,7 @@ const NON_INHERITED_WIKI_META_KEYS = new Set([
   'heading',
   'headingPath',
   'sectionLevel',
+  'chunkTags',
 ]);
 
 function inheritedDocumentMeta(unit: IndexedChunk[]): Record<string, unknown> {

@@ -3,10 +3,15 @@ import { ConfigService } from '../../../config/config.service';
 import type {
   ChunkStrategy,
   RagAclOptions,
+  RagLlmTaggingOptions,
   RagOptions,
+  RagParsersOptions,
   RagRerankOptions,
   RagRerankProviderType,
+  RagTaggingOptions,
+  TagRule,
 } from '../rag.interface';
+import { DEFAULT_MAX_FILE_SIZE_BYTES } from './document-parser';
 
 /**
  * 根配置结构映射
@@ -38,7 +43,7 @@ export const DEFAULT_RAG_OPTIONS = {
     name: 'retrieve',
     description: '从私有知识库检索片段。使用片段时，在答案正文原样插入该片段的 citation 标记。',
   },
-} satisfies Required<Omit<RagOptions, 'chunker' | 'wiki' | 'source' | 'fixtures' | 'rerank' | 'acl'>>;
+} satisfies Required<Omit<RagOptions, 'chunker' | 'wiki' | 'source' | 'fixtures' | 'rerank' | 'acl' | 'parsers' | 'tagging'>>;
 
 export interface ResolvedRagRerankOptions {
   enabled: boolean;
@@ -61,6 +66,38 @@ export interface ResolvedRagAclOptions {
   denyUnscoped: boolean;
 }
 
+export interface ResolvedRagLlmTaggingOptions {
+  enabled: boolean;
+  model?: string;
+  level: 'doc' | 'chunk' | 'both';
+  taxonomy: string[];
+  strictTaxonomy: boolean;
+  prompt?: string;
+  maxDocTags: number;
+  maxChunkTags: number;
+  chunkBatchSize: number;
+  maxDocChars: number;
+  fallbackOnError: boolean;
+  use?: RagLlmTaggingOptions['use'];
+}
+
+export interface ResolvedRagTaggingOptions {
+  enabled: boolean;
+  rules: TagRule[];
+  llm: ResolvedRagLlmTaggingOptions;
+  maxTagsPerDoc: number;
+  maxTagsPerChunk: number;
+  lowercase: boolean;
+  use?: RagTaggingOptions['use'];
+}
+
+export interface ResolvedRagParsersOptions {
+  maxFileSizeBytes: number;
+  byExtension?: RagParsersOptions['byExtension'];
+  use?: RagParsersOptions['use'];
+  hasCustom: boolean;
+}
+
 export interface ResolvedRagOptions {
   mode: 'rag' | 'wiki' | 'hybrid';
   wiki?: RagOptions['wiki'];
@@ -78,6 +115,8 @@ export interface ResolvedRagOptions {
   chunker?: RagOptions['chunker'];
   rerank: ResolvedRagRerankOptions;
   acl: ResolvedRagAclOptions;
+  parsers: ResolvedRagParsersOptions;
+  tagging: ResolvedRagTaggingOptions;
 }
 
 /**
@@ -157,6 +196,82 @@ function resolveAclOptions(raw?: RagAclOptions): ResolvedRagAclOptions {
   };
 }
 
+function resolveParsersOptions(raw?: RagParsersOptions): ResolvedRagParsersOptions {
+  const maxFileSizeBytes = typeof raw?.maxFileSizeBytes === 'number'
+    && Number.isSafeInteger(raw.maxFileSizeBytes)
+    && raw.maxFileSizeBytes > 0
+    ? raw.maxFileSizeBytes
+    : DEFAULT_MAX_FILE_SIZE_BYTES;
+  const hasByExtension = Boolean(raw?.byExtension && Object.keys(raw.byExtension).length > 0);
+  const hasUse = Boolean(raw?.use);
+
+  return {
+    maxFileSizeBytes,
+    ...(hasByExtension ? { byExtension: raw!.byExtension } : {}),
+    ...(hasUse ? { use: raw!.use } : {}),
+    hasCustom: hasByExtension || hasUse,
+  };
+}
+
+function resolveTaggingOptions(raw?: RagTaggingOptions): ResolvedRagTaggingOptions {
+  const rules = Array.isArray(raw?.rules) ? raw!.rules.filter(r => r && typeof r === 'object') : [];
+  const rawLlm = raw?.llm;
+  const level = rawLlm?.level ?? 'doc';
+  if (level !== 'doc' && level !== 'chunk' && level !== 'both') {
+    throw new Error('Invalid ai.rag.tagging.llm.level');
+  }
+  const llmEnabled = rawLlm?.enabled === true || Boolean(rawLlm?.use);
+  const taxonomy = Array.isArray(rawLlm?.taxonomy)
+    ? [...new Set(rawLlm!.taxonomy.filter((t): t is string => typeof t === 'string' && Boolean(t.trim())).map(t => t.trim()))]
+    : [];
+
+  const maxDocTags = typeof rawLlm?.maxDocTags === 'number' && Number.isSafeInteger(rawLlm.maxDocTags) && rawLlm.maxDocTags >= 1
+    ? Math.min(rawLlm.maxDocTags, 32)
+    : 5;
+  const maxChunkTags = typeof rawLlm?.maxChunkTags === 'number' && Number.isSafeInteger(rawLlm.maxChunkTags) && rawLlm.maxChunkTags >= 1
+    ? Math.min(rawLlm.maxChunkTags, 24)
+    : 4;
+  const chunkBatchSize = typeof rawLlm?.chunkBatchSize === 'number' && Number.isSafeInteger(rawLlm.chunkBatchSize) && rawLlm.chunkBatchSize >= 1
+    ? Math.min(rawLlm.chunkBatchSize, 32)
+    : 8;
+  const maxDocChars = typeof rawLlm?.maxDocChars === 'number' && Number.isSafeInteger(rawLlm.maxDocChars) && rawLlm.maxDocChars >= 200
+    ? Math.min(rawLlm.maxDocChars, 24_000)
+    : 4_000;
+
+  const maxTagsPerDoc = typeof raw?.maxTagsPerDoc === 'number' && Number.isSafeInteger(raw.maxTagsPerDoc) && raw.maxTagsPerDoc >= 1
+    ? Math.min(raw.maxTagsPerDoc, 64)
+    : 20;
+  const maxTagsPerChunk = typeof raw?.maxTagsPerChunk === 'number' && Number.isSafeInteger(raw.maxTagsPerChunk) && raw.maxTagsPerChunk >= 1
+    ? Math.min(raw.maxTagsPerChunk, 48)
+    : 16;
+
+  const hasAnyEngine = rules.some(r => r.enabled !== false) || llmEnabled || Boolean(raw?.use);
+  const enabled = raw?.enabled !== undefined ? raw.enabled === true : hasAnyEngine;
+
+  return {
+    enabled,
+    rules,
+    llm: {
+      enabled: llmEnabled,
+      ...(typeof rawLlm?.model === 'string' && rawLlm.model.trim() ? { model: rawLlm.model.trim() } : {}),
+      level,
+      taxonomy,
+      strictTaxonomy: rawLlm?.strictTaxonomy === true,
+      ...(typeof rawLlm?.prompt === 'string' && rawLlm.prompt.trim() ? { prompt: rawLlm.prompt.trim() } : {}),
+      maxDocTags,
+      maxChunkTags,
+      chunkBatchSize,
+      maxDocChars,
+      fallbackOnError: rawLlm?.fallbackOnError !== false,
+      ...(rawLlm?.use ? { use: rawLlm.use } : {}),
+    },
+    maxTagsPerDoc,
+    maxTagsPerChunk,
+    lowercase: raw?.lowercase === true,
+    ...(raw?.use ? { use: raw.use } : {}),
+  };
+}
+
 /**
  * 解析并与框架默认值深合并得到生效的 RAG 运行配置
  */
@@ -195,5 +310,7 @@ export function resolveRagOptions(
     chunker: raw.chunker,
     rerank: resolveRerankOptions(raw.rerank),
     acl: resolveAclOptions(raw.acl),
+    parsers: resolveParsersOptions(raw.parsers),
+    tagging: resolveTaggingOptions(raw.tagging),
   };
 }

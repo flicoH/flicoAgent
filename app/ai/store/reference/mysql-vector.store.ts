@@ -3,7 +3,15 @@ import { createHash } from 'node:crypto';
 import { matchesRagFilters } from '../../rag/internal/metadata-filter';
 import type { RagFilter } from '../../rag/rag.interface';
 import { knowledgeKind } from '../store.interface';
-import type { IndexedChunk, IndexedDocument, KnowledgeKind, VectorQueryResult, VectorRecord, VectorStore } from '../store.interface';
+import type {
+  IndexedChunk,
+  IndexedDocument,
+  KnowledgeKind,
+  VectorChunkListOptions,
+  VectorQueryResult,
+  VectorRecord,
+  VectorStore,
+} from '../store.interface';
 import { rankVectors } from '../vector-similarity';
 
 const chunksTable = 'flico_rag_chunks';
@@ -89,10 +97,66 @@ export class MysqlVectorStore implements VectorStore {
     });
   }
 
+  async replaceDocument(root: string, docId: string, records: VectorRecord[]): Promise<void> {
+    const rows = records.map(record => this.row(record, root));
+    await this.write(async transaction => {
+      await this.chunks(transaction, root).whereRaw(`${kindSql} <> 'wiki'`)
+        .where('doc_key', key(docId)).del();
+      await this.chunks(transaction, root).whereRaw(`${kindSql} = 'wiki' AND ${ownerSql} = ?`, [docId]).del();
+      for (let start = 0; start < rows.length; start += batchSize) {
+        await transaction(chunksTable).insert(rows.slice(start, start + batchSize));
+      }
+    });
+  }
+
   async loadChunk(root: string, id: string): Promise<IndexedChunk | null> {
     const row = await this.chunks(this.database, root).where('chunk_key', key(id))
       .first('chunk_id', 'doc_id', 'content', 'metadata');
     return row ? indexedChunk(row) : null;
+  }
+
+  async listChunks(root: string, options: VectorChunkListOptions = {}): Promise<IndexedChunk[]> {
+    const kind = options.kind ?? 'rag';
+    const kindFilter = kind === 'wiki' ? `${kindSql} = 'wiki'` : `${kindSql} <> 'wiki'`;
+    const query = this.chunks(this.database, root).whereRaw(kindFilter);
+    if (options.docId !== undefined) {
+      query.where('doc_key', key(options.docId));
+    }
+    const rows = await query.select('chunk_id', 'doc_id', 'content', 'metadata').orderBy('doc_id').orderBy('chunk_key');
+    let items = rows.map(indexedChunk);
+    if (options.filter) {
+      items = items.filter(item => matchesRagFilters(item, options.filter));
+    }
+    items.sort((a, b) => {
+      const docCmp = a.docId.localeCompare(b.docId);
+      if (docCmp !== 0) return docCmp;
+      const startA = typeof a.meta?.start === 'number' ? a.meta.start : Number.MAX_SAFE_INTEGER;
+      const startB = typeof b.meta?.start === 'number' ? b.meta.start : Number.MAX_SAFE_INTEGER;
+      if (startA !== startB) return startA - startB;
+      return a.id.localeCompare(b.id);
+    });
+    const offset = Math.max(0, Math.floor(options.offset ?? 0));
+    if (options.limit !== undefined && options.limit >= 0) {
+      return items.slice(offset, offset + Math.floor(options.limit));
+    }
+    return offset > 0 ? items.slice(offset) : items;
+  }
+
+  async updateChunksMeta(
+    root: string,
+    updates: Array<{ id: string; meta: Record<string, unknown> }>,
+  ): Promise<number> {
+    if (!updates.length) return 0;
+    return this.write(async transaction => {
+      let updated = 0;
+      for (const item of updates) {
+        const affected = await this.chunks(transaction, root)
+          .where('chunk_key', key(item.id))
+          .update({ metadata: JSON.stringify(item.meta) });
+        if (affected > 0) updated += Number(affected);
+      }
+      return updated;
+    });
   }
 
   async wikiChunks(root: string): Promise<IndexedChunk[]> {

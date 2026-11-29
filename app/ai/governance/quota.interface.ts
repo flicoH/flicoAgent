@@ -28,6 +28,7 @@ export interface QuotaStore {
 export interface QuotaContext {
   scope?: string;
   keyId?: string;
+  userId?: string;
   agent?: string;
   accessQuota?: QuotaLimits;
 }

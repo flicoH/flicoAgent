@@ -18,11 +18,21 @@
 | `POST /threads/:threadId/clear` | 清空线程历史消息与摘要，保留线程元数据 |
 | `DELETE /threads/:threadId` | 删除线程及其持久化记忆 |
 | `GET /quota` | 查询当前调用方的有效限流配置、当日已用/剩余 Token 与费用配额 |
-| `GET /rag/documents` | 列出当前知识来源已索引的文档和切片数 |
+| `GET /rag/documents` | 列出当前知识来源已索引的文档和切片数（传 `?includeMeta=true` 附带格式、标签与摘要元数据） |
+| `POST /rag/documents` | 单文档增量入库（支持纯文本 `content` 或 Base64 多格式文件上传 `contentBase64`，支持自动打标与可选落盘） |
 | `DELETE /rag/documents` | 传 `{ docId }` 删除索引切片，保留原文 |
-| `POST /rag/rebuild` | 按当前来源、切分和向量化配置重建索引 |
+| `PATCH /rag/documents/tags` | 在线更新指定文档的标签（`mode: 'set' | 'add' | 'remove'`），原地更新全文档切片元数据 |
+| `POST /rag/rebuild` | 按当前来源、切分和向量化配置同步重建索引 |
+| `POST /rag/rebuild/async` | 异步发起全量重建任务，返回 `202` 与 `jobId` |
+| `GET /rag/rebuild/jobs` | 查询近期异步重建任务列表与状态 |
+| `GET /rag/rebuild/jobs/:jobId` | 轮询指定异步重建任务的阶段、进度百分比与最终结果 |
 | `POST /rag/preview` | 传 `{ query, topK?, filter? }`，预览检索命中、重排得分与引用标记（`filter` 与服务端 ACL 取交集） |
 | `GET /rag/chunk?id=...` | 传 URL 编码的 `citations[].chunkId`，定位当前索引的来源切片 |
+| `GET /rag/chunks` | 按 `docId` / `tag` 分页列出当前 ACL 可见的切片与标签 |
+| `PATCH /rag/chunks/tags` | 在线更新单个或批量切片的标签（`chunkId` / `chunkIds`） |
+| `GET /rag/tags` | 聚合全库标签分布（文档数、切片数、来源）及服务端打标策略摘要 |
+| `GET /rag/tagging/rules` | 查询服务端配置的规则打标器与 LLM 自动打标策略 |
+| `POST /rag/tags/auto` | 在线对指定文档、切片或全库运行规则打标器与/或 LLM 自动打标（支持临时规则、词表与 `dryRun` 预览） |
 | `GET /rag/wiki/pages` | 列出已发布的 Wiki 主题页、标题和章节数 |
 | `GET /rag/wiki/page?id=...` | 读取主题页 Markdown、相关页面和各章节的原文依据 |
 
@@ -42,7 +52,7 @@
 
 | 配置 | 可用值 | 行为 |
 | --- | --- | --- |
-| `ai.rag.source.driver` | `file`（默认）、`mysql` | 从 UTF-8 的 Markdown、TXT、JSON 文件或 MySQL 原文表建立索引。文件目录依次读取 `ai.store.vector.fixturesPath`、`ai.rag.fixtures.path`，默认 `data/fixtures`。 |
+| `ai.rag.source.driver` | `file`（默认）、`mysql` | 从 Markdown、TXT、JSON、CSV/TSV、HTML 及 PDF/DOCX/XLSX 文件或 MySQL 原文表建立索引。文件目录依次读取 `ai.store.vector.fixturesPath`、`ai.rag.fixtures.path`，默认 `data/fixtures`。 |
 | `ai.store.vector.driver` | `file`（默认）、`mysql`、`qdrant` | 决定切片、向量和定位元数据的存储位置。MySQL 将向量存为 JSON，应用执行余弦排序。Qdrant 在向量库内执行相似度检索。 |
 
 ### MySQL 与 Qdrant 配置
@@ -539,7 +549,7 @@ await frontendBuild('production');
 serverStart({ name: 'my-app' });
 ```
 
-开发联调模式可执行 `frontendBuild('local')`。构建完成后直接访问 `/view/ai-studio`（子路由：`/view/ai-studio/playground`、`/view/ai-studio/runs`、`/view/ai-studio/rag`、`/view/ai-studio/analytics`）。
+开发联调模式可执行 `frontendBuild('local')`。构建完成后直接访问 `/view/ai-studio`（子路由：`/view/ai-studio/playground`、`/view/ai-studio/runs`、`/view/ai-studio/rag`、`/view/ai-studio/analytics`、`/view/ai-studio/access`）。
 
 ### 双模鉴权设置
 
@@ -552,5 +562,52 @@ serverStart({ name: 'my-app' });
 
 1. **Playground（对话与调试）**：按 Agent 筛选的持久化线程列表（新建、重命名、清空历史、删除）、SSE 实时流式问答（支持中断与 `delta_reset`）、可折叠步骤时间线、安全 Markdown（严格关闭 `html: false` 防 XSS）内联 `[cite:...]` 引用溯源抽屉，以及运行进入 `waiting_approval` 时的内联批准/拒绝交互。
 2. **Runs / Graph / Approval（运行轨迹与审批中心）**：置顶待审批队列（一键批准/拒绝高风险能力调用）、分页运行历史表（按状态筛选、支持取消活跃运行）、LangGraph 状态图拓扑（ECharts 可视化 `react` / `plan-and-execute` / `reflection` 并高亮当前运行路径）、多 Agent 委派调用树（点击任意子运行节点跳转详情）。
-3. **RAG / Wiki（知识库管理与溯源）**：支持带 Metadata ACL 过滤（`scope` / `department` / `tags` / `docIdPrefix` / `effectiveAt`）的检索召回调试、已索引文档列表管理与单文档删索引/全量重建报告、以及带站内跳转与原文切片定位的 LLM Wiki 浏览器。
+3. **RAG / Wiki（知识库管理、增量入库与在线打标）**：支持带 Metadata ACL 过滤（`scope` / `department` / `tags` / `docIdPrefix` / `effectiveAt`）的检索召回调试、PDF/DOCX/XLSX/CSV/HTML/MD 多格式单文档上传与增量入库、异步重建实时进度条、文档与切片级在线打标抽屉（人工增删 + 规则/LLM 试跑 Dry Run 与应用）、全库标签总览与打标规则视图，以及带站内跳转与原文切片定位的 LLM Wiki 浏览器。
 4. **Analytics（运营监控、配额与脱敏配置）**：ECharts 展示近期运行的 Input/Output Token 趋势、模型耗时趋势与状态分布，呈现 `GET /api/ai/quota` 实时日配额进度条，并展示 `GET /api/ai/agent/config` 脱敏运行时配置总览。
+5. **Access（双模式多用户与多租户配置管理台，`/view/ai-studio/access`）**：支持在线配置 **模式 A（API Key / 租户级）**、**模式 B（业务账号 / 角色 / 部门绑定）**、**租户（Scope）配额与强制 RAG ACL 策略** 以及 **权限与配额模拟器**，修改后实时生效无需重启。
+
+### 双模式多用户与多租户动态配置（`/api/ai/access/*`）
+
+- **模式 A（API Key / 租户级）**：兼容静态 `ai.access.keys`（只读展示）与动态创建 Key；支持自动生成 `fk_live_...` 密钥、配置 `ai.access.encryptionKey`（或 `FLICO_ACCESS_ENCRYPTION_KEY`）开启 AES-256-GCM 落盘加密、对外仅返回脱敏 `secretPreview`、一次性明文展示与在线轮换（`POST /api/ai/access/keys/:keyId/rotate`）。
+- **模式 B（业务账号 / 角色 / 部门绑定）**：支持通过 `ai.access.resolveIdentity(request)` 返回 `{ userId, roles, department, scope, admin }`，或在既有 `ai.access.authorize(request)` 返回值中附带 `userId` / `roles` / `department`；框架自动按 **`department → role → user`** 合并动态绑定中的租户归属、Agent/Skill 白名单、审批/RAG/Admin 权限位、RAG ACL 与专属配额，并在配置租户总配额时自动启用 `user:<id>` + `scope:<scope>` 双层兜底限流。
+- **持久化驱动**：通过 `ai.access.store` 支持 `file`（默认 `data/access-policies.json`）、`memory`、`mysql`（表 `flico_ai_access_policies`，见 [ai-store-mysql.sql](ai-store-mysql.sql)）、`redis` 与 `use` 自定义存储。
+- **管理门禁**：管理接口（`/api/ai/access/overview`、`scopes`、`keys`、`bindings`、`preview`）要求调用方具备 `admin: true`；仅当未配置任何静态鉴权源且动态存储尚无管理员凭据（且 `ai.access.management.allowLocalAdmin !== false`）时，允许本地开发引导访问。
+
+## RAG 多格式解析、增量入库与智能打标（E11）
+
+```js
+module.exports = {
+  // 可选：HTTP JSON 请求体大小上限（支持 Base64 上传 PDF/DOCX/XLSX），默认 '20mb'
+  bodyLimit: '20mb',
+  ai: {
+    rag: {
+      parsers: {
+        maxFileSizeBytes: 15 * 1024 * 1024,
+        // 可选：按扩展名或全局 use 覆盖内置解析器（例如接入 OCR）
+        // byExtension: { '.pdf': async (buffer, ctx) => ({ text: '...', format: 'pdf', metadata: {} }) },
+      },
+      tagging: {
+        // 规则打标器（零模型成本，支持文档级 doc、切片级 chunk 或 both）
+        rules: [
+          { id: 'finance-dir', docIdPrefix: 'finance/', formats: ['pdf', 'docx', 'xlsx'], tags: ['finance'], scope: 'doc' },
+          { id: 'sla-chunk', keywords: ['SLA', '99.95%'], matchMode: 'all', tags: ['sla', 'vip'], scope: 'chunk' },
+        ],
+        // 入库阶段 LLM 自动打标签（支持 doc / chunk / both 粒度与词表约束）
+        llm: {
+          enabled: true,
+          model: 'qwen',
+          level: 'both',
+          taxonomy: ['finance', 'security', 'hr', 'billing', 'compliance'],
+          strictTaxonomy: false,
+          chunkBatchSize: 8,
+          fallbackOnError: true,
+        },
+      },
+    },
+  },
+};
+```
+
+- **多格式文档解析**：内置零外部依赖解析器，自动识别并解析 `.pdf`（支持 FlateDecode 压缩流、ToUnicode CMap 与 `/Info` 元数据）、`.docx`（标题/段落/表格转 Markdown + `core.xml`）、`.xlsx`（多 Sheet 转 Markdown 表格 + `sharedStrings`）、`.csv`/`.tsv`、`.html`/`.htm` 以及 `.md`/`.txt`/`.json`。
+- **单文档增量入库与异步重建**：调用 `POST /api/ai/rag/documents` 可通过 `content`（纯文本）或 `contentBase64`（二进制上传）原子替换单篇文档切片，不干扰其他文档；调用 `POST /api/ai/rag/rebuild/async` 返回 `202` 与 `jobId`，可通过 `GET /api/ai/rag/rebuild/jobs/:jobId` 轮询阶段（`scanning` / `indexing` / `wiki` / `syncing` / `completed`）与百分比进度。
+- **在线打标（API / UI）**：通过 `PATCH /api/ai/rag/documents/tags` 与 `PATCH /api/ai/rag/chunks/tags` 可原地修改标签（不重算向量、不改变 `chunkId` 和引用哈希，立即生效于 `RagFilter.tags` 检索过滤）；通过 `POST /api/ai/rag/tags/auto` 支持对已有文档/切片在线执行规则打标或 LLM 自动打标，支持临时传入 `rules`/`taxonomy` 并通过 `dryRun: true` 先预览后落库。

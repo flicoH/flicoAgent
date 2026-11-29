@@ -180,6 +180,19 @@ export interface IndexedDocument {
   chunks: number;
 }
 
+export interface VectorChunkListOptions {
+  /** 可选按文档 ID 精确筛选 */
+  docId?: string;
+  /** 可选按知识类型筛选，默认 'rag' */
+  kind?: KnowledgeKind;
+  /** 可选元数据/ACL 过滤条件 */
+  filter?: RagFilter | readonly RagFilter[];
+  /** 可选分页偏移 */
+  offset?: number;
+  /** 可选返回条数上限 */
+  limit?: number;
+}
+
 /**
  * 向量检索命中结果契约
  */
@@ -237,7 +250,16 @@ export interface VectorStore {
   /** 仅统计原文切片。删除接口同步删除该原文生成的 Wiki 章节。 */
   documents?(root: string): Promise<IndexedDocument[]>;
   removeDocument?(root: string, docId: string): Promise<number>;
+  /** 原子替换单个文档的切片记录（并清理该文档所属旧 Wiki 章节），不影响同来源其他文档。 */
+  replaceDocument?(root: string, docId: string, records: VectorRecord[]): Promise<void>;
   loadChunk?(root: string, id: string): Promise<IndexedChunk | null>;
+  /** 按条件列举当前来源下的切片（支持在线打标与文档切片浏览）。 */
+  listChunks?(root: string, options?: VectorChunkListOptions): Promise<IndexedChunk[]>;
+  /** 原地更新指定切片的元数据（不重算向量、不改变 chunkId 与引用哈希），返回实际更新条数。 */
+  updateChunksMeta?(
+    root: string,
+    updates: Array<{ id: string; meta: Record<string, unknown> }>,
+  ): Promise<number>;
   /** 获取已发布的 Wiki 章节及其依据。自定义 Wiki 后端须在 TopK 前按 kind 过滤。 */
   wikiChunks?(root: string): Promise<IndexedChunk[]>;
 }

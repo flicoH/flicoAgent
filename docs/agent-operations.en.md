@@ -319,7 +319,7 @@ await frontendBuild('production');
 serverStart({ name: 'my-app' });
 ```
 
-Use `frontendBuild('local')` for local hot-reload development. Once built, open `/view/ai-studio` (routes: `/view/ai-studio/playground`, `/view/ai-studio/runs`, `/view/ai-studio/rag`, `/view/ai-studio/analytics`).
+Use `frontendBuild('local')` for local hot-reload development. Once built, open `/view/ai-studio` (routes: `/view/ai-studio/playground`, `/view/ai-studio/runs`, `/view/ai-studio/rag`, `/view/ai-studio/analytics`, `/view/ai-studio/access`).
 
 ### Dual-Mode Authentication
 
@@ -334,3 +334,11 @@ An **Auth Settings** drawer in the studio header lets operators switch between t
 2. **Runs / Graph / Approval**: Top pending-approval queue, paginated run table with status filters and active-run cancellation, ECharts LangGraph state-graph visualization (`react` / `plan-and-execute` / `reflection`) highlighting visited nodes, and interactive multi-agent delegation tree navigation.
 3. **RAG / Wiki**: Retrieval preview debugger with Metadata ACL filters (`scope`, `department`, `tags`, `docIdPrefix`, `effectiveAt`), indexed document management with delete & full rebuild report, and an in-place LLM Wiki browser with source chunk inspection.
 4. **Analytics**: ECharts dashboards for recent Input/Output token trends, model latency trends, and run status distribution, live `GET /api/ai/quota` progress bars, and a desensitized `GET /api/ai/agent/config` runtime overview.
+5. **Access (`/view/ai-studio/access`)**: Dual-mode multi-tenant and multi-user management console covering **Mode A (API Keys / Tenants)**, **Mode B (Business User / Role / Department Bindings)**, **Scope Quota & Forced RAG ACL Policies**, and an **Effective Access & Quota Simulator**, applying changes live without server restarts.
+
+### Dual-Mode Multi-User & Multi-Tenant Management (`/api/ai/access/*`)
+
+- **Mode A (API Key / Tenant)**: Combines read-only static `ai.access.keys` with dynamically managed keys (`POST/PATCH/DELETE /api/ai/access/keys`, `POST /api/ai/access/keys/:keyId/rotate`). Supports optional AES-256-GCM at-rest encryption via `ai.access.encryptionKey` (or `FLICO_ACCESS_ENCRYPTION_KEY`), masked `secretPreview` in listings, and one-time plaintext secret reveal on create/rotate.
+- **Mode B (Business Account / Role / Department)**: Supports lightweight `ai.access.resolveIdentity(request)` returning `{ userId, roles, department, scope, admin }`, as well as enriching existing `ai.access.authorize(request)` responses that include `userId` / `roles` / `department`. Merges dynamic bindings in `department → role → user` precedence and enforces dual-layer `user:<id>` + `scope:<scope>` quotas when both are configured.
+- **Storage Drivers**: Configurable via `ai.access.store` supporting `file` (default `data/access-policies.json`), `memory`, `mysql` (`flico_ai_access_policies` in [ai-store-mysql.sql](ai-store-mysql.sql)), `redis`, and custom `use` factories.
+- **Admin Gate**: Management endpoints require `admin: true` on the authenticated caller; local zero-config bootstrap bypass applies only when no static auth source and no dynamic admin credentials exist (and `ai.access.management.allowLocalAdmin !== false`).

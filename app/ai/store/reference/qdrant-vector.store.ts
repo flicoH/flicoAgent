@@ -2,7 +2,15 @@ import { Logger } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { matchesRagFilters, normalizeRagFilters } from '../../rag/internal/metadata-filter';
 import type { RagFilter, RagFilterCondition, RagFilterScalar } from '../../rag/rag.interface';
-import type { IndexedChunk, IndexedDocument, KnowledgeKind, VectorQueryResult, VectorRecord, VectorStore } from '../store.interface';
+import type {
+  IndexedChunk,
+  IndexedDocument,
+  KnowledgeKind,
+  VectorChunkListOptions,
+  VectorQueryResult,
+  VectorRecord,
+  VectorStore,
+} from '../store.interface';
 
 interface Point {
   id: string;
@@ -216,9 +224,85 @@ export class QdrantVectorStore implements VectorStore {
     }));
   }
 
+  async replaceDocument(root: string, docId: string, records: VectorRecord[]): Promise<void> {
+    const alias = this.alias(root);
+    await this.write(async () => {
+      const active = await this.activeCollection(alias);
+      if (!active) {
+        await this.replace(alias, records, new Set());
+        return;
+      }
+      await this.withWikiIndex(alias, async indexed => {
+        const filter: Filter = { ...(indexed ? rawFilter : {}), must: [{ key: 'docId', match: { value: docId } }] };
+        const owned: Condition = { must: [wikiCondition, { key: 'meta.wiki.ownerDocId', match: { value: docId } }] };
+        await this.request('POST', `/collections/${alias}/points/delete?wait=true&ordering=strong`, {
+          filter: indexed ? { should: [filter, owned] } : filter,
+        });
+      });
+      if (records.length) {
+        await this.putPoints(alias, records.map(record => this.point(record)));
+      }
+    });
+  }
+
   async loadChunk(root: string, id: string): Promise<IndexedChunk | null> {
     const point = await this.request<Point | null>('GET', `/collections/${this.alias(root)}/points/${pointId(id)}`, undefined, null);
     return point?.payload.id === id ? point.payload : null;
+  }
+
+  async listChunks(root: string, options: VectorChunkListOptions = {}): Promise<IndexedChunk[]> {
+    const kind = options.kind ?? 'rag';
+    return this.readSnapshot(root, [], collection => this.withWikiIndex(collection, async indexed => {
+      if (!indexed && kind === 'wiki') return [];
+      const baseFilter = indexed ? (kind === 'wiki' ? wikiFilter : rawFilter) : undefined;
+      const must: Condition[] = [];
+      if (options.docId !== undefined) {
+        must.push({ key: 'docId', match: { value: options.docId } });
+      }
+      const combined = mergeQdrantFilter(baseFilter, must);
+      const chunks: IndexedChunk[] = [];
+      for await (const page of this.pages(collection, { filter: combined, with_payload: true })) {
+        for (const { payload } of page) {
+          if (options.filter && !matchesRagFilters(payload, options.filter)) continue;
+          chunks.push(payload);
+        }
+      }
+      chunks.sort((a, b) => {
+        const docCmp = a.docId.localeCompare(b.docId);
+        if (docCmp !== 0) return docCmp;
+        const startA = typeof a.meta?.start === 'number' ? a.meta.start : Number.MAX_SAFE_INTEGER;
+        const startB = typeof b.meta?.start === 'number' ? b.meta.start : Number.MAX_SAFE_INTEGER;
+        if (startA !== startB) return startA - startB;
+        return a.id.localeCompare(b.id);
+      });
+      const offset = Math.max(0, Math.floor(options.offset ?? 0));
+      if (options.limit !== undefined && options.limit >= 0) {
+        return chunks.slice(offset, offset + Math.floor(options.limit));
+      }
+      return offset > 0 ? chunks.slice(offset) : chunks;
+    }));
+  }
+
+  async updateChunksMeta(
+    root: string,
+    updates: Array<{ id: string; meta: Record<string, unknown> }>,
+  ): Promise<number> {
+    if (!updates.length) return 0;
+    const alias = this.alias(root);
+    return this.write(async () => {
+      if (!(await this.activeCollection(alias))) return 0;
+      let updated = 0;
+      for (const item of updates) {
+        const existing = await this.loadChunk(root, item.id);
+        if (!existing) continue;
+        await this.request('POST', `/collections/${alias}/points/payload?wait=true&ordering=strong`, {
+          points: [pointId(item.id)],
+          payload: { meta: item.meta },
+        });
+        updated++;
+      }
+      return updated;
+    });
   }
 
   async wikiChunks(root: string): Promise<IndexedChunk[]> {

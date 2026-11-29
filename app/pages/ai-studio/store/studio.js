@@ -13,6 +13,7 @@ export const useAiStudioStore = defineStore('aiStudio', () => {
   const agents = ref([]);
   const tools = ref([]);
   const quota = ref(null);
+  const identity = ref(null);
   const loadingMeta = ref(false);
   const lastError = ref('');
 
@@ -49,6 +50,7 @@ export const useAiStudioStore = defineStore('aiStudio', () => {
         aiApi.listAgents(auth.value),
         aiApi.listTools(auth.value),
         aiApi.getQuota(auth.value),
+        aiApi.getAccessMe(auth.value),
       ]);
       if (results[0].status === 'fulfilled') {
         config.value = results[0].value;
@@ -63,6 +65,11 @@ export const useAiStudioStore = defineStore('aiStudio', () => {
         quota.value = results[3].value.data;
       } else {
         quota.value = null;
+      }
+      if (results[4].status === 'fulfilled' && results[4].value && results[4].value.data) {
+        identity.value = results[4].value.data;
+      } else {
+        identity.value = null;
       }
     } catch (error) {
       lastError.value = error && error.message ? error.message : '加载运行时元数据失败';
@@ -106,6 +113,7 @@ export const useAiStudioStore = defineStore('aiStudio', () => {
     agents,
     tools,
     quota,
+    identity,
     loadingMeta,
     lastError,
     citationDrawer,

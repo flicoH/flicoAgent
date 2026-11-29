@@ -287,7 +287,47 @@ Declare `outputSchema` (JSON Schema) and optional `maxOutputRetries` (default `2
 ### Built-in Frontend Agent Studio (`/view/ai-studio`)
 
 - Built on the existing Vue 3 + Vite 8 + Element Plus + Pinia + ECharts stack with zero new dependencies; run `frontendBuild('production')` (or `frontendBuild('local')`) and open `/view/ai-studio`.
-- Includes four ready-to-use views: **Playground** (thread CRUD, SSE streaming chat, collapsible step timeline, XSS-safe `[cite:...]` citation drawer, inline approvals), **Runs / Graph / Approval** (pending approval queue, run history, ECharts state-graph topology & delegation tree), **RAG / Wiki** (retrieval preview with Metadata ACL filters, index rebuild & LLM Wiki browser), and **Analytics** (ECharts token/latency/status charts, live quota bars & desensitized runtime config). See [Built-in Frontend Agent Studio](docs/agent-operations.en.md#built-in-frontend-agent-studio-viewai-studio).
+- Includes five ready-to-use views: **Playground** (thread CRUD, SSE streaming chat, collapsible step timeline, XSS-safe `[cite:...]` citation drawer, inline approvals), **Runs / Graph / Approval** (pending approval queue, run history, ECharts state-graph topology & delegation tree), **RAG / Wiki** (retrieval preview with Metadata ACL filters, index rebuild & LLM Wiki browser), **Analytics** (ECharts token/latency/status charts, live quota bars & desensitized runtime config), and **Access** (dual-mode multi-user & multi-tenant console: Mode A API Key management/rotation, Mode B business user/role/department bindings, scope quota policies, and an effective access simulator). See [Built-in Frontend Agent Studio](docs/agent-operations.en.md#built-in-frontend-agent-studio-viewai-studio).
+
+### Multi-Tenant & Multi-User Registration (Dual Mode)
+
+Tenants are isolated by `scope` and can be registered or onboarded in three ways (changes apply live without restarting):
+
+1. **Visual Registration in Agent Studio (`/view/ai-studio/access`)**:
+   - Create a tenant `scope` policy (QPS/RPM/daily token/cost caps, default allowlists, forced RAG ACL) under **Scope Quota Policies**;
+   - **Mode A (API Key)**: Issue scoped API keys under **Mode A · API Keys** (one-time plaintext secret reveal, rotation, optional AES-256-GCM at-rest encryption);
+   - **Mode B (Business User / Role / Department)**: Map `user`, `role`, or `department` subjects to a `scope` with permissions and quotas (merged in `department → role → user` precedence).
+   - In local zero-config mode, keep **Session / Default Local Sign** in Auth Settings to bootstrap the first `admin: true` key; access automatically tightens once an admin credential exists.
+2. **Programmatic Admin HTTP APIs** (requires `admin: true`, suitable for SaaS provisioning workflows):
+   - `POST /api/ai/access/scopes` (create/update tenant scope policy)
+   - `POST /api/ai/access/keys` and `POST /api/ai/access/keys/:keyId/rotate` (issue/rotate Mode A keys)
+   - `POST /api/ai/access/bindings` (create Mode B user/role/department bindings)
+   - `POST /api/ai/access/preview` (simulate effective permissions, RAG ACL, and quotas)
+3. **Static Config & Business Identity Callback (`config/config.*.js`)**:
+   ```js
+   module.exports = {
+     ai: {
+       access: {
+         // Policy store: 'file' (default data/access-policies.json), 'memory', 'mysql', 'redis', or custom `use`
+         store: { driver: 'file' },
+         // Optional AES-256-GCM key for encrypting dynamic API key secrets at rest (or env FLICO_ACCESS_ENCRYPTION_KEY)
+         encryptionKey: process.env.FLICO_ACCESS_ENCRYPTION_KEY,
+         // Mode A: static admin/tenant keys (read-only in Studio)
+         keys: {
+           admin: { secret: process.env.AI_ADMIN_SECRET, scope: 'platform', admin: true },
+         },
+         // Mode B: resolve logged-in business user; framework automatically merges dynamic bindings & dual-layer quotas
+         resolveIdentity: async (req) => {
+           const user = await verifyBusinessSession(req);
+           if (!user) return null;
+           return { userId: user.id, roles: user.roles, department: user.dept, scope: user.tenantId, admin: user.isAdmin };
+         },
+       },
+     },
+   };
+   ```
+
+See [Dual-Mode Multi-User & Multi-Tenant Management](docs/agent-operations.en.md#dual-mode-multi-user--multi-tenant-management-apiaiaccess) for full details.
 
 ### Multi-Agent Delegation
 

@@ -22,6 +22,19 @@
         <el-descriptions-item v-if="offsetText" label="原文偏移 (UTF-16)">
           <code>{{ offsetText }}</code>
         </el-descriptions-item>
+        <el-descriptions-item v-if="chunkTags.length > 0" label="切片标签">
+          <div class="tag-pills">
+            <el-tag
+              v-for="tag in chunkTags"
+              :key="tag"
+              size="small"
+              :type="tagTypeOf(tag)"
+              effect="plain"
+            >
+              {{ tag }}
+            </el-tag>
+          </div>
+        </el-descriptions-item>
       </el-descriptions>
 
       <el-alert
@@ -89,6 +102,20 @@ const wikiSources = computed(() => {
   }
   return [];
 });
+
+const chunkTags = computed(() => {
+  const meta = activeChunk.value && activeChunk.value.meta;
+  return meta && Array.isArray(meta.tags) ? meta.tags : [];
+});
+
+function tagSourceType(tag) {
+  const sources = activeChunk.value && activeChunk.value.meta && activeChunk.value.meta.tagSources;
+  const source = sources && sources[tag];
+  if (source === 'manual') return 'primary';
+  if (source === 'rule') return 'success';
+  if (source === 'llm') return 'warning';
+  return 'info';
+}
 </script>
 
 <style lang="less" scoped>
@@ -96,6 +123,12 @@ const wikiSources = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.drawer-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .section-label {
@@ -136,5 +169,11 @@ const wikiSources = computed(() => {
   font-size: 12px;
   color: #a3a6ad;
   margin-bottom: 4px;
+}
+
+.tag-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 </style>

@@ -29,25 +29,63 @@ export type {
   Chunk,
   Chunker,
   ChunkStrategy,
+  DocumentFormat,
+  DocumentParseContext,
+  DocumentParser,
+  DocumentParserFn,
+  ParsedDocument,
   RagAclOptions,
   RagFilter,
   RagFilterCondition,
   RagFilterScalar,
+  RagLlmTaggingOptions,
   RagMode,
   RagOptions,
+  RagParsersOptions,
   RagRerankOptions,
   RagRerankProviderType,
   RagSourceDriver,
   RagSourceOptions,
+  RagTaggerProvider,
+  RagTaggingOptions,
   RerankDocument,
   RerankerProvider,
   RerankResultItem,
+  TaggingInput,
+  TaggingOutput,
+  TagRule,
+  TagSource,
 } from './ai/rag/rag.interface';
 export type { WikiSourceReference } from './ai/rag/wiki';
-export type { RetrieveOptions, RetrieveResult, RagRebuildResult } from './ai/rag/retriever.service';
+export type {
+  RagAutoTagDocumentReport,
+  RagAutoTagRequest,
+  RagAutoTagResult,
+  RagDocumentUpsertInput,
+  RagDocumentUpsertResult,
+  RagDocumentWithMeta,
+  RagRebuildJob,
+  RagRebuildJobPhase,
+  RagRebuildJobStatus,
+  RagRebuildResult,
+  RagTaggingConfigSummary,
+  RagTagSummaryItem,
+  RetrieveOptions,
+  RetrieveResult,
+} from './ai/rag/retriever.service';
 export type { MarkdownChunkOptions } from './ai/rag/chunker';
 export type { ParsedFrontmatter } from './ai/rag/internal/frontmatter';
+export type { ZipEntry, ZipReadOptions } from './ai/rag/internal/zip-reader';
+export type { RunTaggingPipelineOptions, SerializedTagRule, TagPipelineResult } from './ai/rag/internal/tagger';
 export type { NonceStore, NonceStoreOptions } from './ai/access/nonce-store';
+export type { AccessPolicyStore } from './ai/access/access-policy.interface';
+export type {
+  UpsertScopeInput,
+  CreateApiKeyInput,
+  UpdateApiKeyInput,
+  CreateBindingInput,
+  UpdateBindingInput,
+} from './ai/access/access-control.service';
 export type { RedisLikeClient, RedisStoreCommonOptions } from './ai/store/reference/redis-store';
 export type {
   TraceListQuery,
@@ -60,6 +98,7 @@ export type {
   IndexedChunk,
   KnowledgeKind,
   IndexedDocument,
+  VectorChunkListOptions,
   VectorQueryResult,
   VectorStore,
 } from './ai/store/store.interface';
@@ -85,6 +124,9 @@ export type {
   HttpToolOptions,
   SqlToolOptions,
   AgentAccessOptions,
+  AccessPolicyStoreDriver,
+  AccessPolicyStoreOptions,
+  AccessManagementOptions,
   QuotaLimits,
   AiQuotaStoreOptions,
   AiQuotaOptions,
@@ -95,6 +137,19 @@ export type {
 export { ConfigService } from './config/config.service';
 export { TRACE_STORE, MEMORY_STORE, VECTOR_STORE } from './ai/store/store.interface';
 export { InMemoryNonceStore, MysqlNonceStore, RedisNonceStore } from './ai/access/nonce-store';
+export { ACCESS_POLICY_STORE } from './ai/access/access-policy.interface';
+export {
+  InMemoryAccessPolicyStore,
+  FileAccessPolicyStore,
+  MysqlAccessPolicyStore,
+  RedisAccessPolicyStore,
+  generateApiKeySecret,
+  maskApiKeySecret,
+  encryptSecret,
+  decryptSecret,
+} from './ai/access/access-policy-store';
+export { AccessControlService } from './ai/access/access-control.service';
+export { AccessModule } from './ai/access/access.module';
 export { MysqlTraceStore } from './ai/store/reference/mysql-trace.store';
 export { MysqlMemoryStore } from './ai/store/reference/mysql-memory.store';
 export { RedisTraceStore, RedisMemoryStore } from './ai/store/reference/redis-store';
@@ -152,3 +207,23 @@ export {
   validateRagFilter,
 } from './ai/rag/internal/metadata-filter';
 export { HttpReranker, LexicalReranker, applyRerank, resolveReranker } from './ai/rag/internal/reranker';
+export { readZipEntries } from './ai/rag/internal/zip-reader';
+export {
+  BUILTIN_DOCUMENT_EXTENSIONS,
+  detectDocumentFormat,
+  parseCsvBuffer,
+  parseDocumentBuffer,
+  parseDocxBuffer,
+  parseHtmlBuffer,
+  parsePdfBuffer,
+  parseXlsxBuffer,
+} from './ai/rag/internal/document-parser';
+export {
+  LlmTagger,
+  RuleTagger,
+  normalizeTag,
+  normalizeTags,
+  runTaggingPipeline,
+  serializeTagRule,
+  validateTagRule,
+} from './ai/rag/internal/tagger';

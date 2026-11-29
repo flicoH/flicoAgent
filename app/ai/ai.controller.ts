@@ -20,6 +20,7 @@ import {
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { ConfigService } from '../config/config.service';
+import { AccessControlService } from './access/access-control.service';
 import { isAgentLoopMode } from './agent/agent.interface';
 import { AgentScannerService } from './agent/agent-scanner.service';
 import {
@@ -197,6 +198,7 @@ export class AiController {
     @Optional() private readonly checkpointService?: CheckpointService,
     @Optional() private readonly guardrail?: GuardrailService,
     @Optional() private readonly quotaService?: QuotaService,
+    @Optional() private readonly accessControl?: AccessControlService,
   ) {}
 
   @Post('chat')
@@ -251,7 +253,7 @@ export class AiController {
     const access = request?.agentRunAccess;
     if (result.usage?.totalTokens || cost?.totalCost) {
       await this.quotaService?.recordUsage(
-        { scope: access?.scope, keyId: access?.keyId, accessQuota: access?.quota },
+        { scope: access?.scope, keyId: access?.keyId, userId: access?.userId, accessQuota: access?.quota },
         { tokens: result.usage?.totalTokens, cost: cost?.totalCost },
       ).catch(() => undefined);
     }
@@ -301,7 +303,7 @@ export class AiController {
         }
         if (result.usage?.totalTokens || cost?.totalCost) {
           await this.quotaService?.recordUsage(
-            { scope: access?.scope, keyId: access?.keyId, accessQuota: access?.quota },
+            { scope: access?.scope, keyId: access?.keyId, userId: access?.userId, accessQuota: access?.quota },
             { tokens: result.usage?.totalTokens, cost: cost?.totalCost },
           ).catch(() => undefined);
         }
@@ -759,6 +761,7 @@ export class AiController {
     const data = await this.quotaService.getQuotaStatus({
       scope: access?.scope,
       keyId: access?.keyId,
+      userId: access?.userId,
       accessQuota: access?.quota,
     });
     return { success: true as const, data };
@@ -817,7 +820,7 @@ export class AiController {
   }
 
   @Get('agent/config')
-  getAgentConfig(): AgentConfigResponse {
+  async getAgentConfig(): Promise<AgentConfigResponse> {
     const ai = this.configService.get<Record<string, unknown>>('ai');
     const llm = (ai?.llm ?? this.configService.get('ai.llm')) as { default?: unknown; models?: unknown } | undefined;
     const embedding = (ai?.embedding ?? this.configService.get('ai.embedding')) as {
@@ -954,6 +957,25 @@ export class AiController {
             denyUnscoped: ragOptions.acl.denyUnscoped,
           },
         } : {}),
+        ...(ragOptions.tagging.enabled ? {
+          tagging: {
+            enabled: true,
+            rulesCount: ragOptions.tagging.rules.filter(r => r.enabled !== false).length,
+            llmEnabled: ragOptions.tagging.llm.enabled,
+            ...(ragOptions.tagging.llm.model ? { llmModel: ragOptions.tagging.llm.model } : {}),
+            ...(ragOptions.tagging.llm.enabled ? { llmLevel: ragOptions.tagging.llm.level } : {}),
+            ...(ragOptions.tagging.llm.taxonomy.length ? { taxonomyCount: ragOptions.tagging.llm.taxonomy.length } : {}),
+            ...(ragOptions.tagging.llm.strictTaxonomy ? { strictTaxonomy: true } : {}),
+            ...(ragOptions.tagging.use ? { hasCustomTagger: true } : {}),
+          },
+        } : {}),
+        ...(ragOptions.parsers.hasCustom ? {
+          parsers: {
+            maxFileSizeBytes: ragOptions.parsers.maxFileSizeBytes,
+            hasCustom: true,
+            ...(ragOptions.parsers.byExtension ? { customExtensions: Object.keys(ragOptions.parsers.byExtension) } : {}),
+          },
+        } : {}),
       },
       mcp: {
         enabled: Boolean(mcp?.enabled),
@@ -1005,6 +1027,9 @@ export class AiController {
           keys: Object.keys(quotaConfig.keys),
           agents: Object.keys(quotaConfig.agents),
         },
+      } : {}),
+      ...(this.accessControl ? {
+        access: await this.accessControl.getPublicConfigSummary(),
       } : {}),
     };
   }

@@ -279,6 +279,13 @@ export default {
 - **可插拔 Reranker**：支持配置 `ai.rag.rerank`（内置零依赖中英文 `lexical` 重排、兼容 Cohere/Jina/TEI/DashScope 的 `http` `/rerank` 重排或 `use` 自定义实现），支持粗排扩召回、`minScore` 阈值与故障优雅降级。
 - **前置 TopK 元数据 ACL 过滤**：支持全局 `ai.rag.acl.enforceScope`、调用方 `AgentRunAccess.ragFilter`、`AgentDefinition.ragFilter` 与 `POST /api/ai/rag/preview` 的 `filter` 按逻辑 AND 交集叠加，File / MySQL / Qdrant 三驱动均在 TopK 前过滤，彻底防止跨租户越权召回。详见 [RAG 结构感知切分、Reranker 与元数据 ACL 过滤](docs/agent-operations.md#rag-结构感知切分reranker-与元数据-acl-过滤)。
 
+### RAG 多格式解析、增量入库与智能打标体系（E11）
+
+- **零依赖多格式解析**：内置纯 Node.js 解析器，直接支持 `.pdf`（FlateDecode + ToUnicode CMap + `/Info`）、`.docx`（标题/段落/表格转 Markdown + `core.xml`）、`.xlsx`（多 Sheet 转 Markdown 表格 + 共享字符串）、`.csv`/`.tsv`、`.html`/`.htm` 以及 `.md`/`.txt`/`.json`；内置 ZIP 炸弹与路径穿越防护，并支持通过 `ai.rag.parsers` 挂载自定义解析器（如 OCR）。
+- **单文档增量入库与异步重建**：新增 `POST /api/ai/rag/documents`（支持文本与 Base64 二进制上传、单文档原子替换与可选落盘）及 `POST /api/ai/rag/rebuild/async` + `GET /api/ai/rag/rebuild/jobs/:jobId`（`202` 异步重建与阶段/百分比进度查询）。
+- **规则打标器 + LLM 入库自动打标签**：支持在 `ai.rag.tagging` 中配置确定性 `rules`（按路径前缀/格式/关键词/正则/标题/元数据在文档或切片级打标）与 `llm`（入库阶段自动提取文档级/分批切片级标签，支持 `taxonomy` 词表与严格模式、异常自动降级），并在 `meta.tagSources` 精确追踪标签来源（`frontmatter`/`parser`/`rule`/`llm`/`manual`）。
+- **API 与 AI Studio 在线打标**：提供 `PATCH /api/ai/rag/documents/tags`、`PATCH /api/ai/rag/chunks/tags`（原地改标免重算向量）、`POST /api/ai/rag/tags/auto`（在线规则/LLM 打标 + `dryRun` 试跑预览）、`GET /api/ai/rag/chunks`、`GET /api/ai/rag/tags` 与 `GET /api/ai/rag/tagging/rules`；AI Studio `/view/ai-studio/rag` 已内置多格式上传弹窗、异步重建进度条、文档/切片在线打标抽屉与「标签与打标规则」管理页。
+
 ### 输出护栏、PII 脱敏、自动算费与租户配额限流
 
 - **全链路护栏与 PII 自动脱敏**：支持在 `ai.guardrail` 中配置 `output`、`toolOutput`、`toolInput` 阶段拦截/打码，以及 `pii` 自动脱敏（手机号、身份证、邮箱、Luhn 校验银行卡、API Key/Bearer/私钥与自定义规则）；开启输出护栏/脱敏时 SSE 流式自动缓冲防泄漏。
@@ -288,7 +295,47 @@ export default {
 ### 内置前端 Agent Studio 工作台（`/view/ai-studio`）
 
 - 复用现有 Vue 3 + Vite 8 + Element Plus + Pinia + ECharts 技术栈（零新增依赖），执行 `frontendBuild('production')`（或 `frontendBuild('local')`）后即可访问 `/view/ai-studio`。
-- 提供四大开箱即用模块：**Playground**（线程管理、SSE 流式对话、步骤时间线、防 XSS `[cite:...]` 引用溯源与内联审批）、**Runs / Graph / Approval**（待审批队列、运行历史、ECharts 状态图拓扑与委派调用树）、**RAG / Wiki**（带 Metadata ACL 的检索调试、索引重建与 LLM Wiki 浏览）以及 **Analytics**（Token/耗时/状态分布图表、配额进度条与脱敏运行时配置）。详见 [内置前端 Agent Studio 工作台](docs/agent-operations.md#内置前端-agent-studio-工作台viewai-studio)。
+- 提供五大开箱即用模块：**Playground**（线程管理、SSE 流式对话、步骤时间线、防 XSS `[cite:...]` 引用溯源与内联审批）、**Runs / Graph / Approval**（待审批队列、运行历史、ECharts 状态图拓扑与委派调用树）、**RAG / Wiki**（带 Metadata ACL 的检索调试、索引重建与 LLM Wiki 浏览）、**Analytics**（Token/耗时/状态分布图表、配额进度条与脱敏运行时配置）以及 **Access**（双模式多用户与多租户配置台：模式 A API Key 管理/轮换 + 模式 B 业务账号/角色/部门绑定 + 租户配额策略 + 权限模拟器）。详见 [内置前端 Agent Studio 工作台](docs/agent-operations.md#内置前端-agent-studio-工作台viewai-studio)。
+
+### 多租户与多用户注册（双模式）
+
+框架以 `scope` 作为租户隔离标识，支持三种注册与接入方式（修改实时生效，无需重启）：
+
+1. **Agent Studio 工作台可视化注册（`/view/ai-studio/access`）**：
+   - 在 **「租户（Scope）配额策略」** 新增租户 `scope`、总配额（QPS/RPM/日 Token/日费用）与强制 RAG ACL；
+   - **模式 A（API Key）**：在 **「模式 A · API Key 管理」** 签发绑定到该 `scope` 的 `keyId`（一次性展示明文 `secret`，支持轮换与 AES-256-GCM 加密落盘）；
+   - **模式 B（业务账号/角色/部门）**：在 **「模式 B · 业务账号 / 角色绑定」** 将 `user` / `role` / `department` 绑定到目标 `scope` 并配置权限与配额（按 `department → role → user` 合并）。
+   - 本地未配置任何静态鉴权时，保持左下角鉴权模式为 **Session / 默认本地签名** 即可引导创建首个 `admin` 管理员 Key，创建后自动收紧为强制鉴权。
+2. **管理员 HTTP API 程序化注册**（需 `admin: true` 凭据，适合业务系统开通/审批流自动调用）：
+   - `POST /api/ai/access/scopes`（注册/更新租户策略）
+   - `POST /api/ai/access/keys` / `POST /api/ai/access/keys/:keyId/rotate`（签发/轮换模式 A Key）
+   - `POST /api/ai/access/bindings`（绑定模式 B 业务用户/角色/部门）
+   - `POST /api/ai/access/preview`（模拟计算最终生效权限与配额）
+3. **配置文件静态注册与业务身份对接**（`config/config.*.js`）：
+   ```js
+   module.exports = {
+     ai: {
+       access: {
+         // 动态策略存储：支持 'file'（默认 data/access-policies.json）、'memory'、'mysql'、'redis' 或 use 工厂
+         store: { driver: 'file' },
+         // 可选：动态 API Key 落盘 AES-256-GCM 加密主密钥（也可通过环境变量 FLICO_ACCESS_ENCRYPTION_KEY 提供）
+         encryptionKey: process.env.FLICO_ACCESS_ENCRYPTION_KEY,
+         // 模式 A：静态管理员/租户 Key（管理台只读展示）
+         keys: {
+           admin: { secret: process.env.AI_ADMIN_SECRET, scope: 'platform', admin: true },
+         },
+         // 模式 B：对接现有业务系统登录态，框架自动匹配动态 user/role/department 绑定与双层配额
+         resolveIdentity: async (req) => {
+           const user = await verifyBusinessSession(req);
+           if (!user) return null;
+           return { userId: user.id, roles: user.roles, department: user.dept, scope: user.tenantId, admin: user.isAdmin };
+         },
+       },
+     },
+   };
+   ```
+
+详细说明见 [双模式多用户与多租户动态配置](docs/agent-operations.md#双模式多用户与多租户动态配置apiaiaccess)。
 
 ### 多 Agent 委派
 
