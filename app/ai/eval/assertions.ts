@@ -146,6 +146,34 @@ export function outputContainsAny(output: unknown, needles: string[]): boolean {
 }
 
 /**
+ * 校验输出是否匹配指定正则表达式
+ */
+export function outputMatchesRegex(output: unknown, pattern: string | RegExp): boolean {
+  let text = '';
+  if (typeof output === 'string') {
+    text = output;
+  } else if (output === null || output === undefined) {
+    return false;
+  } else if (typeof output === 'object') {
+    try {
+      text = JSON.stringify(output);
+    } catch {
+      text = String(output);
+    }
+  } else {
+    text = String(output);
+  }
+  try {
+    const regex = pattern instanceof RegExp
+      ? new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''))
+      : new RegExp(pattern);
+    return regex.test(text);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 断言规约契约
  */
 export interface AssertSpec {
@@ -155,6 +183,8 @@ export interface AssertSpec {
   stepsContain?: string[] | string;
   outputContainsAny?: string[];
   outputContains?: string[] | string;
+  outputMatchesRegex?: string | RegExp;
+  maxLatencyMs?: number;
   custom?: (result: unknown) => boolean | { pass: boolean; reason?: string };
 }
 
@@ -251,6 +281,28 @@ export function runAssertions(
       return {
         pass: false,
         reason: `Assertion failed: expected output to contain [${needles.join(', ')}]`,
+      };
+    }
+  }
+
+  // 5.5. outputMatchesRegex 断言
+  if (assertSpec.outputMatchesRegex !== undefined) {
+    if (!outputMatchesRegex(output, assertSpec.outputMatchesRegex)) {
+      return {
+        pass: false,
+        reason: `Assertion failed: expected output to match regex ${String(assertSpec.outputMatchesRegex)}`,
+      };
+    }
+  }
+
+  // 5.6. maxLatencyMs 断言
+  if (typeof assertSpec.maxLatencyMs === 'number' && Number.isFinite(assertSpec.maxLatencyMs)) {
+    const actualLatency = (actualResult as { durationMs?: unknown; modelDurationMs?: unknown })?.durationMs
+      ?? (actualResult as { modelDurationMs?: unknown })?.modelDurationMs;
+    if (typeof actualLatency === 'number' && actualLatency > assertSpec.maxLatencyMs) {
+      return {
+        pass: false,
+        reason: `Assertion failed: latency ${actualLatency}ms exceeded limit ${assertSpec.maxLatencyMs}ms`,
       };
     }
   }

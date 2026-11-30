@@ -3,6 +3,7 @@ import { AgentModule } from '../agent/agent.module';
 import { QuotaModule } from '../governance/quota.module';
 import { GuardrailModule } from '../guardrail/guardrail.module';
 import { MemoryModule } from '../memory/memory.module';
+import { ObservabilityModule } from '../observability/observability.module';
 import { SkillModule } from '../skill/skill.module';
 import { StoreModule } from '../store/store.module';
 import { ToolModule } from '../tool/tool.module';
@@ -28,6 +29,7 @@ import { LangGraphOrchestratorService } from './langgraph/langgraph-orchestrator
     MemoryModule,
     GuardrailModule,
     QuotaModule,
+    ObservabilityModule,
   ],
   providers: [
     LlmCircuitBreakerService,

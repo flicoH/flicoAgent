@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { LlmMessage } from '../../contracts';
+import type { LlmMessage, LlmUserContent } from '../../contracts';
+import { estimateMultimodalTokens } from '../../runtime/internal/multimodal';
 import type { MemoryEntry } from '../../store/store.interface';
 
 export const SCOPED_CHECKPOINT_PREFIX = 'agent-scope-';
@@ -59,12 +60,18 @@ export function estimateTextTokens(text: string): number {
   return Math.max(1, Math.ceil(cjkCount * 0.8 + otherCount / 4));
 }
 
-export function estimateMessageTokens(message: { role?: string; content?: string | null }): number {
-  const content = typeof message?.content === 'string' ? message.content : '';
-  return MESSAGE_OVERHEAD_TOKENS + estimateTextTokens(content);
+export function estimateMessageTokens(message: { role?: string; content?: LlmUserContent | null }): number {
+  const content = message?.content;
+  if (typeof content === 'string') {
+    return MESSAGE_OVERHEAD_TOKENS + estimateTextTokens(content);
+  }
+  if (Array.isArray(content)) {
+    return MESSAGE_OVERHEAD_TOKENS + estimateMultimodalTokens(content, estimateTextTokens);
+  }
+  return MESSAGE_OVERHEAD_TOKENS;
 }
 
-export function estimateMessagesTokens(messages: ReadonlyArray<{ role?: string; content?: string | null }>): number {
+export function estimateMessagesTokens(messages: ReadonlyArray<{ role?: string; content?: LlmUserContent | null }>): number {
   if (!Array.isArray(messages) || messages.length === 0) {
     return 0;
   }

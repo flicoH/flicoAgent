@@ -5,14 +5,20 @@ import { AgentModule } from './agent/agent.module';
 import { AiController } from './ai.controller';
 import { QuotaModule } from './governance/quota.module';
 import { GuardrailModule } from './guardrail/guardrail.module';
+import { McpController } from './mcp/mcp.controller';
 import { McpModule } from './mcp/mcp.module';
+import { LongTermMemoryController } from './memory/long-term-memory.controller';
 import { MemoryModule } from './memory/memory.module';
+import { ObservabilityController } from './observability/observability.controller';
+import { ObservabilityModule } from './observability/observability.module';
 import { RagController } from './rag/rag.controller';
 import { RagModule } from './rag/rag.module';
 import { RuntimeModule } from './runtime/runtime.module';
 import { SkillModule } from './skill/skill.module';
 import { StoreModule } from './store/store.module';
 import { ToolModule } from './tool/tool.module';
+import { TriggerController } from './trigger/trigger.controller';
+import { TriggerModule } from './trigger/trigger.module';
 
 /**
  * AI 核心聚合模块 (AiModule)
@@ -30,8 +36,18 @@ import { ToolModule } from './tool/tool.module';
     GuardrailModule,
     AccessModule,
     QuotaModule,
+    ObservabilityModule,
+    TriggerModule,
   ],
-  controllers: [AiController, RagController, AccessController],
-  exports: [AccessModule, QuotaModule],
+  controllers: [
+    AiController,
+    RagController,
+    AccessController,
+    McpController,
+    LongTermMemoryController,
+    ObservabilityController,
+    TriggerController,
+  ],
+  exports: [AccessModule, QuotaModule, ObservabilityModule, TriggerModule, MemoryModule],
 })
 export class AiModule {}

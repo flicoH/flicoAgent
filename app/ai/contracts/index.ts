@@ -1,5 +1,8 @@
 import type { QuotaLimits } from '../../config/bootstrap-options';
+import type { LongTermMemoryConfigSummary } from '../memory/long-term-memory.interface';
+import type { ObservabilityConfigSummary } from '../observability/observability.interface';
 import type { ChunkStrategy, RagFilter, RagRerankProviderType } from '../rag/rag.interface';
+import type { TriggerConfigSummary } from '../trigger/trigger.interface';
 
 /**
  * 规划动作：调用能力 (InvokePlanAction)
@@ -494,14 +497,68 @@ export interface LlmToolCall {
 }
 
 /**
- * 普通文本消息（系统提示词 system 或 用户提问 user）
+ * 多模态文本内容块
  */
-export interface LlmTextMessage {
-  /** 角色：'system' 或 'user' */
-  role: 'system' | 'user';
-  /** 消息文本内容 */
+export interface LlmTextPart {
+  type: 'text';
+  text: string;
+}
+
+/**
+ * 多模态图片内容块（支持 http(s) URL 或 data:image/*;base64,...）
+ */
+export interface LlmImageUrlPart {
+  type: 'image_url';
+  image_url: {
+    url: string;
+    detail?: 'auto' | 'low' | 'high';
+  };
+}
+
+/**
+ * 多模态文件附件内容块（支持 Base64 / URL / 已解析正文）
+ */
+export interface LlmFilePart {
+  type: 'file';
+  file: {
+    filename?: string;
+    mimeType: string;
+    data?: string;
+    url?: string;
+    text?: string;
+  };
+}
+
+/**
+ * 单条多模态内容块联合类型
+ */
+export type LlmContentPart = LlmTextPart | LlmImageUrlPart | LlmFilePart;
+
+/**
+ * 用户消息内容（纯文本或多模态内容块数组）
+ */
+export type LlmUserContent = string | LlmContentPart[];
+
+/**
+ * 系统提示词消息 (system)
+ */
+export interface LlmSystemMessage {
+  role: 'system';
   content: string;
 }
+
+/**
+ * 用户消息 (user，支持纯文本或多模态图片/文件块)
+ */
+export interface LlmUserMessage {
+  role: 'user';
+  content: LlmUserContent;
+}
+
+/**
+ * 普通文本或多模态输入消息（系统提示词 system 或 用户提问 user）
+ */
+export type LlmTextMessage = LlmSystemMessage | LlmUserMessage;
 
 /**
  * 模型助手的原始回复消息 (assistant)
@@ -642,6 +699,7 @@ export interface AgentConfigResponse {
       keepRecentMessages: number;
       maxSummaryChars: number;
     };
+    longTerm?: LongTermMemoryConfigSummary;
   };
   tools?: {
     timeoutMs: number;
@@ -735,6 +793,18 @@ export interface AgentConfigResponse {
   mcp: {
     enabled: boolean;
     servers: string[];
+    server?: {
+      enabled: boolean;
+      name: string;
+      version: string;
+      endpoint: string;
+      exposeSkills: boolean | string[];
+      exposeAgents: boolean | string[];
+      exposeTools: boolean | string[];
+      exposeResources: boolean;
+      exposePrompts: boolean;
+      hasTokens: boolean;
+    };
   };
   guardrail: {
     enabled: boolean;
@@ -777,6 +847,8 @@ export interface AgentConfigResponse {
       bindings: number;
     };
   };
+  observability?: ObservabilityConfigSummary;
+  triggers?: TriggerConfigSummary;
 }
 
 export type PlanActionType = PlanAction['type'];

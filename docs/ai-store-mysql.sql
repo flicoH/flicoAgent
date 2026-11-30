@@ -34,3 +34,14 @@ CREATE TABLE IF NOT EXISTS flico_ai_access_policies (
   payload LONGTEXT NOT NULL,
   PRIMARY KEY (namespace_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS flico_ai_user_memory_profiles (
+  namespace VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  profile_key VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  scope VARCHAR(128) NOT NULL DEFAULT '',
+  user_id VARCHAR(128) NOT NULL,
+  updated_at BIGINT NOT NULL,
+  payload_json LONGTEXT NOT NULL,
+  PRIMARY KEY (namespace, profile_key),
+  KEY flico_ai_user_memory_scope_updated (namespace, scope, updated_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

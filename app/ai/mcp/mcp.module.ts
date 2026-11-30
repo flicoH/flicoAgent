@@ -1,8 +1,14 @@
 import { Module, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { AgentModule } from '../agent/agent.module';
+import { RagModule } from '../rag/rag.module';
+import { RuntimeModule } from '../runtime/runtime.module';
+import { SkillModule } from '../skill/skill.module';
+import { StoreModule } from '../store/store.module';
 import { ToolModule } from '../tool/tool.module';
 import { ToolRegistryService } from '../tool/tool-registry.service';
 import { McpLoader } from './mcp.loader';
 import { McpRegistryService } from './mcp-registry.service';
+import { McpServerService } from './mcp-server.service';
 
 /**
  * MCP (Model Context Protocol) 模块 (McpModule)
@@ -10,12 +16,20 @@ import { McpRegistryService } from './mcp-registry.service';
  * 【职责与生命周期】
  * 1. onModuleInit：调用 McpLoader 完成配置加载与客户端握手，再通过 McpRegistryService 注册到 ToolRegistry；
  * 2. onModuleDestroy：安全关闭所有 McpClient 连接（stdio 终止本地子进程；HTTP 断开会话并不干扰远端服务）；
- * 3. 导出 McpLoader 与 McpRegistryService 供测试或其它上层模块依赖。
+ * 3. 提供 McpServerService，支持将框架内 Skill / Agent / RAG / Prompt 作为标准 MCP Server 对外暴露；
+ * 4. 导出 McpLoader、McpRegistryService 与 McpServerService 供控制器、CLI 与上层模块依赖。
  */
 @Module({
-  imports: [ToolModule],
-  providers: [McpLoader, McpRegistryService],
-  exports: [McpLoader, McpRegistryService],
+  imports: [
+    ToolModule,
+    SkillModule,
+    AgentModule,
+    RuntimeModule,
+    RagModule,
+    StoreModule,
+  ],
+  providers: [McpLoader, McpRegistryService, McpServerService],
+  exports: [McpLoader, McpRegistryService, McpServerService],
 })
 export class McpModule implements OnModuleInit, OnModuleDestroy {
   constructor(

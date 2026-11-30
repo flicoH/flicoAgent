@@ -3,9 +3,12 @@ import type { NonceStoreOptions } from '../ai/access/nonce-store';
 import type { AgentRunAccess, BusinessIdentity, EmbeddingProvider, LlmProvider } from '../ai/contracts';
 import type { GuardrailConfig } from '../ai/guardrail/guardrail.interface';
 import type { McpConfig } from '../ai/mcp/mcp.types';
+import type { LongTermMemoryOptions } from '../ai/memory/long-term-memory.interface';
+import type { ObservabilityOptions } from '../ai/observability/observability.interface';
 import type { RagOptions } from '../ai/rag/rag.interface';
 import type { RedisLikeClient } from '../ai/store/reference/redis-store';
 import type { MemoryStore, TraceStore, VectorStore } from '../ai/store/store.interface';
+import type { TriggersOptions } from '../ai/trigger/trigger.interface';
 import type { ConfigService } from './config.service';
 
 export interface LlmGenerationOptions {
@@ -138,6 +141,8 @@ export interface MemoryStoreOptions {
   maxContextTokens?: number;
   /** 历史对话自动摘要压缩配置 */
   summarization?: MemorySummarizationOptions;
+  /** 跨会话长期记忆（User Profile）配置 */
+  longTerm?: LongTermMemoryOptions;
   threadEnabled?: boolean;
   use?: MemoryStore | ((config: ConfigService) => MemoryStore | Promise<MemoryStore>);
 }
@@ -297,13 +302,15 @@ export interface AiOptions {
   embedding?: EmbeddingOptions;
   rag?: RagOptions;
   store?: AiStoreOptions;
-  memory?: Pick<MemoryStoreOptions, 'path' | 'maxTurns' | 'maxContextTokens' | 'summarization' | 'threadEnabled'>;
+  memory?: Pick<MemoryStoreOptions, 'path' | 'maxTurns' | 'maxContextTokens' | 'summarization' | 'longTerm' | 'threadEnabled'>;
   tools?: AiToolsOptions;
   mcp?: Partial<McpConfig>;
   guardrail?: GuardrailConfig;
   quota?: AiQuotaOptions;
   runtime?: AiRuntimeOptions;
   access?: AgentAccessOptions;
+  observability?: ObservabilityOptions;
+  triggers?: TriggersOptions;
   agentConfig?: AgentConfigOptions;
 }
 

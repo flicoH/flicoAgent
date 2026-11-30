@@ -1,6 +1,8 @@
 import type { BuiltinToolFactory } from '../tool.interface';
 import calculatorTool from './calculator.tool';
 import httpRequestTool from './http-request.tool';
+import mcpPromptTool from './mcp-prompt.tool';
+import mcpResourceTool from './mcp-resource.tool';
 import retrieveTool from './retrieve.tool';
 import serviceInvokeTool from './service-invoke.tool';
 import sqlQueryTool from './sql-query.tool';
@@ -19,4 +21,6 @@ export const builtinTools: BuiltinToolFactory[] = [
   httpRequestTool,
   sqlQueryTool,
   calculatorTool,
+  mcpResourceTool,
+  mcpPromptTool,
 ];

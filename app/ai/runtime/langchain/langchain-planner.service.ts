@@ -30,6 +30,7 @@ import {
   resolveLlmCandidates,
   type ResolvedLlm,
 } from '../internal/load-llm-config';
+import { toLangChainMultimodalContent } from '../internal/multimodal';
 
 /**
  * LangChain 规划器解析出的单个工具调用项
@@ -180,8 +181,12 @@ export function toLangChainMessages(messages: (LlmMessage | BaseMessage)[]): Bas
     switch (msg.role) {
       case 'system':
         return new SystemMessage(msg.content);
-      case 'user':
-        return new HumanMessage(msg.content);
+      case 'user': {
+        const multimodal = toLangChainMultimodalContent(msg.content);
+        return typeof multimodal === 'string'
+          ? new HumanMessage(multimodal)
+          : new HumanMessage({ content: multimodal as unknown as string });
+      }
       case 'assistant': {
         const toolCalls = msg.tool_calls?.map((tc) => ({
           name: tc.function.name,

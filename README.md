@@ -12,9 +12,9 @@ flicoAgent 是一个基于 NestJS 的应用框架内核，提供项目配置、�
 - 基于 `_ENV` 或 `__ENV` 加载环境配置
 - 自动加载业务工程 `dist/modules/**/*.module.js`、`dist/skills/**/*.skill.js` 和 `dist/agents/**/*.agent.js`
 - Vue 3 + Vite 多页面构建及 Nunjucks 页面模板
-- 可配置的 OpenAI 兼容 LLM（支持推理参数、主备模型 Fallback 与熔断）、Agent 结构化输出（`outputSchema`）、Embedding、MCP 工具、RAG、Guardrail、Memory 与 Trace
-- 内置文件型 Trace、Memory 和 Vector 存储实现
-- `flico-agent-eval` 离线回归评测，提供 JSON 报告和 CI 退出码
+- 可配置的 OpenAI 兼容 LLM（支持多模态输入、推理参数、主备模型 Fallback 与熔断）、Agent 结构化输出（`outputSchema`）、Embedding、MCP 协议与反向 MCP Server、RAG/Wiki、Guardrail/PII 脱敏、跨会话长期记忆（User Profile）、OpenTelemetry GenAI 可观测性与 Prometheus 指标
+- 内置文件、MySQL、Redis 与 Qdrant 持久化存储实现，支持 Cron 定时任务与 HMAC 验签 Webhook 触发 Agent
+- `flico-agent-eval` 离线回归评测，支持 LLM-as-a-Judge 语义打分、并发跑批、多方案 A/B 对比、基线回归 Diff 与 CI 退出码
 
 ## 从 GitHub 克隆并运行
 
@@ -279,12 +279,21 @@ export default {
 - **可插拔 Reranker**：支持配置 `ai.rag.rerank`（内置零依赖中英文 `lexical` 重排、兼容 Cohere/Jina/TEI/DashScope 的 `http` `/rerank` 重排或 `use` 自定义实现），支持粗排扩召回、`minScore` 阈值与故障优雅降级。
 - **前置 TopK 元数据 ACL 过滤**：支持全局 `ai.rag.acl.enforceScope`、调用方 `AgentRunAccess.ragFilter`、`AgentDefinition.ragFilter` 与 `POST /api/ai/rag/preview` 的 `filter` 按逻辑 AND 交集叠加，File / MySQL / Qdrant 三驱动均在 TopK 前过滤，彻底防止跨租户越权召回。详见 [RAG 结构感知切分、Reranker 与元数据 ACL 过滤](docs/agent-operations.md#rag-结构感知切分reranker-与元数据-acl-过滤)。
 
-### RAG 多格式解析、增量入库与智能打标体系（E11）
+### RAG 多格式解析、增量入库与智能打标体系
 
 - **零依赖多格式解析**：内置纯 Node.js 解析器，直接支持 `.pdf`（FlateDecode + ToUnicode CMap + `/Info`）、`.docx`（标题/段落/表格转 Markdown + `core.xml`）、`.xlsx`（多 Sheet 转 Markdown 表格 + 共享字符串）、`.csv`/`.tsv`、`.html`/`.htm` 以及 `.md`/`.txt`/`.json`；内置 ZIP 炸弹与路径穿越防护，并支持通过 `ai.rag.parsers` 挂载自定义解析器（如 OCR）。
 - **单文档增量入库与异步重建**：新增 `POST /api/ai/rag/documents`（支持文本与 Base64 二进制上传、单文档原子替换与可选落盘）及 `POST /api/ai/rag/rebuild/async` + `GET /api/ai/rag/rebuild/jobs/:jobId`（`202` 异步重建与阶段/百分比进度查询）。
 - **规则打标器 + LLM 入库自动打标签**：支持在 `ai.rag.tagging` 中配置确定性 `rules`（按路径前缀/格式/关键词/正则/标题/元数据在文档或切片级打标）与 `llm`（入库阶段自动提取文档级/分批切片级标签，支持 `taxonomy` 词表与严格模式、异常自动降级），并在 `meta.tagSources` 精确追踪标签来源（`frontmatter`/`parser`/`rule`/`llm`/`manual`）。
 - **API 与 AI Studio 在线打标**：提供 `PATCH /api/ai/rag/documents/tags`、`PATCH /api/ai/rag/chunks/tags`（原地改标免重算向量）、`POST /api/ai/rag/tags/auto`（在线规则/LLM 打标 + `dryRun` 试跑预览）、`GET /api/ai/rag/chunks`、`GET /api/ai/rag/tags` 与 `GET /api/ai/rag/tagging/rules`；AI Studio `/view/ai-studio/rag` 已内置多格式上传弹窗、异步重建进度条、文档/切片在线打标抽屉与「标签与打标规则」管理页。
+
+### 完整 MCP 协议与反向 MCP Server
+
+- **完整客户端协议**：`McpClient` 在 `tools/list`、`tools/call` 基础上完整支持 `resources/list`、`resources/templates/list`、`resources/read`、`prompts/list`、`prompts/get`、`ping`、`onNotification` 与 cursor 分页；内置 `mcp-resource` 与 `mcp-prompt` 工具供 Agent 在编排中直接消费外部资源与提示词。
+- **自动重连与会话恢复**：`ai.mcp.servers[].reconnect` 支持 stdio 子进程意外退出后的指数退避自动拉起与请求前并发去重恢复，以及 Streamable HTTP 遇到 `404` 会话过期时的自动重新握手与单次重试；支持 `optional: true` 启动容错降级。
+- **客户端观测与运维 API**：新增 `GET /api/ai/mcp/servers`、`POST /api/ai/mcp/servers/:name/ping`、`POST /api/ai/mcp/servers/:name/reconnect`、`GET /api/ai/mcp/resources`、`POST /api/ai/mcp/resources/read`、`GET /api/ai/mcp/prompts`、`POST /api/ai/mcp/prompts/get`。
+- **反向 MCP Server（HTTP + Stdio）**：开启 `ai.mcp.server.enabled: true` 后，框架自动将业务 Skill、Agent（排除 `delegationOnly` 与未授权项）、RAG/Wiki 资源、Trace 资源与提示词暴露为标准 MCP `2025-03-26` 服务端：
+  - **Streamable HTTP**：`POST /api/ai/mcp` 与 `DELETE /api/ai/mcp`，支持绑定 `scope` 的 `mcp-session-id`、HMAC 签名、业务 Session 以及面向标准 MCP 客户端的 `ai.mcp.server.tokens`（`Authorization: Bearer <token>` / `x-mcp-token`）；
+  - **Stdio CLI**：内置 `npx flico-mcp-server [--scope <scope>] [--agents <a,b>] [--skills <s1,s2>] [--rag-read] [--no-client-mcp]`，启动日志自动重定向至 `stderr`，可直接被 Cursor / Claude Desktop / `McpClient` 拉起。
 
 ### 输出护栏、PII 脱敏、自动算费与租户配额限流
 
@@ -295,7 +304,7 @@ export default {
 ### 内置前端 Agent Studio 工作台（`/view/ai-studio`）
 
 - 复用现有 Vue 3 + Vite 8 + Element Plus + Pinia + ECharts 技术栈（零新增依赖），执行 `frontendBuild('production')`（或 `frontendBuild('local')`）后即可访问 `/view/ai-studio`。
-- 提供五大开箱即用模块：**Playground**（线程管理、SSE 流式对话、步骤时间线、防 XSS `[cite:...]` 引用溯源与内联审批）、**Runs / Graph / Approval**（待审批队列、运行历史、ECharts 状态图拓扑与委派调用树）、**RAG / Wiki**（带 Metadata ACL 的检索调试、索引重建与 LLM Wiki 浏览）、**Analytics**（Token/耗时/状态分布图表、配额进度条与脱敏运行时配置）以及 **Access**（双模式多用户与多租户配置台：模式 A API Key 管理/轮换 + 模式 B 业务账号/角色/部门绑定 + 租户配额策略 + 权限模拟器）。详见 [内置前端 Agent Studio 工作台](docs/agent-operations.md#内置前端-agent-studio-工作台viewai-studio)。
+- 提供六大开箱即用模块：**Playground**（线程管理、SSE 流式对话、多模态图片/文档附件上传、步骤时间线、防 XSS `[cite:...]` 引用溯源、内联审批与跨会话用户长期记忆 User Profile 抽屉）、**Runs / Graph / Approval**（待审批队列、运行历史、ECharts 状态图拓扑与委派调用树）、**RAG / Wiki**（带 Metadata ACL 的检索调试、索引重建与 LLM Wiki 浏览）、**Analytics**（Token/耗时/状态分布图表、配额进度条、E13 OpenTelemetry GenAI Spans/分位延迟/Prometheus 指标与脱敏运行时配置）、**Triggers**（E14 Cron 定时任务、Webhook HMAC 回调管理与执行审计）以及 **Access**（双模式多用户与多租户配置台：模式 A API Key 管理/轮换 + 模式 B 业务账号/角色/部门绑定 + 租户配额策略 + 权限模拟器）。详见 [内置前端 Agent Studio 工作台](docs/agent-operations.md#内置前端-agent-studio-工作台viewai-studio)。
 
 ### 多租户与多用户注册（双模式）
 
@@ -341,15 +350,43 @@ export default {
 
 在 Agent 声明中设置 `delegates` 后，可以通过保留工具 `agent-delegate` 调用列出的子 Agent。父执行步骤提供 `childRunId`，子 Trace 提供 `parentRunId`、`rootRunId` 和 `delegationDepth`。配置及离线测试步骤见 [Agent 委派接入示例](docs/agent-delegation.md)。
 
+### OpenTelemetry（GenAI 规范）可观测性与聚合统计
+
+- **GenAI Span 与 W3C Trace 串联**：在 `ai.observability` 中开启可观测性后，框架自动为每次 Agent 运行（`invoke_agent`）、模型规划（`chat`）、工具/技能执行（`execute_tool`）、RAG 检索（`retrieve`）、委派调用（`delegate_agent`）、护栏拦截、审批与模型切换生成符合 OpenTelemetry GenAI Semantic Conventions 的 Span；多 Agent 委派自动继承同一 `traceId` 并串联 `parentSpanId`。默认 `captureContent: false` 不采集正文，保护业务隐私。
+- **OTLP/HTTP JSON 导出**：配置 `ai.observability.otlp.endpoint`（与可选 `headers`、`batchSize`、`flushIntervalMs`）即可零依赖批量推送标准 OTLP/HTTP JSON，直接对接 Langfuse、Arize Phoenix、Jaeger、Grafana Tempo 或 OpenTelemetry Collector；亦支持通过 `exporter` 接入自定义导出器。
+- **实时聚合指标与 Prometheus 端点**：提供 `GET /api/ai/observability/metrics`（按 `scope` 隔离的运行状态、Token、估算费用、错误率与 p50/p95/p99 耗时）、`GET /api/ai/observability/prometheus`（标准 Prometheus 文本指标）、`GET /api/ai/observability/spans` 与 `POST /api/ai/observability/flush`（需 `admin`/`ingest` 权限）。
+
+### 定时任务（Cron）与 Webhook 事件自动触发
+
+- **Cron 定时调度**：在 `ai.triggers.cron` 中静态声明或通过管理 API 动态创建标准 5 段 Cron 表达式（支持 `*/n`、`a-b`、`a,b` 及 `@hourly`/`@daily`/`@weekly`/`@every_minute`），内置同分钟去重、最大并发防重叠（`maxConcurrentRuns`）与优雅停机定时器清理。
+- **Webhook 外部事件接入**：配置 `ai.triggers.webhooks` 后通过 `POST /api/ai/triggers/webhooks/:id` 接入外部告警/工单/Git 事件，支持独立 HMAC-SHA256 验签（`x-webhook-signature` / `x-hub-signature-256` + `timingSafeEqual`）、防重放时间窗、`allowedEvents` 事件白名单、`{{payload.*}}` 模板插值与 `threadIdPath` 自动关联会话。
+- **触发器运维 API**：提供 `GET /api/ai/triggers`（脱敏隐藏 `secret`）、`POST/DELETE /api/ai/triggers/cron`、`POST /api/ai/triggers/cron/:id/fire`、`POST/DELETE /api/ai/triggers/webhooks` 与 `GET /api/ai/triggers/executions` 执行审计查询。
+
+### 多模态输入与跨会话长期记忆（User Profile）
+
+- **多模态消息与附件解析**：`POST /api/ai/chat`、`/api/ai/chat/stream` 与 `/api/ai/agent/run*` 的用户输入除纯文本外，原生支持 `LlmContentPart[]`（`text`、`image_url`、`file`）以及 `{ text?, content?, attachments? }` 对象格式；自动拦截 `javascript:`/`file:` 等危险协议，自动复用内置多格式解析器提取 Base64 文档附件正文（PDF/DOCX/XLSX/CSV/HTML/MD/TXT），文本与附件正文均走护栏与 PII 脱敏，Checkpoint 持久化时自动压缩附件为紧凑占位摘要。
+- **跨会话长期记忆（User Profile）**：开启 `ai.memory.longTerm.enabled: true` 后，框架按 `scope + userId` 强隔离持久化用户画像（内置 `file` / `memory` / `mysql` / `redis` 驱动，建表 DDL 见 [docs/ai-store-mysql.sql](docs/ai-store-mysql.sql)），支持运行前检索 Top-K 偏好/约束/画像注入系统提示词，以及运行完成后异步提取（`hybrid` 模式：优先 LLM 提取并支持启发式规则降级）、自动去重合并与 PII 脱敏落盘。
+- **用户画像管理 API**：提供 `GET /api/ai/memory/profile`、`POST /api/ai/memory/profile/facts`、`DELETE /api/ai/memory/profile/facts/:factId`、`DELETE /api/ai/memory/profile` 与管理员接口 `GET /api/ai/memory/profiles`。
+
 ### 离线评测
 
 在业务工程安装包含该命令的 `@flicoh/agent` 版本，启动测试服务，并通过环境变量提供 `AGENT_EVAL_KEY_ID` 和 `AGENT_EVAL_SECRET`。
 
 ```sh
+# 基础离线回归评测
 npx flico-agent-eval --suite ./eval/cases.json --url http://localhost:8080 --out ./eval-report.json
+
+# 并发跑批 + LLM-as-a-Judge 语义评分 + 基线回归 Diff（有回归时返回退出码 10）
+npx flico-agent-eval --suite ./eval/cases.json --url http://localhost:8080 \
+  --concurrency 4 --judge-via-server \
+  --baseline ./eval-baseline.json --fail-on-regression --out ./eval-report.json
+
+# 多 Agent / 多模型 A/B 对比评测
+npx flico-agent-eval --suite ./eval/cases.json --url http://localhost:8080 \
+  --compare v1=assistant-a,v2=assistant-b --concurrency 4 --judge-via-server
 ```
 
-CLI 按顺序调用 Agent 同步接口，验证工具执行、RAG 引用、权限拦截和多轮记忆。CI 可根据退出码判断结果。服务端配置、用例和报告字段见 [CI 离线评测](docs/agent-operations.md#ci-离线评测)。
+CLI 支持确定性断言（工具调用、RAG 引用、权限拦截、多轮记忆、正则匹配与延迟上限）与 `assert.llmJudge` 语义打分（忠实度/相关性/正确性/简洁度/安全性，支持复用服务端 `/api/ai/chat` 或通过 `--judge-url`/`--judge-model`/`--judge-api-key` 指定独立裁判模型），并支持并发跑批（单用例多轮仍严格串行）、多方案 A/B 对比和基线回归 Diff。CI 可根据退出码判断结果。服务端配置、用例和报告字段见 [CI 离线评测](docs/agent-operations.md#ci-离线评测)。
 
 ## 故障排查
 

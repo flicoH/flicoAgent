@@ -221,5 +221,36 @@ describe('AI Studio frontend console (E10)', () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     });
+
+    it('exposes E13/E14/E15 client methods and registers /view/ai-studio/triggers route', async () => {
+      const { aiApi } = await importStudioModule('app/pages/ai-studio/api/ai-client.js');
+      for (const method of [
+        'getObservabilityMetrics',
+        'getObservabilityPrometheus',
+        'listObservabilitySpans',
+        'flushObservability',
+        'listTriggers',
+        'saveCronTrigger',
+        'deleteCronTrigger',
+        'fireCronTrigger',
+        'saveWebhookTrigger',
+        'deleteWebhookTrigger',
+        'listTriggerExecutions',
+        'getMemoryProfile',
+        'upsertMemoryFact',
+        'deleteMemoryFact',
+        'clearMemoryProfile',
+        'listMemoryProfiles',
+      ]) {
+        assert.equal(typeof aiApi[method], 'function', `aiApi.${method} should be a function`);
+      }
+
+      const entrySource = fs.readFileSync(
+        path.join(ROOT, 'app/pages/ai-studio/entry.ai-studio.js'),
+        'utf8',
+      );
+      assert.ok(entrySource.includes('/view/ai-studio/triggers'));
+      assert.ok(entrySource.includes('./views/triggers-view.vue'));
+    });
   });
 });

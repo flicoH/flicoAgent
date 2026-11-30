@@ -2115,6 +2115,121 @@
           }
         }
       }
+    },
+    "/api/ai/mcp": {
+      "post": {
+        "summary": "反向 MCP Server Streamable HTTP (JSON-RPC 2.0) 端点",
+        "responses": {
+          "200": {
+            "description": "JSON-RPC 响应或 SSE 帧"
+          },
+          "202": {
+            "description": "JSON-RPC 通知已受理"
+          },
+          "401": {
+            "description": "未通过身份验证"
+          },
+          "404": {
+            "description": "反向 MCP Server 未启用或 mcp-session-id 已过期"
+          }
+        }
+      },
+      "delete": {
+        "summary": "销毁当前 mcp-session-id 会话",
+        "responses": {
+          "204": {
+            "description": "会话已销毁"
+          },
+          "401": {
+            "description": "未通过身份验证"
+          }
+        }
+      }
+    },
+    "/api/ai/mcp/servers": {
+      "get": {
+        "summary": "列出已配置外部 MCP Server 的健康状态、能力集与重连统计",
+        "responses": {
+          "200": {
+            "description": "成功"
+          }
+        }
+      }
+    },
+    "/api/ai/mcp/servers/{name}/ping": {
+      "post": {
+        "summary": "对指定外部 MCP Server 执行 ping 健康检测",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "404": {
+            "description": "Server 不存在"
+          }
+        }
+      }
+    },
+    "/api/ai/mcp/servers/{name}/reconnect": {
+      "post": {
+        "summary": "手动重连指定外部 MCP Server（需 admin 或 ingest 权限）",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "403": {
+            "description": "权限不足"
+          },
+          "404": {
+            "description": "Server 不存在"
+          }
+        }
+      }
+    },
+    "/api/ai/mcp/resources": {
+      "get": {
+        "summary": "列出已连接外部 MCP Server 暴露的资源与资源模板",
+        "responses": {
+          "200": {
+            "description": "成功"
+          }
+        }
+      }
+    },
+    "/api/ai/mcp/resources/read": {
+      "post": {
+        "summary": "按 server 与 uri 读取外部 MCP 资源内容",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "参数无效"
+          }
+        }
+      }
+    },
+    "/api/ai/mcp/prompts": {
+      "get": {
+        "summary": "列出已连接外部 MCP Server 暴露的提示词列表",
+        "responses": {
+          "200": {
+            "description": "成功"
+          }
+        }
+      }
+    },
+    "/api/ai/mcp/prompts/get": {
+      "post": {
+        "summary": "按 server、name 与 arguments 获取并渲染外部 MCP 提示词",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "参数无效"
+          }
+        }
+      }
     }
   },
   "components": {

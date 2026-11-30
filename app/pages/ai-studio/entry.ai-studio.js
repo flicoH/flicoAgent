@@ -27,6 +27,11 @@ const routes = [
     component: () => import('./views/analytics-view.vue'),
   },
   {
+    path: '/view/ai-studio/triggers',
+    name: 'ai-studio-triggers',
+    component: () => import('./views/triggers-view.vue'),
+  },
+  {
     path: '/view/ai-studio/access',
     name: 'ai-studio-access',
     component: () => import('./views/access-view.vue'),

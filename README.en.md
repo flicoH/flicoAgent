@@ -12,9 +12,9 @@ This repository contains the framework source code and example pages. The framew
 - Environment-based configuration loading via `_ENV` or `__ENV`
 - Automatic discovery of business `dist/modules/**/*.module.js`, `dist/skills/**/*.skill.js`, and `dist/agents/**/*.agent.js`
 - Vue 3 + Vite multi-page builds with Nunjucks page templates
-- Configurable OpenAI-compatible LLM (with inference params, primary/fallback routing, and circuit breaker), structured Agent output (`outputSchema`), Embedding, MCP tools, RAG, Guardrail, Memory, and Trace
-- Built-in file-based Trace, Memory, and Vector store implementations
-- `flico-agent-eval` offline regression evaluation CLI with JSON reports and CI exit codes
+- Configurable OpenAI-compatible LLM (with multimodal inputs, inference params, primary/fallback routing, and circuit breaker), structured Agent output (`outputSchema`), Embedding, full MCP protocol & reverse MCP Server, RAG/Wiki, Guardrails/PII redaction, cross-session long-term User Profile memory, OpenTelemetry GenAI observability & Prometheus metrics
+- Built-in File, MySQL, Redis, and Qdrant store drivers, plus Cron scheduled and HMAC-verified Webhook Agent triggers
+- `flico-agent-eval` offline regression evaluation CLI with LLM-as-a-Judge scoring, concurrent runs, multi-variant A/B comparison, baseline regression diff, and CI exit codes
 
 ## Clone and Run from GitHub
 
@@ -278,6 +278,15 @@ Declare `outputSchema` (JSON Schema) and optional `maxOutputRetries` (default `2
 - **Pluggable Rerankers**: Configure `ai.rag.rerank` with built-in zero-dependency `lexical` (multilingual BM25 + vector fusion), standard `http` `/rerank` endpoints (Cohere/Jina/TEI/DashScope), or custom `use` providers, with candidate over-fetching, `minScore` thresholds, and graceful fallback on error.
 - **Pre-TopK Metadata ACL Filtering**: Combines global `ai.rag.acl.enforceScope`, caller `AgentRunAccess.ragFilter`, `AgentDefinition.ragFilter`, and `POST /api/ai/rag/preview` `filter` via strict logical AND intersection before TopK across File, MySQL, and Qdrant drivers to prevent cross-tenant recall. See [Structure-Aware RAG Chunking, Reranker & Metadata ACL Filtering](docs/agent-operations.en.md#structure-aware-rag-chunking-reranker--metadata-acl-filtering).
 
+### Full MCP Protocol & Reverse MCP Server
+
+- **Complete MCP Client Protocol**: Extends `McpClient` beyond `tools/*` to support `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, `prompts/get`, `ping`, `onNotification`, and cursor pagination; adds builtin `mcp-resource` and `mcp-prompt` tools for Agents to consume external MCP resources and prompts.
+- **Crash Auto-Reconnect & HTTP Session Recovery**: `ai.mcp.servers[].reconnect` provides exponential-backoff child process respawn on unexpected stdio exit (with deduplicated on-demand reconnect) and transparent Streamable HTTP `404` session re-handshake; `optional: true` allows non-blocking startup degradation.
+- **MCP Management APIs**: Adds `GET /api/ai/mcp/servers`, `POST /api/ai/mcp/servers/:name/ping`, `POST /api/ai/mcp/servers/:name/reconnect`, `GET /api/ai/mcp/resources`, `POST /api/ai/mcp/resources/read`, `GET /api/ai/mcp/prompts`, and `POST /api/ai/mcp/prompts/get`.
+- **Reverse MCP Server (Streamable HTTP + Stdio)**: Setting `ai.mcp.server.enabled: true` exposes registered Skills, Agents (excluding `delegationOnly` and approval-gated capabilities), RAG/Wiki/Trace resources, and prompts as a standard MCP `2025-03-26` server:
+  - **Streamable HTTP**: `POST /api/ai/mcp` and `DELETE /api/ai/mcp` with scope-bound `mcp-session-id` management and auth via `ai.mcp.server.tokens` (`Authorization: Bearer <token>` / `x-mcp-token`), HMAC signatures, or business sessions;
+  - **Stdio CLI**: `npx flico-mcp-server [--scope <scope>] [--agents <a,b>] [--skills <s1,s2>] [--rag-read] [--no-client-mcp]` redirects startup logs to `stderr` for clean JSON-RPC stdio integration with Cursor, Claude Desktop, or `McpClient`.
+
 ### Output Guardrails, PII Redaction, Cost Accounting & Tenant Quotas
 
 - **Full-Lifecycle Guardrails & PII Auto-Redaction**: Configure `output`, `toolOutput`, `toolInput`, and `pii` under `ai.guardrail` to block or mask sensitive content (phone numbers, national IDs, emails, Luhn-verified bank cards, API keys/tokens/private keys, and custom rules) with automatic SSE output buffering to prevent premature streaming leaks.
@@ -287,7 +296,7 @@ Declare `outputSchema` (JSON Schema) and optional `maxOutputRetries` (default `2
 ### Built-in Frontend Agent Studio (`/view/ai-studio`)
 
 - Built on the existing Vue 3 + Vite 8 + Element Plus + Pinia + ECharts stack with zero new dependencies; run `frontendBuild('production')` (or `frontendBuild('local')`) and open `/view/ai-studio`.
-- Includes five ready-to-use views: **Playground** (thread CRUD, SSE streaming chat, collapsible step timeline, XSS-safe `[cite:...]` citation drawer, inline approvals), **Runs / Graph / Approval** (pending approval queue, run history, ECharts state-graph topology & delegation tree), **RAG / Wiki** (retrieval preview with Metadata ACL filters, index rebuild & LLM Wiki browser), **Analytics** (ECharts token/latency/status charts, live quota bars & desensitized runtime config), and **Access** (dual-mode multi-user & multi-tenant console: Mode A API Key management/rotation, Mode B business user/role/department bindings, scope quota policies, and an effective access simulator). See [Built-in Frontend Agent Studio](docs/agent-operations.en.md#built-in-frontend-agent-studio-viewai-studio).
+- Includes six ready-to-use views: **Playground** (thread CRUD, SSE streaming chat, multimodal image/document attachments, collapsible step timeline, XSS-safe `[cite:...]` citation drawer, inline approvals, and cross-session User Profile memory drawer), **Runs / Graph / Approval** (pending approval queue, run history, ECharts state-graph topology & delegation tree), **RAG / Wiki** (retrieval preview with Metadata ACL filters, index rebuild & LLM Wiki browser), **Analytics** (ECharts token/latency/status charts, live quota bars, E13 OpenTelemetry GenAI spans/latency percentiles/Prometheus metrics, and desensitized runtime config), **Triggers** (E14 Cron schedules, HMAC Webhook management, and execution audit log), and **Access** (dual-mode multi-user & multi-tenant console: Mode A API Key management/rotation, Mode B business user/role/department bindings, scope quota policies, and an effective access simulator). See [Built-in Frontend Agent Studio](docs/agent-operations.en.md#built-in-frontend-agent-studio-viewai-studio).
 
 ### Multi-Tenant & Multi-User Registration (Dual Mode)
 
@@ -333,15 +342,43 @@ See [Dual-Mode Multi-User & Multi-Tenant Management](docs/agent-operations.en.md
 
 Configuring `delegates` on an Agent allows calling listed child Agents through the reserved `agent-delegate` tool. Parent execution steps expose `childRunId`, and child Traces include `parentRunId`, `rootRunId`, and `delegationDepth`. See [Agent Delegation Guide](docs/agent-delegation.en.md) for configuration and offline testing.
 
+### OpenTelemetry (GenAI Conventions) Observability & Aggregated Metrics
+
+- **GenAI Spans & W3C Trace Propagation**: Enabling `ai.observability` emits OpenTelemetry GenAI Semantic Convention spans for every Agent run (`invoke_agent`), model turn (`chat`), tool/skill execution (`execute_tool`), RAG retrieval (`retrieve`), delegation (`delegate_agent`), guardrail interception, approval, and fallback. Multi-agent delegations inherit the same `traceId` and link `parentSpanId` to the parent delegate span. `captureContent` defaults to `false` for privacy.
+- **Zero-Dep OTLP/HTTP JSON Exporter**: Configure `ai.observability.otlp.endpoint` (with optional `headers`, `batchSize`, `flushIntervalMs`) to batch-export standard OTLP/HTTP JSON directly to Langfuse, Arize Phoenix, Jaeger, Grafana Tempo, or OpenTelemetry Collector, or plug in a custom `exporter`.
+- **Metrics & Prometheus Endpoints**: Exposes scoped `GET /api/ai/observability/metrics` (run counts, tokens, estimated cost, error rates, p50/p95/p99 latencies), `GET /api/ai/observability/prometheus` (Prometheus text exposition format), `GET /api/ai/observability/spans`, and `POST /api/ai/observability/flush` (requires `admin`/`ingest`).
+
+### Cron Scheduled & Webhook Event Triggers
+
+- **Cron Scheduler**: Define static (`ai.triggers.cron`) or dynamic 5-field cron schedules (`*/n`, ranges, lists, and `@hourly`/`@daily`/`@weekly`/`@every_minute` aliases) with per-minute deduplication, `maxConcurrentRuns` overlap prevention, manual firing, and graceful shutdown cleanup.
+- **Webhook Triggers**: Configure `ai.triggers.webhooks` to trigger Agents via `POST /api/ai/triggers/webhooks/:id` with independent HMAC-SHA256 verification (`x-webhook-signature` / `x-hub-signature-256` with `timingSafeEqual`), optional replay window, `allowedEvents` filtering, `{{payload.*}}` template interpolation, and `threadIdPath` correlation.
+- **Trigger Management APIs**: Exposes `GET /api/ai/triggers` (secrets masked), `POST/DELETE /api/ai/triggers/cron`, `POST /api/ai/triggers/cron/:id/fire`, `POST/DELETE /api/ai/triggers/webhooks`, and `GET /api/ai/triggers/executions`.
+
+### Multimodal Inputs & Cross-Session Long-Term Memory (User Profile)
+
+- **Multimodal Content & Attachment Parsing**: `POST /api/ai/chat`, `/api/ai/chat/stream`, and `/api/ai/agent/run*` accept `LlmContentPart[]` (`text`, `image_url`, `file`) and `{ text?, content?, attachments? }` payloads in addition to plain text. Validates URL schemes (blocking `javascript:`/`file:`), automatically parses Base64 attachments (PDF/DOCX/XLSX/CSV/HTML/MD/TXT) via the built-in document parser, runs input guardrails and PII redaction across text and parsed attachment text while preserving images, and stores compact attachment summaries in conversation checkpoints.
+- **Cross-Session User Profile Memory**: Enabling `ai.memory.longTerm.enabled: true` persists durable user preferences, constraints, profile attributes, and goals isolated strictly by `scope + userId` across `file`, `memory`, `mysql` (DDL in [docs/ai-store-mysql.sql](docs/ai-store-mysql.sql)), and `redis` drivers. Retrieves top-K relevant facts into the system prompt before execution and performs asynchronous post-run extraction (`hybrid` LLM + heuristic fallback) with deduplication and PII redaction.
+- **User Profile APIs**: Exposes `GET /api/ai/memory/profile`, `POST /api/ai/memory/profile/facts`, `DELETE /api/ai/memory/profile/facts/:factId`, `DELETE /api/ai/memory/profile`, and admin `GET /api/ai/memory/profiles`.
+
 ### Offline Evaluation
 
 Install the `@flicoh/agent` version containing the CLI in your business project, start the test server, and provide `AGENT_EVAL_KEY_ID` and `AGENT_EVAL_SECRET` via environment variables:
 
 ```sh
+# Standard offline regression evaluation
 npx flico-agent-eval --suite ./eval/cases.json --url http://localhost:8080 --out ./eval-report.json
+
+# Concurrent run + LLM-as-a-Judge scoring + baseline regression diff (exits 10 on regressions)
+npx flico-agent-eval --suite ./eval/cases.json --url http://localhost:8080 \
+  --concurrency 4 --judge-via-server \
+  --baseline ./eval-baseline.json --fail-on-regression --out ./eval-report.json
+
+# Multi-Agent / multi-model A/B comparison
+npx flico-agent-eval --suite ./eval/cases.json --url http://localhost:8080 \
+  --compare v1=assistant-a,v2=assistant-b --concurrency 4 --judge-via-server
 ```
 
-The CLI sequentially invokes the synchronous Agent endpoint to verify tool calls, RAG citations, permission rejections, and multi-turn memory, returning CI exit codes. See [CI Offline Evaluation](docs/agent-operations.en.md#ci-offline-evaluation) for server configuration, case schema, and report fields.
+The CLI supports deterministic assertions (tool calls, RAG citations, permission rejections, multi-turn memory, regex matching, and latency caps) alongside `assert.llmJudge` semantic scoring (`faithfulness`, `relevance`, `correctness`, `conciseness`, `safety` via `--judge-via-server` or external `--judge-url`/`--judge-model`/`--judge-api-key`), bounded case concurrency (keeping turns within each case sequential), multi-variant A/B comparison, and baseline regression diffs. See [CI Offline Evaluation](docs/agent-operations.en.md#ci-offline-evaluation) for server configuration, case schema, and report fields.
 
 ## Troubleshooting
 

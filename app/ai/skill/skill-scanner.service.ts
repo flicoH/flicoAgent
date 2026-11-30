@@ -112,6 +112,13 @@ export class SkillScannerService implements OnModuleInit {
   }
 
   /**
+   * 获取所有已注册 Skill 的完整定义快照
+   */
+  list(): SkillDefinition[] {
+    return [...this.skills.values()];
+  }
+
+  /**
    * 将当前所有注册的 Skill 转换为符合 OpenAI Function Calling 规范的工具描述列表
    *
    * 【安全性说明】

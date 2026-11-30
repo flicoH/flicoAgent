@@ -127,6 +127,142 @@
       </div>
     </section>
 
+    <!-- E13: OpenTelemetry (GenAI) 可观测性与 Prometheus 指标 -->
+    <section class="panel-card">
+      <div class="panel-header">
+        <div class="otel-header-left">
+          <span class="panel-title">OpenTelemetry (GenAI) 可观测性与实时 Spans</span>
+          <el-tag
+            v-if="otelMetrics"
+            :type="otelMetrics.enabled ? 'success' : 'info'"
+            size="small"
+            effect="dark"
+          >
+            {{ otelMetrics.enabled ? `已启用 · ${otelMetrics.serviceName}` : '未启用（需配置 ai.observability）' }}
+          </el-tag>
+          <el-tag v-if="otelMetrics && otelMetrics.exporter" size="small" type="primary">
+            OTLP 已导出 {{ otelMetrics.exporter.exportedSpans }} / 待发 {{ otelMetrics.exporter.pendingSpans }}
+            <template v-if="otelMetrics.exporter.exportErrors"> · 错误 {{ otelMetrics.exporter.exportErrors }}</template>
+          </el-tag>
+        </div>
+        <div class="otel-actions">
+          <el-button size="small" plain :loading="loadingProm" @click="openPrometheusDialog">
+            Prometheus 指标
+          </el-button>
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :loading="flushingOtel"
+            :disabled="!otelMetrics || !otelMetrics.enabled"
+            @click="flushOtelSpans"
+          >
+            立即 Flush OTLP
+          </el-button>
+        </div>
+      </div>
+
+      <div v-if="otelMetrics" class="otel-summary-grid">
+        <div class="otel-stat-box">
+          <div class="otel-stat-label">运行耗时分位 (p50 / p95 / p99)</div>
+          <div class="otel-stat-val mono">
+            {{ otelMetrics.latency.runDuration.p50Ms }} /
+            {{ otelMetrics.latency.runDuration.p95Ms }} /
+            {{ otelMetrics.latency.runDuration.p99Ms }} ms
+          </div>
+        </div>
+        <div class="otel-stat-box">
+          <div class="otel-stat-label">模型耗时分位 (p50 / p95 / p99)</div>
+          <div class="otel-stat-val mono">
+            {{ otelMetrics.latency.modelDuration.p50Ms }} /
+            {{ otelMetrics.latency.modelDuration.p95Ms }} /
+            {{ otelMetrics.latency.modelDuration.p99Ms }} ms
+          </div>
+        </div>
+        <div class="otel-stat-box">
+          <div class="otel-stat-label">关键事件计数</div>
+          <div class="otel-stat-val">
+            RAG {{ otelMetrics.steps.ragRetrievals }} · 委派 {{ otelMetrics.steps.delegations }} · 切备 {{ otelMetrics.steps.fallbacks }} · 护栏 {{ otelMetrics.runs.guardrailBlocked }} · 工具错误 {{ otelMetrics.steps.toolErrors }}
+          </div>
+        </div>
+      </div>
+
+      <div class="span-filter-bar">
+        <el-input
+          v-model="spanFilter.traceId"
+          size="small"
+          clearable
+          placeholder="按 traceId 筛选"
+          style="width: 240px"
+          @keyup.enter="loadOtelSpans"
+        />
+        <el-input
+          v-model="spanFilter.runId"
+          size="small"
+          clearable
+          placeholder="按 runId 筛选"
+          style="width: 220px"
+          @keyup.enter="loadOtelSpans"
+        />
+        <el-button size="small" :loading="loadingSpans" @click="loadOtelSpans">查询 Spans</el-button>
+      </div>
+
+      <el-table
+        v-loading="loadingSpans"
+        :data="otelSpans"
+        size="small"
+        max-height="300"
+        empty-text="暂无 GenAI Span（开启 ai.observability 并运行 Agent 后显示）"
+      >
+        <el-table-column type="expand">
+          <template #default="{ row }">
+            <pre class="span-attr-pre">{{ formatJson(row.attributes) }}</pre>
+          </template>
+        </el-table-column>
+        <el-table-column prop="name" label="Span 名称" min-width="180" show-overflow-tooltip />
+        <el-table-column label="操作类型" width="130">
+          <template #default="{ row }">
+            <el-tag size="small" :type="spanOpTagType(row.attributes && row.attributes['gen_ai.operation.name'])">
+              {{ (row.attributes && row.attributes['gen_ai.operation.name']) || row.kind }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="Trace ID" width="135">
+          <template #default="{ row }">
+            <span class="mono" :title="row.traceId">{{ String(row.traceId || '').slice(0, 12) }}…</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="85">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.status && row.status.code === 'ERROR' ? 'danger' : 'success'">
+              {{ (row.status && row.status.code) || 'OK' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="耗时" width="90">
+          <template #default="{ row }">
+            <span class="mono">{{ row.durationMs }} ms</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="Tokens" width="110">
+          <template #default="{ row }">
+            <span v-if="row.attributes && row.attributes['flico.usage.total_tokens']" class="mono">
+              {{ row.attributes['flico.usage.total_tokens'] }}
+            </span>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </section>
+
+    <el-dialog v-model="promDialogVisible" title="Prometheus 文本指标 (GET /api/ai/observability/prometheus)" width="760px">
+      <div class="prom-dialog-bar">
+        <span class="muted">可直接接入 Prometheus scrape / Grafana 监控大盘</span>
+        <el-button size="small" type="primary" plain @click="copyPrometheus">复制指标文本</el-button>
+      </div>
+      <pre class="prom-text-pre">{{ prometheusText || '暂无指标数据' }}</pre>
+    </el-dialog>
+
     <!-- 运行时脱敏配置总览 -->
     <section class="panel-card">
       <div class="panel-header">
@@ -182,13 +318,31 @@
           <span> · Tools: {{ studioStore.tools.length }}</span>
           <span> · MCP: {{ (config.mcp && config.mcp.enabled) ? 'enabled' : 'disabled' }}</span>
         </el-descriptions-item>
+
+        <el-descriptions-item label="OpenTelemetry 可观测性 (E13)">
+          <span v-if="config.observability && config.observability.enabled">
+            service={{ config.observability.serviceName }}
+            · otlp={{ config.observability.otlpEnabled ? 'on' : 'off' }}
+            · prom={{ config.observability.prometheusEnabled ? 'on' : 'off' }}
+            · sample={{ config.observability.sampleRate }}
+          </span>
+          <span v-else class="muted">未启用</span>
+        </el-descriptions-item>
+        <el-descriptions-item label="自动化触发器 (E14) / 长期记忆 (E15)">
+          <span>
+            Triggers={{ (config.triggers && config.triggers.enabled) ? `cron:${config.triggers.cronCount} webhook:${config.triggers.webhookCount}` : 'off' }}
+          </span>
+          <span>
+            · LongTerm={{ (config.memory && config.memory.longTerm && config.memory.longTerm.enabled) ? `${config.memory.longTerm.mode}/${config.memory.longTerm.storeDriver}` : 'off' }}
+          </span>
+        </el-descriptions-item>
       </el-descriptions>
     </section>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue';
+import { ref, reactive, computed, onMounted } from 'vue';
 import { ElMessage } from 'element-plus';
 import { aiApi } from '../api/ai-client.js';
 import { useAiStudioStore } from '../store/studio.js';
@@ -203,6 +357,17 @@ import EchartPanel from '../components/echart-panel.vue';
 const studioStore = useAiStudioStore();
 const runs = ref([]);
 const loading = ref(false);
+const otelMetrics = ref(null);
+const otelSpans = ref([]);
+const loadingSpans = ref(false);
+const flushingOtel = ref(false);
+const promDialogVisible = ref(false);
+const loadingProm = ref(false);
+const prometheusText = ref('');
+const spanFilter = reactive({
+  traceId: '',
+  runId: '',
+});
 
 const quota = computed(() => studioStore.quota);
 const config = computed(() => studioStore.config);
@@ -236,14 +401,84 @@ function formatNumber(value) {
   return Number(value || 0).toLocaleString('en-US');
 }
 
+function formatJson(value) {
+  try {
+    return JSON.stringify(value || {}, null, 2);
+  } catch (_) {
+    return String(value || '');
+  }
+}
+
+function spanOpTagType(op) {
+  if (op === 'invoke_agent') return 'primary';
+  if (op === 'chat') return 'success';
+  if (op === 'retrieve' || op === 'delegate_agent') return 'warning';
+  if (op === 'guardrail' || op === 'llm_fallback') return 'danger';
+  return 'info';
+}
+
+async function loadOtelSpans() {
+  loadingSpans.value = true;
+  try {
+    const res = await aiApi.listObservabilitySpans({
+      limit: 50,
+      traceId: spanFilter.traceId.trim(),
+      runId: spanFilter.runId.trim(),
+    }, studioStore.auth);
+    otelSpans.value = (res && Array.isArray(res.data)) ? res.data : [];
+  } catch (_) {
+    otelSpans.value = [];
+  } finally {
+    loadingSpans.value = false;
+  }
+}
+
+async function openPrometheusDialog() {
+  loadingProm.value = true;
+  try {
+    prometheusText.value = await aiApi.getObservabilityPrometheus(studioStore.auth);
+    promDialogVisible.value = true;
+  } catch (error) {
+    ElMessage.error(error.message || '读取 Prometheus 指标失败');
+  } finally {
+    loadingProm.value = false;
+  }
+}
+
+async function copyPrometheus() {
+  try {
+    await navigator.clipboard.writeText(prometheusText.value || '');
+    ElMessage.success('已复制 Prometheus 指标文本');
+  } catch (_) {
+    ElMessage.warning('当前浏览器不支持自动复制，请手动选中复制');
+  }
+}
+
+async function flushOtelSpans() {
+  flushingOtel.value = true;
+  try {
+    await aiApi.flushObservability(studioStore.auth);
+    ElMessage.success('已触发 OTLP 队列立即导出');
+    const obsRes = await aiApi.getObservabilityMetrics(studioStore.auth).catch(() => null);
+    if (obsRes && obsRes.data) otelMetrics.value = obsRes.data;
+  } catch (error) {
+    ElMessage.error(error.message || 'Flush 失败（需要 admin 或 ingest 权限）');
+  } finally {
+    flushingOtel.value = false;
+  }
+}
+
 async function refreshAll() {
   loading.value = true;
   try {
-    const [runsRes] = await Promise.all([
+    const [runsRes, obsRes] = await Promise.all([
       aiApi.listRuns({ limit: 100, offset: 0 }, studioStore.auth),
+      aiApi.getObservabilityMetrics(studioStore.auth).catch(() => null),
       studioStore.refreshMetadata(),
+      loadOtelSpans(),
     ]);
     runs.value = (runsRes && runsRes.data && Array.isArray(runsRes.data.items)) ? runsRes.data.items : [];
+    otelMetrics.value = (obsRes && obsRes.data) ? obsRes.data : null;
   } catch (error) {
     ElMessage.error(error.message || '加载监控数据失败');
   } finally {
@@ -389,6 +624,66 @@ onMounted(() => {
 .muted {
   color: #909399;
   font-size: 12px;
+}
+
+.otel-header-left,
+.otel-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.otel-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.otel-stat-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #12151c;
+  border: 1px solid #242834;
+}
+
+.otel-stat-label {
+  font-size: 11px;
+  color: #909399;
+  margin-bottom: 4px;
+}
+
+.otel-stat-val {
+  font-size: 13px;
+  color: #e5eaf3;
+}
+
+.span-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.span-attr-pre,
+.prom-text-pre {
+  margin: 0;
+  padding: 10px;
+  border-radius: 6px;
+  background: #0f1117;
+  color: #cfd3dc;
+  font-size: 12px;
+  overflow: auto;
+  max-height: 360px;
+}
+
+.prom-dialog-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
 }
 
 @media (max-width: 1180px) {

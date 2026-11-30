@@ -515,6 +515,7 @@ export class AccessControlService {
         access: {
           scope,
           keyId,
+          ...(staticKey.userId ? { userId: staticKey.userId } : {}),
           ...(agents !== undefined ? { agents } : {}),
           ...(skills !== undefined ? { skills } : {}),
           ...(staticKey.ragRead === true ? { ragRead: true } : {}),

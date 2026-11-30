@@ -38,6 +38,7 @@ import {
   resolveGuardrailConfig,
   resolveGuardrailRuleSet,
 } from './guardrail/internal/load-guardrail-config';
+import { loadMcpServerConfig } from './mcp/internal/load-mcp-config';
 import { CheckpointService } from './memory/checkpoint.service';
 import {
   resolveMemoryMaxContextTokens,
@@ -49,7 +50,9 @@ import {
   computeScopedCheckpointId,
   isScopedCheckpointKey,
 } from './memory/internal/token-budget';
+import { LongTermMemoryService } from './memory/long-term-memory.service';
 import { ThreadService } from './memory/thread.service';
+import { TelemetryService } from './observability/telemetry.service';
 import { resolveRagOptions } from './rag/internal/load-rag-config';
 import {
   readLlmConfig,
@@ -58,6 +61,12 @@ import {
   resolveLlmCandidates,
 } from './runtime/internal/load-llm-config';
 import { resolveMaxIterations, resolveToolConcurrency } from './runtime/internal/load-runtime-config';
+import {
+  enrichMultimodalContent,
+  extractPlainTextFromContent,
+  mapTextParts,
+  validateUserContent,
+} from './runtime/internal/multimodal';
 import {
   LangChainPlannerService,
   toLangChainMessages,
@@ -86,8 +95,10 @@ import {
   resolveModelPricing,
 } from './trace/token-usage';
 import { TraceService } from './trace/trace.service';
+import { TriggerService } from './trigger/trigger.service';
 
 const ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const USER_ID_PATTERN = /^[a-zA-Z0-9_.:@-]{1,128}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SSE_HEARTBEAT_MS = 15_000;
 
@@ -95,6 +106,7 @@ interface AgentRunRequest {
   agent?: unknown;
   input?: unknown;
   threadId?: unknown;
+  userId?: unknown;
 }
 
 interface ChatRequest {
@@ -109,7 +121,7 @@ interface ApprovalDecisionRequest {
   approved?: unknown;
 }
 
-function resolveAgentRun(body: AgentRunRequest): { agent: string; input: unknown; threadId?: string } {
+function resolveAgentRun(body: AgentRunRequest): { agent: string; input: unknown; threadId?: string; userId?: string } {
   if (!body || typeof body !== 'object' || typeof body.agent !== 'string' || !body.agent.trim() || body.agent.trim().length > 128) {
     throw new BadRequestException('agent is required');
   }
@@ -123,7 +135,32 @@ function resolveAgentRun(body: AgentRunRequest): { agent: string; input: unknown
     }
     threadId = body.threadId.trim();
   }
-  return { agent: body.agent.trim(), input: body.input, ...(threadId ? { threadId } : {}) };
+  let userId: string | undefined;
+  if (body.userId !== undefined) {
+    if (typeof body.userId !== 'string' || !USER_ID_PATTERN.test(body.userId.trim())) {
+      throw new BadRequestException('Invalid userId');
+    }
+    userId = body.userId.trim();
+  }
+  return {
+    agent: body.agent.trim(),
+    input: body.input,
+    ...(threadId ? { threadId } : {}),
+    ...(userId ? { userId } : {}),
+  };
+}
+
+function resolveEffectiveRunAccess(access: AgentRunAccess | undefined, bodyUserId?: string): AgentRunAccess | undefined {
+  if (!bodyUserId) {
+    return access;
+  }
+  if (access?.userId && access.userId !== bodyUserId && access.admin !== true) {
+    throw new ForbiddenException('Cannot override authenticated userId');
+  }
+  return {
+    ...(access ?? {}),
+    userId: bodyUserId,
+  };
 }
 
 function resolveChatMessages(body: ChatRequest): { messages: LlmMessage[]; model?: string; tools?: unknown[] } {
@@ -144,28 +181,49 @@ function resolveChatMessages(body: ChatRequest): { messages: LlmMessage[]; model
     if (body.messages.length === 0) {
       throw new BadRequestException('messages cannot be empty');
     }
+    const normalizedMessages: LlmMessage[] = [];
     for (const msg of body.messages) {
       if (!msg || typeof msg !== 'object') {
         throw new BadRequestException('Invalid chat message');
       }
       const role = (msg as { role?: unknown }).role;
       const content = (msg as { content?: unknown }).content;
-      if (role === 'user' || role === 'system') {
+      if (role === 'system') {
         if (typeof content !== 'string') throw new BadRequestException('Invalid message content');
+        normalizedMessages.push({ role: 'system', content });
+      } else if (role === 'user') {
+        try {
+          normalizedMessages.push({ role: 'user', content: validateUserContent(content) });
+        } catch (error) {
+          throw new BadRequestException(error instanceof Error ? error.message : 'Invalid message content');
+        }
       } else if (role === 'assistant') {
         if (content !== null && typeof content !== 'string') throw new BadRequestException('Invalid assistant message');
+        normalizedMessages.push(msg as LlmMessage);
       } else if (role === 'tool') {
         if (typeof content !== 'string' || typeof (msg as { tool_call_id?: unknown }).tool_call_id !== 'string') {
           throw new BadRequestException('Invalid tool message');
         }
+        normalizedMessages.push(msg as LlmMessage);
       } else {
         throw new BadRequestException('Invalid message role');
       }
     }
-    return { messages: body.messages as LlmMessage[], model, tools: body.tools as unknown[] | undefined };
+    return { messages: normalizedMessages, model, tools: body.tools as unknown[] | undefined };
   }
   if (typeof body.message === 'string' && body.message.trim()) {
     return { messages: [{ role: 'user', content: body.message }], model, tools: body.tools as unknown[] | undefined };
+  }
+  if (Array.isArray(body.message) && body.message.length > 0) {
+    try {
+      return {
+        messages: [{ role: 'user', content: validateUserContent(body.message) }],
+        model,
+        tools: body.tools as unknown[] | undefined,
+      };
+    } catch (error) {
+      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid message content');
+    }
   }
   throw new BadRequestException('message or messages is required');
 }
@@ -199,12 +257,17 @@ export class AiController {
     @Optional() private readonly guardrail?: GuardrailService,
     @Optional() private readonly quotaService?: QuotaService,
     @Optional() private readonly accessControl?: AccessControlService,
+    @Optional() private readonly telemetry?: TelemetryService,
+    @Optional() private readonly triggers?: TriggerService,
+    @Optional() private readonly longTermMemory?: LongTermMemoryService,
   ) {}
 
   @Post('chat')
   async chat(@Body() body: ChatRequest, @Req() request?: Request): Promise<LlmChatResult> {
+    const startedAtMs = Date.now();
     const { messages, model, tools } = resolveChatMessages(body);
-    const preparedMessages = this.inspectChatInputMessages(messages);
+    const enrichedMessages = await this.enrichChatMessages(messages);
+    const preparedMessages = this.inspectChatInputMessages(enrichedMessages);
     if (preparedMessages.blocked) {
       return {
         output: preparedMessages.reason,
@@ -257,13 +320,24 @@ export class AiController {
         { tokens: result.usage?.totalTokens, cost: cost?.totalCost },
       ).catch(() => undefined);
     }
+    this.telemetry?.recordChatSpan({
+      model: model ?? 'default',
+      scope: access?.scope,
+      startedAtMs,
+      endedAtMs: Date.now(),
+      usage: result.usage,
+      cost,
+      outputPreview: result.output,
+    });
     return result;
   }
 
   @Post('chat/stream')
   async chatStream(@Body() body: ChatRequest, @Res() response: Response, @Req() request?: Request): Promise<void> {
+    const startedAtMs = Date.now();
     const { messages, model, tools } = resolveChatMessages(body);
-    const preparedMessages = this.inspectChatInputMessages(messages);
+    const enrichedMessages = await this.enrichChatMessages(messages);
+    const preparedMessages = this.inspectChatInputMessages(enrichedMessages);
     if (preparedMessages.blocked) {
       this.initSseResponse(response);
       this.sendSseEvent(response, 'delta', { content: preparedMessages.reason });
@@ -307,6 +381,16 @@ export class AiController {
             { tokens: result.usage?.totalTokens, cost: cost?.totalCost },
           ).catch(() => undefined);
         }
+        this.telemetry?.recordChatSpan({
+          model: model ?? 'default',
+          scope: access?.scope,
+          startedAtMs,
+          endedAtMs: Date.now(),
+          usage: result.usage,
+          cost,
+          stream: true,
+          outputPreview: result.output,
+        });
         this.sendSseEvent(response, 'done', result);
       } catch {
         this.sendSseEvent(response, 'error', { success: false, message: 'Chat stream failed', code: 500 });
@@ -363,8 +447,9 @@ export class AiController {
     @Body() body: AgentRunRequest,
     @Req() request?: Request,
   ): Promise<{ success: true; data: RunResult }> {
-    const { agent, input, threadId } = resolveAgentRun(body);
-    const result = await this.orchestrator.run(agent, input, undefined, threadId, request?.agentRunAccess);
+    const { agent, input, threadId, userId } = resolveAgentRun(body);
+    const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId);
+    const result = await this.orchestrator.run(agent, input, undefined, threadId, effectiveAccess);
     return { success: true, data: result };
   }
 
@@ -374,7 +459,8 @@ export class AiController {
     @Res() response: Response,
     @Req() request?: Request,
   ): Promise<void> {
-    const { agent, input, threadId } = resolveAgentRun(body);
+    const { agent, input, threadId, userId } = resolveAgentRun(body);
+    const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId);
     let heartbeat: NodeJS.Timeout | undefined;
     try {
       const result = await this.orchestrator.run(agent, input, (event: RuntimeEvent) => {
@@ -403,7 +489,7 @@ export class AiController {
           return;
         }
         this.sendSseEvent(response, 'step', event.step);
-      }, threadId, request?.agentRunAccess);
+      }, threadId, effectiveAccess);
 
       if (!response.headersSent) {
         this.initSseResponse(response);
@@ -431,8 +517,9 @@ export class AiController {
     @Body() body: AgentRunRequest,
     @Req() request?: Request,
   ) {
-    const { agent, input, threadId } = resolveAgentRun(body);
-    const data = await this.orchestrator.submit(agent, input, threadId, request?.agentRunAccess);
+    const { agent, input, threadId, userId } = resolveAgentRun(body);
+    const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId);
+    const data = await this.orchestrator.submit(agent, input, threadId, effectiveAccess);
     return { success: true as const, data };
   }
 
@@ -883,6 +970,9 @@ export class AiController {
             maxSummaryChars: memorySummarization.maxSummaryChars,
           },
         } : {}),
+        ...(this.longTermMemory?.isEnabled() ? {
+          longTerm: this.longTermMemory.getPublicSummary(),
+        } : {}),
       },
       tools: {
         timeoutMs: toolGuard.timeoutMs,
@@ -977,15 +1067,32 @@ export class AiController {
           },
         } : {}),
       },
-      mcp: {
-        enabled: Boolean(mcp?.enabled),
-        servers: Array.isArray(mcp?.servers)
-          ? mcp.servers
-            .map(server => (server && typeof server === 'object' && typeof (server as { name?: unknown }).name === 'string'
-              ? (server as { name: string }).name.trim() : ''))
-            .filter(Boolean)
-          : [],
-      },
+      mcp: (() => {
+        const mcpServer = loadMcpServerConfig(this.configService);
+        return {
+          enabled: Boolean(mcp?.enabled),
+          servers: Array.isArray(mcp?.servers)
+            ? mcp.servers
+              .map(server => (server && typeof server === 'object' && typeof (server as { name?: unknown }).name === 'string'
+                ? (server as { name: string }).name.trim() : ''))
+              .filter(Boolean)
+            : [],
+          ...(mcpServer.enabled ? {
+            server: {
+              enabled: true,
+              name: mcpServer.name,
+              version: mcpServer.version,
+              endpoint: '/api/ai/mcp',
+              exposeSkills: mcpServer.exposeSkills,
+              exposeAgents: mcpServer.exposeAgents,
+              exposeTools: mcpServer.exposeTools,
+              exposeResources: mcpServer.exposeResources,
+              exposePrompts: mcpServer.exposePrompts,
+              hasTokens: Object.keys(mcpServer.tokens).length > 0,
+            },
+          } : {}),
+        };
+      })(),
       guardrail: {
         enabled: Boolean(
           guardrail.blockedKeywords?.length
@@ -1031,7 +1138,28 @@ export class AiController {
       ...(this.accessControl ? {
         access: await this.accessControl.getPublicConfigSummary(),
       } : {}),
+      ...(this.telemetry?.isEnabled() ? {
+        observability: this.telemetry.getPublicSummary(),
+      } : {}),
+      ...(this.triggers?.isEnabled() ? {
+        triggers: this.triggers.getPublicSummary(),
+      } : {}),
     };
+  }
+
+  private async enrichChatMessages(messages: LlmMessage[]): Promise<LlmMessage[]> {
+    const out: LlmMessage[] = [];
+    for (const msg of messages) {
+      if (msg.role === 'user' && Array.isArray(msg.content)) {
+        out.push({
+          role: 'user',
+          content: await enrichMultimodalContent(msg.content),
+        });
+      } else {
+        out.push(msg);
+      }
+    }
+    return out;
   }
 
   private inspectChatInputMessages(
@@ -1042,12 +1170,25 @@ export class AiController {
     }
     const processed: LlmMessage[] = [];
     for (const msg of messages) {
-      if (msg.role === 'user' && typeof msg.content === 'string') {
-        const inspected = this.guardrail.inspectInput(msg.content);
+      if (msg.role === 'user') {
+        const plain = extractPlainTextFromContent(msg.content);
+        const inspected = this.guardrail.inspectInput(plain);
         if (!inspected.safe) {
           return { blocked: true, reason: inspected.reason || '输入内容触发安全规则，已被拦截。' };
         }
-        processed.push(inspected.redacted ? { ...msg, content: inspected.value } : msg);
+        if (typeof msg.content === 'string') {
+          processed.push(inspected.redacted ? { ...msg, content: inspected.value } : msg);
+        } else if (inspected.redacted) {
+          processed.push({
+            role: 'user',
+            content: mapTextParts(msg.content, (text) => {
+              const partCheck = this.guardrail!.inspectInput(text);
+              return partCheck.safe && partCheck.redacted ? partCheck.value : text;
+            }),
+          });
+        } else {
+          processed.push(msg);
+        }
       } else {
         processed.push(msg);
       }

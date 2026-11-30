@@ -55,7 +55,21 @@
           </el-tag>
           <span v-if="activeThreadId" class="thread-id-chip">Thread: {{ activeThreadId }}</span>
         </div>
-        <el-button size="small" @click="loadThreads">刷新线程</el-button>
+        <div class="toolbar-right">
+          <el-input
+            v-model="profileUserId"
+            size="small"
+            clearable
+            placeholder="长期记忆 userId (可选)"
+            style="width: 165px"
+            :disabled="isUserIdLocked"
+          />
+          <el-button size="small" plain @click="openProfileDrawer">
+            用户记忆
+            <template v-if="profileFacts.length"> ({{ profileFacts.length }})</template>
+          </el-button>
+          <el-button size="small" @click="loadThreads">刷新线程</el-button>
+        </div>
       </div>
 
       <el-alert
@@ -98,6 +112,24 @@
               @click="onMarkdownClick($event, msg)"
             />
 
+            <div v-if="msg.attachments && msg.attachments.length > 0" class="msg-attachments">
+              <div
+                v-for="(att, aIdx) in msg.attachments"
+                :key="aIdx"
+                class="msg-attachment-chip"
+              >
+                <img
+                  v-if="att.type === 'image_url' && att.image_url && att.image_url.url"
+                  :src="att.image_url.url"
+                  alt="attachment"
+                  class="msg-attachment-thumb"
+                >
+                <span v-else class="mono">
+                  📎 {{ (att.file && att.file.filename) || (att.file && att.file.mimeType) || 'file' }}
+                </span>
+              </div>
+            </div>
+
             <div v-if="msg.structuredOutput !== undefined" class="structured-box">
               <div class="sub-label">Structured Output</div>
               <pre>{{ formatJson(msg.structuredOutput) }}</pre>
@@ -139,16 +171,39 @@
       </div>
 
       <div class="chat-composer">
+        <div v-if="pendingAttachments.length > 0" class="pending-attachments">
+          <div
+            v-for="(att, idx) in pendingAttachments"
+            :key="att.id"
+            class="attachment-pill"
+          >
+            <img v-if="att.previewUrl" :src="att.previewUrl" alt="preview" class="pill-thumb">
+            <span class="pill-name">{{ att.label }}</span>
+            <el-button link size="small" type="danger" @click="removeAttachment(idx)">×</el-button>
+          </div>
+        </div>
         <el-input
           v-model="promptInput"
           type="textarea"
           :rows="3"
-          placeholder="输入提问内容（Ctrl/Cmd + Enter 发送）..."
+          placeholder="输入提问内容，或附加图片/文档多模态提问（Ctrl/Cmd + Enter 发送）..."
           @keydown.ctrl.enter.prevent="sendMessage"
           @keydown.meta.enter.prevent="sendMessage"
         />
+        <input
+          ref="fileInputRef"
+          type="file"
+          class="hidden-file-input"
+          accept="image/*,.pdf,.docx,.xlsx,.csv,.tsv,.html,.htm,.md,.txt,.json"
+          multiple
+          @change="onFilesSelected"
+        >
         <div class="composer-bar">
-          <span class="composer-hint">支持流式 SSE 增量、步骤回放与引用溯源</span>
+          <div class="composer-left">
+            <el-button size="small" plain @click="triggerFilePicker">上传图片/文档</el-button>
+            <el-button size="small" plain @click="addImageUrlPrompt">图片 URL</el-button>
+            <span class="composer-hint">支持 SSE 流式、多模态附件、步骤回放与引用溯源</span>
+          </div>
           <div class="composer-btns">
             <el-button v-if="streaming" type="danger" plain size="small" @click="abortStream">停止生成</el-button>
             <el-button type="primary" :loading="streaming" :disabled="!selectedAgent" @click="sendMessage">
@@ -158,11 +213,88 @@
         </div>
       </div>
     </section>
+
+    <!-- E15: 跨会话用户长期记忆 (User Profile) 抽屉 -->
+    <el-drawer v-model="profileDrawerVisible" title="跨会话长期记忆 (User Profile · E15)" size="460px">
+      <div class="profile-drawer-body">
+        <div class="profile-status-row">
+          <el-tag
+            size="small"
+            :type="longTermEnabled ? 'success' : 'info'"
+            effect="dark"
+          >
+            {{ longTermEnabled ? '长期记忆已启用' : '长期记忆未启用 (ai.memory.longTerm.enabled)' }}
+          </el-tag>
+          <el-button size="small" :loading="loadingProfile" @click="loadMemoryProfile">刷新画像</el-button>
+        </div>
+
+        <div class="profile-user-row">
+          <el-input
+            v-model="profileUserId"
+            size="small"
+            placeholder="输入目标 userId"
+            :disabled="isUserIdLocked"
+            @keyup.enter="loadMemoryProfile"
+          />
+          <el-button size="small" type="primary" plain @click="loadMemoryProfile">加载</el-button>
+          <el-button
+            size="small"
+            type="danger"
+            plain
+            :disabled="!profileUserId.trim() || profileFacts.length === 0"
+            @click="clearAllProfileFacts"
+          >
+            清空
+          </el-button>
+        </div>
+
+        <div v-if="adminProfiles.length > 0" class="admin-profiles-row">
+          <span class="sub-label">当前租户用户画像：</span>
+          <el-tag
+            v-for="p in adminProfiles"
+            :key="p.userId"
+            size="small"
+            class="clickable-tag"
+            :type="profileUserId === p.userId ? 'primary' : 'info'"
+            @click="selectAdminProfile(p.userId)"
+          >
+            {{ p.userId }} ({{ p.factCount }})
+          </el-tag>
+        </div>
+
+        <div class="add-fact-box">
+          <div class="sub-label">手动新增长期记忆事实</div>
+          <div class="add-fact-row">
+            <el-select v-model="newFact.category" size="small" style="width: 120px">
+              <el-option label="偏好 (preference)" value="preference" />
+              <el-option label="画像 (profile)" value="profile" />
+              <el-option label="约束 (constraint)" value="constraint" />
+              <el-option label="目标 (goal)" value="goal" />
+              <el-option label="事实 (fact)" value="fact" />
+            </el-select>
+            <el-input v-model="newFact.content" size="small" placeholder="例如：偏好中文精简要点回答" />
+            <el-button size="small" type="primary" :loading="savingFact" @click="addManualFact">添加</el-button>
+          </div>
+        </div>
+
+        <div v-loading="loadingProfile" class="facts-list">
+          <el-empty v-if="!loadingProfile && profileFacts.length === 0" description="暂无长期记忆事实" :image-size="48" />
+          <div v-for="fact in profileFacts" :key="fact.id" class="fact-card">
+            <div class="fact-head">
+              <el-tag size="small" :type="factCategoryType(fact.category)">{{ fact.category }}</el-tag>
+              <span class="mono muted">conf={{ Number(fact.confidence || 0).toFixed(2) }}</span>
+              <el-button link size="small" type="danger" @click="removeMemoryFact(fact)">删除</el-button>
+            </div>
+            <div class="fact-content">{{ fact.content }}</div>
+          </div>
+        </div>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { aiApi } from '../api/ai-client.js';
@@ -173,6 +305,7 @@ import { renderMarkdownWithCitations } from '../utils/markdown.js';
 const router = useRouter();
 const studioStore = useAiStudioStore();
 
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const threads = ref([]);
 const loadingThreads = ref(false);
 const threadSearch = ref('');
@@ -183,7 +316,38 @@ const messages = ref([]);
 const promptInput = ref('');
 const streaming = ref(false);
 const messagesRef = ref(null);
+const fileInputRef = ref(null);
+const pendingAttachments = ref([]);
+const profileDrawerVisible = ref(false);
+const profileUserId = ref('');
+const profileFacts = ref([]);
+const adminProfiles = ref([]);
+const loadingProfile = ref(false);
+const savingFact = ref(false);
+const newFact = reactive({
+  category: 'preference',
+  content: '',
+});
 let activeAbortController = null;
+
+const longTermEnabled = computed(() => Boolean(
+  studioStore.config
+  && studioStore.config.memory
+  && studioStore.config.memory.longTerm
+  && studioStore.config.memory.longTerm.enabled,
+));
+
+const isUserIdLocked = computed(() => Boolean(
+  studioStore.identity
+  && studioStore.identity.userId
+  && !studioStore.identity.admin,
+));
+
+watch(() => studioStore.identity, (identity) => {
+  if (identity && identity.userId && (!profileUserId.value || !identity.admin)) {
+    profileUserId.value = identity.userId;
+  }
+}, { immediate: true });
 
 const activeAgentObj = computed(() =>
   studioStore.agents.find(a => a.name === selectedAgent.value) || null,
@@ -350,15 +514,204 @@ function abortStream() {
   }
 }
 
+function triggerFilePicker() {
+  if (fileInputRef.value) {
+    fileInputRef.value.value = '';
+    fileInputRef.value.click();
+  }
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`读取文件失败: ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function onFilesSelected(event) {
+  const files = Array.from((event.target && event.target.files) || []);
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i];
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      ElMessage.warning(`文件 ${file.name} 超过 10MB 上限，已跳过`);
+      continue;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const isImage = /^image\//i.test(file.type || '');
+      if (isImage) {
+        pendingAttachments.value.push({
+          id: `att-${Date.now()}-${i}`,
+          label: file.name,
+          previewUrl: dataUrl,
+          part: {
+            type: 'image_url',
+            image_url: { url: dataUrl, detail: 'auto' },
+          },
+        });
+      } else {
+        const commaIdx = dataUrl.indexOf(',');
+        const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+        pendingAttachments.value.push({
+          id: `att-${Date.now()}-${i}`,
+          label: `📎 ${file.name}`,
+          previewUrl: '',
+          part: {
+            type: 'file',
+            file: {
+              filename: file.name,
+              mimeType: file.type || 'application/octet-stream',
+              data: base64,
+            },
+          },
+        });
+      }
+    } catch (err) {
+      ElMessage.error(err.message || '附件读取失败');
+    }
+  }
+}
+
+async function addImageUrlPrompt() {
+  try {
+    const res = await ElMessageBox.prompt('输入公开可访问的图片 URL (http/https)', '添加图片附件', {
+      inputPlaceholder: 'https://example.com/diagram.png',
+      confirmButtonText: '添加',
+      cancelButtonText: '取消',
+    });
+    const url = res && res.value ? res.value.trim() : '';
+    if (!url) return;
+    if (!/^https?:\/\//i.test(url)) {
+      ElMessage.warning('仅支持 http:// 或 https:// 图片地址');
+      return;
+    }
+    pendingAttachments.value.push({
+      id: `img-${Date.now()}`,
+      label: url.slice(0, 36),
+      previewUrl: url,
+      part: {
+        type: 'image_url',
+        image_url: { url, detail: 'auto' },
+      },
+    });
+  } catch (_) {
+    // cancelled
+  }
+}
+
+function removeAttachment(idx) {
+  pendingAttachments.value.splice(idx, 1);
+}
+
+function factCategoryType(category) {
+  if (category === 'constraint') return 'danger';
+  if (category === 'preference') return 'primary';
+  if (category === 'profile') return 'success';
+  if (category === 'goal') return 'warning';
+  return 'info';
+}
+
+async function openProfileDrawer() {
+  profileDrawerVisible.value = true;
+  await loadMemoryProfile();
+}
+
+async function loadMemoryProfile() {
+  loadingProfile.value = true;
+  try {
+    const target = profileUserId.value.trim();
+    if (target || (studioStore.identity && (studioStore.identity.userId || studioStore.identity.keyId))) {
+      const res = await aiApi.getMemoryProfile(target || undefined, studioStore.auth);
+      const data = res && res.data;
+      profileFacts.value = (data && Array.isArray(data.facts)) ? data.facts : [];
+      if (data && data.userId && !profileUserId.value) {
+        profileUserId.value = data.userId;
+      }
+    } else {
+      profileFacts.value = [];
+    }
+    if (studioStore.identity && studioStore.identity.admin) {
+      const listRes = await aiApi.listMemoryProfiles({ limit: 50 }, studioStore.auth).catch(() => null);
+      adminProfiles.value = (listRes && Array.isArray(listRes.data)) ? listRes.data : [];
+    }
+  } catch (error) {
+    if (profileDrawerVisible.value) {
+      ElMessage.warning(error.message || '读取用户长期记忆失败');
+    }
+  } finally {
+    loadingProfile.value = false;
+  }
+}
+
+function selectAdminProfile(uid) {
+  profileUserId.value = uid;
+  loadMemoryProfile();
+}
+
+async function addManualFact() {
+  const uid = profileUserId.value.trim();
+  const content = newFact.content.trim();
+  if (!uid) {
+    ElMessage.warning('请先填写目标 userId');
+    return;
+  }
+  if (!content) {
+    ElMessage.warning('请填写记忆内容');
+    return;
+  }
+  savingFact.value = true;
+  try {
+    await aiApi.upsertMemoryFact({
+      userId: uid,
+      category: newFact.category,
+      content,
+      confidence: 0.95,
+    }, studioStore.auth);
+    newFact.content = '';
+    ElMessage.success('长期记忆已写入');
+    await loadMemoryProfile();
+  } catch (error) {
+    ElMessage.error(error.message || '新增记忆失败');
+  } finally {
+    savingFact.value = false;
+  }
+}
+
+async function removeMemoryFact(fact) {
+  try {
+    await aiApi.deleteMemoryFact(fact.id, profileUserId.value.trim() || undefined, studioStore.auth);
+    ElMessage.success('已删除该条记忆');
+    await loadMemoryProfile();
+  } catch (error) {
+    ElMessage.error(error.message || '删除记忆失败');
+  }
+}
+
+async function clearAllProfileFacts() {
+  try {
+    await ElMessageBox.confirm(`确认清空用户「${profileUserId.value.trim()}」的全部长期记忆？`, '清空画像', { type: 'warning' });
+    await aiApi.clearMemoryProfile(profileUserId.value.trim() || undefined, studioStore.auth);
+    ElMessage.success('用户长期记忆已清空');
+    await loadMemoryProfile();
+  } catch (_) {
+    // cancelled
+  }
+}
+
 async function sendMessage() {
   const text = promptInput.value.trim();
-  if (!text || !selectedAgent.value || streaming.value) return;
+  const attachments = pendingAttachments.value.map(item => item.part);
+  if ((!text && attachments.length === 0) || !selectedAgent.value || streaming.value) return;
 
   promptInput.value = '';
+  pendingAttachments.value = [];
   messages.value.push({
     id: `u-${Date.now()}`,
     role: 'user',
-    content: text,
+    content: text || '（多模态附件输入）',
+    attachments,
   });
 
   const assistantMsg = {
@@ -383,12 +736,18 @@ async function sendMessage() {
   activeAbortController = new AbortController();
 
   try {
+    const inputPayload = attachments.length > 0
+      ? { ...(text ? { text } : {}), attachments }
+      : text;
     const payload = {
       agent: selectedAgent.value,
-      input: text,
+      input: inputPayload,
     };
     if (activeThreadId.value) {
       payload.threadId = activeThreadId.value;
+    }
+    if (profileUserId.value.trim() && !isUserIdLocked.value) {
+      payload.userId = profileUserId.value.trim();
     }
 
     await aiApi.runAgentStream(payload, {
@@ -429,7 +788,11 @@ async function sendMessage() {
         }
       },
     });
-    await Promise.all([loadThreads(), studioStore.refreshMetadata()]);
+    const postTasks = [loadThreads(), studioStore.refreshMetadata()];
+    if (longTermEnabled.value && profileUserId.value.trim()) {
+      postTasks.push(loadMemoryProfile());
+    }
+    await Promise.all(postTasks);
   } catch (error) {
     if (error && error.name === 'AbortError') {
       reactiveMsg.status = 'cancelled';
@@ -770,5 +1133,128 @@ onMounted(() => {
 .composer-btns {
   display: flex;
   gap: 8px;
+}
+
+.toolbar-right,
+.composer-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hidden-file-input {
+  display: none;
+}
+
+.pending-attachments,
+.msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.msg-attachments {
+  margin-top: 8px;
+  margin-bottom: 0;
+}
+
+.attachment-pill,
+.msg-attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #1a1e29;
+  border: 1px solid #303647;
+  font-size: 12px;
+  color: #cfd3dc;
+}
+
+.pill-thumb,
+.msg-attachment-thumb {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  border-radius: 4px;
+}
+
+.pill-name {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.profile-status-row,
+.profile-user-row,
+.add-fact-row,
+.fact-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.profile-status-row,
+.fact-head {
+  justify-content: space-between;
+}
+
+.admin-profiles-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.clickable-tag {
+  cursor: pointer;
+}
+
+.add-fact-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  background: #141720;
+  border: 1px solid #262932;
+}
+
+.facts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fact-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #1a1e29;
+  border: 1px solid #2b2f3a;
+}
+
+.fact-content {
+  margin-top: 6px;
+  font-size: 13px;
+  color: #e5eaf3;
+  line-height: 1.5;
+}
+
+.mono {
+  font-family: monospace;
+}
+
+.muted {
+  color: #909399;
+  font-size: 12px;
 }
 </style>

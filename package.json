@@ -14,13 +14,15 @@
     "sdd/agent-operations/eval-suite.example.json"
   ],
   "bin": {
-    "flico-agent-eval": "./dist/ai/eval/cli.js"
+    "flico-agent-eval": "./dist/ai/eval/cli.js",
+    "flico-mcp-server": "./dist/ai/mcp/cli.js"
   },
   "scripts": {
     "eval": "node dist/ai/eval/cli.js",
+    "mcp:server": "node dist/ai/mcp/cli.js",
     "build": "nest build",
     "build:watch": "nest build --watch",
-    "prepack": "npm run build && node -e \"require('node:fs').chmodSync('dist/ai/eval/cli.js', 0o755)\"",
+    "prepack": "npm run build && node -e \"const fs=require('node:fs'); fs.chmodSync('dist/ai/eval/cli.js', 0o755); fs.chmodSync('dist/ai/mcp/cli.js', 0o755);\"",
     "lint": "eslint --quiet --ext .js,.vue .",
     "test": "__ENV='local' mocha --recursive ./test/**/*.test.js"
   },

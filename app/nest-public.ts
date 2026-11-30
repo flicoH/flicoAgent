@@ -24,7 +24,44 @@ export type {
   QuotaMetric,
   QuotaCheckResult,
 } from './ai/governance/quota.interface';
-export type { McpConfig, McpServerConfig, McpToolDescriptor } from './ai/mcp/mcp.types';
+export type {
+  McpClientConnectionState,
+  McpClientStatus,
+  McpConfig,
+  McpCustomPrompt,
+  McpCustomResource,
+  McpGetPromptResult,
+  McpInitializeResult,
+  McpPromptArgument,
+  McpPromptDescriptor,
+  McpPromptMessage,
+  McpPromptMessageContent,
+  McpReadResourceResult,
+  McpReconnectConfig,
+  McpResourceContent,
+  McpResourceDescriptor,
+  McpResourceTemplateDescriptor,
+  McpServerCapabilities,
+  McpServerConfig,
+  McpServerExposeConfig,
+  McpServerToolPrefixConfig,
+  McpToolDescriptor,
+  ResolvedMcpReconnectConfig,
+} from './ai/mcp/mcp.types';
+export type {
+  McpPingResult,
+  ServerPromptItem,
+  ServerResourceItem,
+  ServerResourceTemplateItem,
+} from './ai/mcp/mcp.loader';
+export type { ResolvedMcpServerExposeConfig } from './ai/mcp/internal/load-mcp-config';
+export type {
+  JsonRpcErrorResponse,
+  JsonRpcRequest,
+  JsonRpcResponse,
+  JsonRpcSuccessResponse,
+} from './ai/mcp/mcp-server.service';
+export type { McpStdioServerOptions } from './ai/mcp/mcp-stdio.server';
 export type {
   Chunk,
   Chunker,
@@ -227,3 +264,135 @@ export {
   serializeTagRule,
   validateTagRule,
 } from './ai/rag/internal/tagger';
+export {
+  loadMcpConfig,
+  loadMcpServerConfig,
+  normalizeMcpReconnectConfig,
+} from './ai/mcp/internal/load-mcp-config';
+export { McpClient } from './ai/mcp/mcp.client';
+export { McpLoader } from './ai/mcp/mcp.loader';
+export { McpRegistryService } from './ai/mcp/mcp-registry.service';
+export { McpServerService } from './ai/mcp/mcp-server.service';
+export { McpStdioServer } from './ai/mcp/mcp-stdio.server';
+export { McpModule } from './ai/mcp/mcp.module';
+export type {
+  AgentObservabilityMetrics,
+  LatencySummary,
+  ObservabilityConfigSummary,
+  ObservabilityMetricsSnapshot,
+  ObservabilityOptions,
+  OtelAttributeScalar,
+  OtelAttributeValue,
+  OtelSpan,
+  OtelSpanEvent,
+  OtelSpanExporter,
+  OtelSpanExporterInput,
+  OtelSpanKind,
+  OtelSpanStatusCode,
+  OtelTraceContext,
+  OtlpExporterOptions,
+  OtlpExporterStats,
+  PrometheusOptions,
+  ResolvedObservabilityConfig,
+} from './ai/observability/observability.interface';
+export { resolveObservabilityConfig } from './ai/observability/load-observability-config';
+export {
+  buildStepSpan,
+  generateSpanId,
+  generateTraceId,
+  msToUnixNano,
+  toOtlpExportRequest,
+} from './ai/observability/otel-span';
+export { OtlpHttpSpanExporter } from './ai/observability/otlp-exporter';
+export { TelemetryService } from './ai/observability/telemetry.service';
+export { ObservabilityModule } from './ai/observability/observability.module';
+export type {
+  CronTriggerConfig,
+  PublicCronTrigger,
+  PublicWebhookTrigger,
+  TriggerConfigSummary,
+  TriggerExecutionRecord,
+  TriggerExecutionStatus,
+  TriggerKind,
+  TriggersOptions,
+  WebhookTriggerConfig,
+} from './ai/trigger/trigger.interface';
+export {
+  matchesCron,
+  nextCronDate,
+  parseCronExpression,
+  validateCronExpression,
+} from './ai/trigger/cron-parser';
+export { resolveTriggersConfig } from './ai/trigger/load-trigger-config';
+export { TriggerService } from './ai/trigger/trigger.service';
+export { TriggerModule } from './ai/trigger/trigger.module';
+export type {
+  EvalComparisonCaseRow,
+  EvalComparisonReport,
+  EvalDiffCaseEntry,
+  EvalDiffReport,
+  EvalJudge,
+  EvalReport,
+  EvalRequest,
+  EvalSuite,
+  EvalTransport,
+  EvalTurn,
+  EvalVariant,
+  JudgeMetric,
+  JudgeRequest,
+  JudgeResult,
+  LlmJudgeSpec,
+  RunSuiteOptions,
+  TurnResult,
+} from './ai/eval/run-suite';
+export {
+  buildJudgePrompt,
+  createOpenAiJudge,
+  createServerChatJudge,
+  diffReports,
+  extractContextFromSteps,
+  parseJudgeResponse,
+  parseSuite,
+  runComparison,
+  runSuite,
+} from './ai/eval/run-suite';
+export type {
+  LongTermExtractionMode,
+  LongTermMemoryConfigSummary,
+  LongTermMemoryOptions,
+  LongTermMemoryStore,
+  LongTermMemoryStoreDriver,
+  LongTermMemoryStoreOptions,
+  ResolvedLongTermMemoryConfig,
+  UserMemoryCategory,
+  UserMemoryFact,
+  UserProfileRecord,
+  UserProfileSummary,
+} from './ai/memory/long-term-memory.interface';
+export { LONG_TERM_MEMORY_STORE } from './ai/memory/long-term-memory.interface';
+export {
+  FileLongTermMemoryStore,
+  InMemoryLongTermMemoryStore,
+  MysqlLongTermMemoryStore,
+  RedisLongTermMemoryStore,
+  computeUserProfileKey,
+  resolveLongTermMemoryStore,
+} from './ai/memory/long-term-memory.store';
+export {
+  LongTermMemoryService,
+  extractFactsHeuristically,
+} from './ai/memory/long-term-memory.service';
+export { resolveLongTermMemoryConfig } from './ai/memory/internal/load-memory-config';
+export {
+  enrichMultimodalContent,
+  estimateMultimodalTokens,
+  extractPlainTextFromContent,
+  isContentPart,
+  isContentPartArray,
+  mapTextParts,
+  normalizeAgentInput,
+  summarizeContentForCheckpoint,
+  toLangChainMultimodalContent,
+  validateContentPart,
+  validateUserContent,
+} from './ai/runtime/internal/multimodal';

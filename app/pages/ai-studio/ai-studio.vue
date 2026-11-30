@@ -29,6 +29,9 @@
           <el-menu-item index="/view/ai-studio/analytics">
             <span>运营大盘与配置</span>
           </el-menu-item>
+          <el-menu-item index="/view/ai-studio/triggers">
+            <span>自动化触发器</span>
+          </el-menu-item>
           <el-menu-item index="/view/ai-studio/access">
             <span>用户与租户配置</span>
           </el-menu-item>
@@ -156,6 +159,7 @@ const titleMap = {
   '/view/ai-studio/runs': '运行追踪、执行图与审批中心',
   '/view/ai-studio/rag': '知识库与 LLM Wiki 管理台',
   '/view/ai-studio/analytics': '运营大盘与运行时配置',
+  '/view/ai-studio/triggers': 'Cron 定时与 Webhook 自动化触发器',
   '/view/ai-studio/access': '多用户与多租户配置管理台',
 };
 

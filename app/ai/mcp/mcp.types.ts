@@ -1,3 +1,38 @@
+import type { AgentRunAccess } from '../contracts';
+
+/**
+ * MCP 客户端自动重连与健康检查策略
+ */
+export interface McpReconnectConfig {
+  /** 是否启用自动重连（stdio 默认 true，HTTP 404 会话恢复默认 true） */
+  enabled?: boolean;
+  /** 连续重连最大尝试次数（默认 3；设为 0 禁用自动重连） */
+  maxRetries?: number;
+  /** 首次重连退避延迟毫秒数（默认 500） */
+  initialDelayMs?: number;
+  /** 最大重连退避延迟毫秒数（默认 10000） */
+  maxDelayMs?: number;
+  /** 指数退避倍率（默认 2） */
+  backoffFactor?: number;
+  /** stdio 子进程异常退出后是否在后台自动拉起（默认 true） */
+  autoReconnectOnExit?: boolean;
+  /** 可选周期 ping 心跳间隔毫秒数（默认 0 关闭） */
+  healthCheckIntervalMs?: number;
+}
+
+/**
+ * 归一化后的重连配置
+ */
+export interface ResolvedMcpReconnectConfig {
+  enabled: boolean;
+  maxRetries: number;
+  initialDelayMs: number;
+  maxDelayMs: number;
+  backoffFactor: number;
+  autoReconnectOnExit: boolean;
+  healthCheckIntervalMs: number;
+}
+
 /**
  * 单个 MCP Server 的配置声明
  *
@@ -28,6 +63,84 @@ export interface McpServerConfig {
   headers?: Record<string, string>;
   /** 需要人工审批的工具名称列表 */
   approvalTools?: string[];
+  /** 自动重连与健康检查配置（传 false 可显式禁用） */
+  reconnect?: boolean | McpReconnectConfig;
+  /** 为 true 时启动连接失败仅记录状态而不阻塞应用启动（默认 false） */
+  optional?: boolean;
+}
+
+/**
+ * 反向 MCP Server 自定义资源定义
+ */
+export interface McpCustomResource {
+  uri: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+  /** 静态文本内容或动态读取函数 */
+  text?: string;
+  read?: (uri: string, access?: AgentRunAccess) => string | McpReadResourceResult | Promise<string | McpReadResourceResult>;
+}
+
+/**
+ * 反向 MCP Server 自定义提示词定义
+ */
+export interface McpCustomPrompt {
+  name: string;
+  description?: string;
+  arguments?: McpPromptArgument[];
+  /** 支持 {{argName}} 占位符的模板文本 */
+  template?: string;
+  /** 动态渲染函数，优先级高于 template */
+  render?: (args: Record<string, string>, access?: AgentRunAccess) => McpGetPromptResult | string | Promise<McpGetPromptResult | string>;
+}
+
+/**
+ * 反向 MCP Server 工具名前缀配置
+ */
+export interface McpServerToolPrefixConfig {
+  /** 暴露 Skill 的工具名前缀，默认 'skill_' */
+  skill?: string;
+  /** 暴露 Agent 的工具名前缀，默认 'agent_' */
+  agent?: string;
+  /** 暴露 Builtin Tool 的工具名前缀，默认 'tool_' */
+  tool?: string;
+}
+
+/**
+ * 反向 MCP Server 配置（将框架内 Skill / Agent / RAG / Prompt 暴露为标准 MCP Server）
+ */
+export interface McpServerExposeConfig {
+  /** 是否启用反向 MCP Server（HTTP 端点 /api/ai/mcp 与默认能力暴露），默认 false */
+  enabled?: boolean;
+  /** MCP initialize 返回的 serverInfo.name，默认 'flicoh-agent' */
+  name?: string;
+  /** MCP initialize 返回的 serverInfo.version，默认 '1.0.0' */
+  version?: string;
+  /** 可选服务端说明（initialize.instructions） */
+  instructions?: string;
+  /** 是否暴露业务 Skill（true 为全部，string[] 为白名单，false 关闭），默认 true */
+  exposeSkills?: boolean | string[];
+  /** 是否暴露业务 Agent（true 为全部非 delegationOnly Agent，string[] 为白名单，false 关闭），默认 true */
+  exposeAgents?: boolean | string[];
+  /** 是否暴露框架内置工具（严禁二次暴露 source='mcp' 工具），默认 false */
+  exposeTools?: boolean | string[];
+  /** 是否通过 resources/* 暴露框架资源（Agent/Skill/Trace/RAG/Wiki），默认 true */
+  exposeResources?: boolean;
+  /** 是否通过 prompts/* 暴露 Agent 系统提示词与自定义提示词，默认 true */
+  exposePrompts?: boolean;
+  /** 工具名前缀配置，默认 { skill: 'skill_', agent: 'agent_', tool: 'tool_' } */
+  toolPrefix?: McpServerToolPrefixConfig;
+  /** 业务自定义 MCP 资源 */
+  customResources?: McpCustomResource[];
+  /** 业务自定义 MCP 提示词 */
+  customPrompts?: McpCustomPrompt[];
+  /** 面向标准 MCP HTTP 客户端（Cursor/Claude/McpClient）的静态 Bearer/Token 鉴权表（永不泄露到公开配置接口） */
+  tokens?: Record<string, AgentRunAccess>;
+  /** 仅本地开发使用：在未配置任何鉴权机制时是否允许无签直连 /api/ai/mcp，默认 false */
+  allowUnauthenticated?: boolean;
+  /** Streamable HTTP MCP Session 过期毫秒数，默认 30 分钟 */
+  sessionTtlMs?: number;
 }
 
 /**
@@ -36,8 +149,34 @@ export interface McpServerConfig {
 export interface McpConfig {
   /** 是否启用 MCP 客户端加载与工具注册 */
   enabled?: boolean;
-  /** MCP Server 配置列表 */
+  /** 外部 MCP Server 客户端配置列表 */
   servers: McpServerConfig[];
+  /** 反向 MCP Server 配置 */
+  server?: McpServerExposeConfig;
+}
+
+/**
+ * MCP initialize 返回的服务端能力集
+ */
+export interface McpServerCapabilities {
+  tools?: { listChanged?: boolean; [key: string]: unknown };
+  resources?: { subscribe?: boolean; listChanged?: boolean; [key: string]: unknown };
+  prompts?: { listChanged?: boolean; [key: string]: unknown };
+  logging?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+/**
+ * MCP initialize 响应契约
+ */
+export interface McpInitializeResult {
+  protocolVersion: string;
+  capabilities?: McpServerCapabilities;
+  serverInfo?: {
+    name: string;
+    version?: string;
+  };
+  instructions?: string;
 }
 
 /**
@@ -50,4 +189,118 @@ export interface McpToolDescriptor {
   description?: string;
   /** 工具入参 Schema (JSON Schema) */
   inputSchema?: unknown;
+}
+
+/**
+ * MCP resources/list 单项资源描述契约
+ */
+export interface McpResourceDescriptor {
+  uri: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+  size?: number;
+  annotations?: Record<string, unknown>;
+}
+
+/**
+ * MCP resources/templates/list 单项资源模板契约
+ */
+export interface McpResourceTemplateDescriptor {
+  uriTemplate: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+  annotations?: Record<string, unknown>;
+}
+
+/**
+ * MCP resources/read 单项资源内容契约
+ */
+export interface McpResourceContent {
+  uri: string;
+  mimeType?: string;
+  text?: string;
+  blob?: string;
+}
+
+/**
+ * MCP resources/read 响应契约
+ */
+export interface McpReadResourceResult {
+  contents: McpResourceContent[];
+}
+
+/**
+ * MCP prompts/list 参数定义契约
+ */
+export interface McpPromptArgument {
+  name: string;
+  description?: string;
+  required?: boolean;
+}
+
+/**
+ * MCP prompts/list 单项提示词描述契约
+ */
+export interface McpPromptDescriptor {
+  name: string;
+  description?: string;
+  arguments?: McpPromptArgument[];
+}
+
+/**
+ * MCP prompts/get 消息内容契约
+ */
+export type McpPromptMessageContent =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string }
+  | { type: 'resource'; resource: McpResourceContent }
+  | Record<string, unknown>;
+
+/**
+ * MCP prompts/get 单条消息契约
+ */
+export interface McpPromptMessage {
+  role: 'user' | 'assistant';
+  content: McpPromptMessageContent;
+}
+
+/**
+ * MCP prompts/get 响应契约
+ */
+export interface McpGetPromptResult {
+  description?: string;
+  messages: McpPromptMessage[];
+}
+
+/**
+ * MCP 客户端运行状态枚举
+ */
+export type McpClientConnectionState =
+  | 'idle'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'disconnected'
+  | 'closed';
+
+/**
+ * MCP 客户端健康状态快照
+ */
+export interface McpClientStatus {
+  name: string;
+  transport: 'stdio' | 'http';
+  status: McpClientConnectionState;
+  pid?: number;
+  sessionId?: string;
+  protocolVersion?: string;
+  serverInfo?: { name: string; version?: string };
+  capabilities?: McpServerCapabilities;
+  reconnectAttempts: number;
+  totalReconnects: number;
+  lastConnectedAt?: string;
+  lastDisconnectedAt?: string;
+  lastError?: string;
+  toolsCount?: number;
 }

@@ -1,6 +1,11 @@
 import { resolve } from 'node:path';
 import type { MemorySummarizationOptions } from '../../../config/bootstrap-options';
 import { ConfigService } from '../../../config/config.service';
+import type {
+  LongTermExtractionMode,
+  LongTermMemoryOptions,
+  ResolvedLongTermMemoryConfig,
+} from '../long-term-memory.interface';
 
 export const DEFAULT_MEMORY_MAX_TURNS = 20;
 export const DEFAULT_SUMMARY_TRIGGER_TOKENS = 4000;
@@ -20,6 +25,7 @@ interface MemoryConfigLike {
   maxTurns?: number;
   maxContextTokens?: number;
   summarization?: MemorySummarizationOptions;
+  longTerm?: LongTermMemoryOptions;
   threadEnabled?: boolean;
 }
 
@@ -177,4 +183,44 @@ export function resolveThreadEnabled(config: ConfigService): boolean {
   }
 
   return true;
+}
+
+export const DEFAULT_LONG_TERM_TOP_K = 5;
+export const DEFAULT_LONG_TERM_MAX_FACTS = 50;
+
+/**
+ * 解析跨会话长期记忆（User Profile）配置
+ */
+export function resolveLongTermMemoryConfig(config?: ConfigService): ResolvedLongTermMemoryConfig {
+  if (!config) {
+    return {
+      enabled: false,
+      mode: 'hybrid',
+      topK: DEFAULT_LONG_TERM_TOP_K,
+      maxFactsPerUser: DEFAULT_LONG_TERM_MAX_FACTS,
+      asyncExtraction: true,
+      injectInSystemPrompt: true,
+    };
+  }
+  const { storeMemory, directMemory } = readMemoryConfigSections(config);
+  const raw = (directMemory?.longTerm
+    ?? config.get<LongTermMemoryOptions>('ai.memory.longTerm')
+    ?? storeMemory?.longTerm
+    ?? config.get<LongTermMemoryOptions>('ai.store.memory.longTerm')) as LongTermMemoryOptions | undefined;
+
+  const rawMode = raw?.mode;
+  const mode: LongTermExtractionMode = rawMode === 'llm' || rawMode === 'heuristic' || rawMode === 'hybrid'
+    ? rawMode
+    : 'hybrid';
+  const model = typeof raw?.model === 'string' && raw.model.trim() ? raw.model.trim() : undefined;
+
+  return {
+    enabled: raw?.enabled === true,
+    mode,
+    ...(model ? { model } : {}),
+    topK: Math.min(20, parsePositiveInt(raw?.topK) ?? DEFAULT_LONG_TERM_TOP_K),
+    maxFactsPerUser: Math.min(500, parsePositiveInt(raw?.maxFactsPerUser) ?? DEFAULT_LONG_TERM_MAX_FACTS),
+    asyncExtraction: raw?.asyncExtraction !== false,
+    injectInSystemPrompt: raw?.injectInSystemPrompt !== false,
+  };
 }

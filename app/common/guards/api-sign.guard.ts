@@ -15,15 +15,53 @@ import { AccessControlService } from '../../ai/access/access-control.service';
 import { NonceStore, resolveNonceStore } from '../../ai/access/nonce-store';
 import { agentRequestSignature } from '../../ai/access/request-signature';
 import type { AgentRunAccess } from '../../ai/contracts';
+import { loadMcpServerConfig } from '../../ai/mcp/internal/load-mcp-config';
 import type { AgentAccessOptions } from '../../config/bootstrap-options';
 import { ConfigService } from '../../config/config.service';
 import { DatabaseProvider } from '../../extend/database.provider';
 
-const agentRoute = /^\/api\/ai\/(?:agent\/(?:run(?:\/stream)?|runs(?:\/[^/]+(?:\/(?:events|cancel|approval))?)?)|trace\/[^/]+(?:\/usage)?|chat(?:\/stream)?|skill\/[^/]+\/invoke|threads(?:\/[^/]+(?:\/clear)?)?|quota)\/?$/i;
+const agentRoute = /^\/api\/ai\/(?:agent\/(?:run(?:\/stream)?|runs(?:\/[^/]+(?:\/(?:events|cancel|approval))?)?)|trace\/[^/]+(?:\/usage)?|chat(?:\/stream)?|skill\/[^/]+\/invoke|threads(?:\/[^/]+(?:\/clear)?)?|quota|observability\/(?:metrics|prometheus|spans|flush)|memory\/(?:profile(?:\/facts(?:\/[^/]+)?)?|profiles))\/?$/i;
 const ragRoute = /^\/api\/ai\/rag\/(?:documents(?:\/tags)?|rebuild(?:\/(?:async|jobs(?:\/[^/]+)?))?|preview|chunk|chunks(?:\/tags)?|tags(?:\/auto)?|tagging\/rules|wiki\/(?:pages|page))\/?$/i;
 const accessRoute = /^\/api\/ai\/access(?:\/.*)?$/i;
+const mcpServerRoute = /^\/api\/ai\/mcp\/?$/i;
+const mcpManageRoute = /^\/api\/ai\/mcp\/(?:servers(?:\/[^/]+\/(?:ping|reconnect))?|resources(?:\/read)?|prompts(?:\/get)?)\/?$/i;
+const triggerWebhookInvokeRoute = /^\/api\/ai\/triggers\/webhooks\/[^/]+\/?$/i;
+const triggerManageRoute = /^\/api\/ai\/triggers(?:\/(?:executions|cron(?:\/[^/]+(?:\/fire)?)?|webhooks(?:\/[^/]+)?))?\/?$/i;
 const signingWindowMs = 5 * 60 * 1000;
 const REQUEST_VERIFIED = Symbol('ApiSignGuardVerified');
+
+function extractMcpBearerToken(request: Request): string | undefined {
+  const auth = request.headers.authorization;
+  if (typeof auth === 'string') {
+    const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (match?.[1]?.trim()) {
+      return match[1].trim();
+    }
+  }
+  const headerToken = request.headers['x-mcp-token'];
+  if (typeof headerToken === 'string' && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  return undefined;
+}
+
+function matchMcpToken(
+  token: string,
+  tokens: Record<string, AgentRunAccess>,
+): AgentRunAccess | null {
+  const actualHash = createHash('sha256').update(token).digest();
+  for (const [configuredToken, access] of Object.entries(tokens)) {
+    if (!configuredToken || !access || typeof access !== 'object') continue;
+    const expectedHash = createHash('sha256').update(configuredToken).digest();
+    if (timingSafeEqual(actualHash, expectedHash)) {
+      return {
+        ...access,
+        scope: access.scope || 'mcp',
+      };
+    }
+  }
+  return null;
+}
 
 @Injectable()
 export class ApiSignGuard implements CanActivate {
@@ -43,7 +81,79 @@ export class ApiSignGuard implements CanActivate {
 
     const ragManagement = ragRoute.test(request.path);
     const accessManagement = accessRoute.test(request.path);
-    if (ragManagement || accessManagement || agentRoute.test(request.path)) {
+    const isMcpServer = mcpServerRoute.test(request.path);
+    const isMcpManage = mcpManageRoute.test(request.path);
+    const isWebhookInvoke = (request.method ?? '').toUpperCase() === 'POST' && triggerWebhookInvokeRoute.test(request.path);
+    const isTriggerManage = !isWebhookInvoke && triggerManageRoute.test(request.path);
+
+    if (isWebhookInvoke) {
+      const access = this.config.get<AgentAccessOptions>('ai.access');
+      if (request.headers['x-agent-key-id'] !== undefined || request.headers['x-agent-nonce'] !== undefined) {
+        return this.verifyAgentSignature(request, access?.keys).then(() => {
+          request[REQUEST_VERIFIED] = true;
+          return true;
+        });
+      }
+      if ((access?.authorize || access?.resolveIdentity) && request.headers.s_sign !== undefined) {
+        this.verifyLegacySignature(request);
+        return this.authorizeSession(request, access).then((ok) => {
+          if (ok) request[REQUEST_VERIFIED] = true;
+          return ok;
+        });
+      }
+      // 外部 Webhook 回调交由 TriggerService 按各 Webhook 独立 HMAC Secret 或显式 allowUnauthenticated 校验
+      request[REQUEST_VERIFIED] = true;
+      return true;
+    }
+
+    if (isMcpServer) {
+      const mcpServerConfig = loadMcpServerConfig(this.config);
+      const bearerToken = extractMcpBearerToken(request);
+      const hasMcpTokens = Object.keys(mcpServerConfig.tokens).length > 0;
+      if (bearerToken !== undefined) {
+        const matched = matchMcpToken(bearerToken, mcpServerConfig.tokens);
+        if (!matched) {
+          throw new UnauthorizedException('Invalid MCP token');
+        }
+        request.agentRunAccess = matched;
+        request[REQUEST_VERIFIED] = true;
+        return true;
+      }
+
+      const access = this.config.get<AgentAccessOptions>('ai.access');
+      if (request.headers['x-agent-key-id'] !== undefined || request.headers['x-agent-nonce'] !== undefined) {
+        return this.verifyAgentSignature(request, access?.keys).then(() => {
+          request[REQUEST_VERIFIED] = true;
+          return true;
+        });
+      }
+      if (access?.authorize || access?.resolveIdentity) {
+        this.verifyLegacySignature(request);
+        return this.authorizeSession(request, access).then((ok) => {
+          if (ok) request[REQUEST_VERIFIED] = true;
+          return ok;
+        });
+      }
+      if (mcpServerConfig.allowUnauthenticated && !hasMcpTokens) {
+        request[REQUEST_VERIFIED] = true;
+        return true;
+      }
+      const hasStaticKeys = Boolean(access?.keys && Object.keys(access.keys).length > 0);
+      if (hasMcpTokens || hasStaticKeys) {
+        throw new UnauthorizedException('MCP authentication credentials required');
+      }
+      if (this.accessControl) {
+        return this.accessControl.hasActiveDynamicKeys().then((hasDynamic) => {
+          if (hasDynamic) {
+            throw new UnauthorizedException('MCP authentication credentials required');
+          }
+          return this.verifyStandardApi(request);
+        });
+      }
+      return this.verifyStandardApi(request);
+    }
+
+    if (ragManagement || accessManagement || isMcpManage || isTriggerManage || agentRoute.test(request.path)) {
       const access = this.config.get<AgentAccessOptions>('ai.access');
       if (request.headers['x-agent-key-id'] !== undefined || request.headers['x-agent-nonce'] !== undefined) {
         return this.verifyAgentSignature(request, access?.keys).then(() => {
@@ -259,6 +369,7 @@ export class ApiSignGuard implements CanActivate {
       resolvedAccess = {
         scope: key.scope || keyId,
         keyId,
+        ...(key.userId ? { userId: key.userId } : {}),
         agents: key.agents,
         ...(key.skills ? { skills: key.skills } : {}),
         ...(key.ragRead === true ? { ragRead: true } : {}),

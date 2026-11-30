@@ -18,6 +18,7 @@ import {
   Citation,
   ExecutionResult,
   LlmMessage,
+  LlmUserContent,
   PendingApproval,
   RunContinuation,
   RunFailure,
@@ -34,7 +35,10 @@ import { resolveGuardrailConfig } from '../../guardrail/internal/load-guardrail-
 import { redactValue } from '../../guardrail/internal/pii-redactor';
 import { CheckpointService } from '../../memory/checkpoint.service';
 import { computeScopedCheckpointId, isScopedCheckpointKey } from '../../memory/internal/token-budget';
+import { LongTermMemoryService, type LongTermFactExtractor } from '../../memory/long-term-memory.service';
 import { ThreadService, type MemorySummarizer } from '../../memory/thread.service';
+import type { OtelTraceContext } from '../../observability/observability.interface';
+import { TelemetryService } from '../../observability/telemetry.service';
 import { collectCitations } from '../../rag/citations';
 import { resolveRagOptions } from '../../rag/internal/load-rag-config';
 import { normalizeRagFilters } from '../../rag/internal/metadata-filter';
@@ -50,6 +54,11 @@ import {
 } from '../../trace/token-usage';
 import { TraceService } from '../../trace/trace.service';
 import { resolveMaxIterations, resolveToolConcurrency } from '../internal/load-runtime-config';
+import {
+  mapTextParts,
+  normalizeAgentInput,
+  summarizeContentForCheckpoint,
+} from '../internal/multimodal';
 import { buildStructuredOutputInstruction } from '../internal/structured-output';
 import { LangChainPlannerService } from '../langchain/langchain-planner.service';
 import { AdaptedStructuredTool, SkillToolAdapter } from '../langchain/skill-tool.adapter';
@@ -154,6 +163,8 @@ export class LangGraphOrchestratorService {
     private readonly guardrail: GuardrailService,
     private readonly config: ConfigService,
     @Optional() private readonly quotaService?: QuotaService,
+    @Optional() private readonly telemetry?: TelemetryService,
+    @Optional() private readonly longTermMemory?: LongTermMemoryService,
   ) {
     this.adapter = new SkillToolAdapter(this.skills, this.tools);
   }
@@ -572,12 +583,31 @@ export class LangGraphOrchestratorService {
     signal?: AbortSignal,
     accessRagFilter?: RagFilter,
     quotaAccess?: { keyId?: string; userId?: string; accessQuota?: QuotaLimits },
+    parentOtel?: { context?: OtelTraceContext; parentSpanId?: string },
   ): Promise<RunResult> {
     const { input, threadId } = run;
     const agentName = agent.name;
-    const threadEnabled = !run.parentRunId && this.threadService.isThreadEnabled();
-    const guardrailRejection = await this.handleGuardrail(run, emit);
+    const isDelegated = Boolean(run.parentRunId);
+    const threadEnabled = !isDelegated && this.threadService.isThreadEnabled();
+    const otelContext = this.telemetry?.startRunContext({
+      runId: run.runId,
+      agent: agentName,
+      threadId,
+      scope: run.scope,
+      parentContext: parentOtel?.context,
+      parentSpanId: parentOtel?.parentSpanId,
+      delegationDepth: run.delegationDepth,
+    });
+
+    const normalizedInput = await normalizeAgentInput(input);
+    const guardrailRejection = await this.handleGuardrail(run, emit, normalizedInput.plainText, otelContext);
     if (guardrailRejection) {
+      this.telemetry?.finishRunContext(otelContext, {
+        status: 'succeeded',
+        inputPreview: normalizedInput.plainText,
+        outputPreview: guardrailRejection.output,
+        delegationDepth: run.delegationDepth,
+      });
       if (typeof this.trace.updateRun === 'function') {
         const done = await this.trace.updateRun(run.runId, (record) => {
           record.status = 'succeeded';
@@ -592,13 +622,43 @@ export class LangGraphOrchestratorService {
 
     const checkpointId = this.computeCheckpointId(run.scope, threadId);
     const { checkpoint, contextMessages } = await this.loadHistoricalContext(threadEnabled, checkpointId);
-    let userInputText = this.normalizeInputText(input);
+
+    let userMessageContent: LlmUserContent = normalizedInput.content;
+    let userPlainText = normalizedInput.plainText;
+    let userCheckpointText = normalizedInput.checkpointText;
     if (typeof this.guardrail?.inspectInput === 'function') {
-      const inspectedInput = this.guardrail.inspectInput(userInputText);
-      if (inspectedInput.safe && inspectedInput.redacted) {
-        userInputText = inspectedInput.value;
+      if (typeof userMessageContent === 'string') {
+        const inspectedInput = this.guardrail.inspectInput(userMessageContent);
+        if (inspectedInput.safe && inspectedInput.redacted) {
+          userMessageContent = inspectedInput.value;
+          userPlainText = inspectedInput.value;
+          userCheckpointText = inspectedInput.value;
+        }
+      } else {
+        userMessageContent = mapTextParts(userMessageContent, (text) => {
+          const inspected = this.guardrail.inspectInput(text);
+          return inspected.safe && inspected.redacted ? inspected.value : text;
+        });
+        const inspectedPlain = this.guardrail.inspectInput(userPlainText);
+        if (inspectedPlain.safe && inspectedPlain.redacted) {
+          userPlainText = inspectedPlain.value;
+        }
+        userCheckpointText = summarizeContentForCheckpoint(userMessageContent);
       }
     }
+
+    const memoryMessages: LlmMessage[] = [];
+    const effectiveUserId = quotaAccess?.userId;
+    if (!isDelegated && effectiveUserId && this.longTermMemory?.shouldInjectInSystemPrompt()) {
+      const relevantFacts = await this.longTermMemory
+        .retrieveRelevantFacts(run.scope, effectiveUserId, userPlainText)
+        .catch(() => []);
+      const memorySystemMsg = this.longTermMemory.buildMemorySystemMessage(relevantFacts);
+      if (memorySystemMsg) {
+        memoryMessages.push(memorySystemMsg);
+      }
+    }
+
     const retrieveTool = resolveRagOptions(this.config).tool.name || 'retrieve';
     const citationInstructions = '使用知识库片段作为依据时，在对应的正文陈述后原样插入该片段的 citation 标记。只引用本轮检索且用于回答的证据。';
     const promptParts: string[] = [];
@@ -606,7 +666,11 @@ export class LangGraphOrchestratorService {
     if (agent.tools.includes(retrieveTool)) promptParts.push(citationInstructions);
     if (agent.outputSchema) promptParts.push(buildStructuredOutputInstruction(agent.outputSchema));
     const prompt = promptParts.length ? promptParts.join('\n\n') : undefined;
-    const messages = this.buildInitialMessages(prompt, contextMessages, userInputText);
+    const messages = this.buildInitialMessages(
+      prompt,
+      [...memoryMessages, ...contextMessages],
+      userMessageContent,
+    );
     const maxIterations = resolveMaxIterations(this.config);
 
     return this.runGraphLifecycle({
@@ -626,10 +690,12 @@ export class LangGraphOrchestratorService {
       checkpointId,
       checkpoint,
       checkpointUpdatedAt: checkpoint?.updatedAt ?? 0,
-      userInputText,
+      userInputText: userCheckpointText,
+      userPlainText,
       retrieveTool,
       accessRagFilter,
       quotaAccess,
+      otelContext,
       emit,
       signal,
     });
@@ -647,6 +713,15 @@ export class LangGraphOrchestratorService {
       ? { ...continuation.budget }
       : undefined;
     const ancestry = continuation.ancestry?.length ? [...continuation.ancestry] : [agent.name];
+
+    const otelContext = this.telemetry?.startRunContext({
+      runId: run.runId,
+      agent: agent.name,
+      threadId: run.threadId,
+      scope: run.scope,
+      delegationDepth: run.delegationDepth,
+    });
+    const resumedInputText = continuation.userInputText ?? this.normalizeInputText(run.input);
 
     return this.runGraphLifecycle({
       agent,
@@ -674,9 +749,11 @@ export class LangGraphOrchestratorService {
       checkpointId: continuation.checkpointId ?? this.computeCheckpointId(run.scope, run.threadId),
       checkpoint: null,
       checkpointUpdatedAt: continuation.checkpointUpdatedAt ?? 0,
-      userInputText: continuation.userInputText ?? this.normalizeInputText(run.input),
+      userInputText: resumedInputText,
+      userPlainText: resumedInputText,
       retrieveTool,
       accessRagFilter: continuation.ragFilter,
+      otelContext,
       emit: undefined,
       signal,
     });
@@ -695,20 +772,23 @@ export class LangGraphOrchestratorService {
     checkpoint: ThreadCheckpoint | null;
     checkpointUpdatedAt: number;
     userInputText: string;
+    userPlainText: string;
     retrieveTool: string;
     accessRagFilter?: RagFilter;
     quotaAccess?: { keyId?: string; userId?: string; accessQuota?: QuotaLimits };
+    otelContext?: OtelTraceContext;
     emit?: (event: RuntimeEvent) => void | Promise<void>;
     signal?: AbortSignal;
   }): Promise<RunResult> {
     const {
       agent, run, steps, initialState, startFromExecute, budget, ancestry,
-      threadEnabled, checkpointId, checkpoint, checkpointUpdatedAt, userInputText,
-      retrieveTool, accessRagFilter, quotaAccess, emit, signal,
+      threadEnabled, checkpointId, checkpoint, checkpointUpdatedAt, userInputText, userPlainText,
+      retrieveTool, accessRagFilter, quotaAccess, otelContext, emit, signal,
     } = params;
     const agentName = agent.name;
     const isDelegated = Boolean(run.parentRunId);
     const effectiveRagFilters = normalizeRagFilters([accessRagFilter, agent.ragFilter]);
+    const delegateSpanMeta = new Map<string, { spanId: string; startTimeMs: number }>();
 
     const structuredTools = this.adapter.adaptForAgent(
       agent.skills.filter(name => name !== DELEGATE_TOOL),
@@ -728,7 +808,7 @@ export class LangGraphOrchestratorService {
           required: ['agent', 'input'],
           additionalProperties: false,
         },
-        args => this.delegate(agent, run, budget, ancestry, args, signal, accessRagFilter),
+        args => this.delegate(agent, run, budget, ancestry, args, signal, accessRagFilter, otelContext, delegateSpanMeta),
       ));
     }
 
@@ -787,7 +867,7 @@ export class LangGraphOrchestratorService {
       } : undefined,
       executeCall: (call, options) => {
         if (call.name === DELEGATE_TOOL) {
-          return this.delegate(agent, run, budget, ancestry, call.args, signal, accessRagFilter);
+          return this.delegate(agent, run, budget, ancestry, call.args, signal, accessRagFilter, otelContext, delegateSpanMeta);
         }
         const idempotencyKey = `${run.runId}:${call.id}`;
         return this.executor.execute(
@@ -840,20 +920,42 @@ export class LangGraphOrchestratorService {
           const citations = collectCitations(step.output, steps, retrieveTool);
           if (citations.length) step = { ...step, citations };
         }
-        await this.recordStep(run.runId, steps, step, emit);
+        const delegateMeta = step.name === DELEGATE_TOOL && step.childRunId
+          ? delegateSpanMeta.get(step.childRunId)
+          : undefined;
+        await this.recordStep(run.runId, steps, step, emit, {
+          otelContext,
+          retrieveToolName: retrieveTool,
+          spanId: delegateMeta?.spanId,
+          startTimeMs: delegateMeta?.startTimeMs,
+        });
       },
     });
 
     const maxIterations = Number(initialState.maxIterations ?? resolveMaxIterations(this.config));
-    const finalState = await graph.invoke(
-      {
-        ...initialState,
-        tools: structuredTools,
-      },
-      {
-        recursionLimit: Math.max(100, (maxIterations + 1) * 10),
-      },
-    );
+    let finalState: Awaited<ReturnType<typeof graph.invoke>>;
+    try {
+      finalState = await graph.invoke(
+        {
+          ...initialState,
+          tools: structuredTools,
+        },
+        {
+          recursionLimit: Math.max(100, (maxIterations + 1) * 10),
+        },
+      );
+    } catch (error) {
+      this.telemetry?.finishRunContext(otelContext, {
+        status: isAbortError(error, signal) ? 'cancelled' : 'failed',
+        usage: summarizeTokenUsage(steps),
+        modelDurationMs: summarizeModelDuration(steps),
+        errorCode: isAbortError(error, signal) ? 'RUN_CANCELLED' : 'MODEL_FAILED',
+        errorMessage: error instanceof Error ? error.message : String(error),
+        inputPreview: userPlainText,
+        delegationDepth: run.delegationDepth,
+      });
+      throw error;
+    }
 
     if (finalState.pendingApproval) {
       const pending = finalState.pendingApproval;
@@ -896,6 +998,13 @@ export class LangGraphOrchestratorService {
       });
       await emit?.({ type: 'status', status: 'waiting_approval', approval });
       this.notifySubscribers(run.runId, { event: 'status', data: { status: 'waiting_approval', approval } });
+      this.telemetry?.finishRunContext(otelContext, {
+        status: 'waiting_approval',
+        usage,
+        modelDurationMs,
+        inputPreview: userPlainText,
+        delegationDepth: run.delegationDepth,
+      });
 
       return {
         runId: run.runId,
@@ -939,13 +1048,13 @@ export class LangGraphOrchestratorService {
         output: finalOutput,
         timestamp: new Date().toISOString(),
       };
-      await this.recordStep(run.runId, steps, guardStep, emit);
+      await this.recordStep(run.runId, steps, guardStep, emit, { otelContext, retrieveToolName: retrieveTool });
     } else {
       citations = lastStep?.type === 'final' && !outputRedactedByGuardrail
         ? lastStep.citations ?? []
         : collectCitations(finalOutput, steps, retrieveTool);
       if (lastStep?.type !== 'final') {
-        await this.recordFinalStep(run.runId, steps, finalState.iteration, finalOutput, citations, emit);
+        await this.recordFinalStep(run.runId, steps, finalState.iteration, finalOutput, citations, emit, otelContext, retrieveTool);
       } else if (outputRedactedByGuardrail) {
         lastStep.output = finalOutput;
         lastStep.redacted = true;
@@ -1013,6 +1122,31 @@ export class LangGraphOrchestratorService {
       ).catch(() => undefined);
     }
 
+    if (!isDelegated && !outputBlockedByGuardrail && quotaAccess?.userId && this.longTermMemory?.isEnabled()) {
+      const extractor: LongTermFactExtractor | undefined = typeof this.planner?.chat === 'function'
+        ? async (extractMessages, opts) => (await this.planner.chat(extractMessages, { model: opts.model })).output
+        : undefined;
+      await this.longTermMemory.scheduleExtraction({
+        scope: run.scope,
+        userId: quotaAccess.userId,
+        userText: userPlainText,
+        assistantOutput: finalOutput,
+        threadId: run.threadId,
+        runId: run.runId,
+        extractor,
+      });
+    }
+
+    this.telemetry?.finishRunContext(otelContext, {
+      status: 'succeeded',
+      usage,
+      cost,
+      modelDurationMs,
+      inputPreview: userPlainText,
+      outputPreview: finalOutput,
+      delegationDepth: run.delegationDepth,
+    });
+
     this.notifySubscribers(run.runId, { event: 'status', data: { status: 'succeeded' } });
     this.notifySubscribers(run.runId, { event: 'done', data: { success: true, data: toPublicRunDetail(saved) } });
 
@@ -1043,6 +1177,8 @@ export class LangGraphOrchestratorService {
     args: unknown,
     signal?: AbortSignal,
     accessRagFilter?: RagFilter,
+    parentOtelContext?: OtelTraceContext,
+    delegateSpanMeta?: Map<string, { spanId: string; startTimeMs: number }>,
   ): Promise<ExecutionResult> {
     const failure = (code: string, message: string, childRunId?: string): ExecutionResult => ({
       type: 'tool',
@@ -1082,8 +1218,22 @@ export class LangGraphOrchestratorService {
       status: 'running',
       workerId: this.workerId,
     });
+    const delegateSpanId = parentOtelContext ? this.telemetry?.allocateSpanId() : undefined;
+    if (delegateSpanId && delegateSpanMeta) {
+      delegateSpanMeta.set(childRun.runId, { spanId: delegateSpanId, startTimeMs: Date.now() });
+    }
     try {
-      const result = await this.executeRun(child, childRun, budget, [...ancestry, child.name], undefined, signal, accessRagFilter);
+      const result = await this.executeRun(
+        child,
+        childRun,
+        budget,
+        [...ancestry, child.name],
+        undefined,
+        signal,
+        accessRagFilter,
+        undefined,
+        parentOtelContext ? { context: parentOtelContext, parentSpanId: delegateSpanId } : undefined,
+      );
       const lastStep = result.steps.at(-1);
       if (lastStep?.error || lastStep?.type === 'guardrail') {
         return failure(
@@ -1203,11 +1353,15 @@ export class LangGraphOrchestratorService {
   private async handleGuardrail(
     run: TraceRun,
     emit?: (event: RuntimeEvent) => void | Promise<void>,
+    plainTextOverride?: string,
+    otelContext?: OtelTraceContext,
   ): Promise<RunResult | null> {
     const { input, threadId } = run;
-    const checkText = typeof input === 'string'
-      ? input
-      : (typeof input === 'object' && input !== null ? JSON.stringify(input) : String(input ?? ''));
+    const checkText = plainTextOverride !== undefined
+      ? plainTextOverride
+      : (typeof input === 'string'
+        ? input
+        : (typeof input === 'object' && input !== null ? JSON.stringify(input) : String(input ?? '')));
     const guardrailCheck = this.guardrail.check(checkText);
 
     if (guardrailCheck.safe) {
@@ -1222,7 +1376,7 @@ export class LangGraphOrchestratorService {
       output: rejectionOutput,
       timestamp: new Date().toISOString(),
     };
-    await this.recordStep(run.runId, steps, guardStep, emit);
+    await this.recordStep(run.runId, steps, guardStep, emit, { otelContext });
     await this.emitOutput(rejectionOutput, emit);
     return { runId: run.runId, output: rejectionOutput, steps, threadId };
   }
@@ -1250,7 +1404,7 @@ export class LangGraphOrchestratorService {
   private buildInitialMessages(
     agentPrompt?: string,
     contextMessages: LlmMessage[] = [],
-    userInputText: string = '',
+    userInputContent: LlmUserContent = '',
   ): LlmMessage[] {
     const messages: LlmMessage[] = [];
     if (agentPrompt) {
@@ -1259,7 +1413,7 @@ export class LangGraphOrchestratorService {
     messages.push(...contextMessages);
     messages.push({
       role: 'user',
-      content: userInputText,
+      content: userInputContent,
     });
     return messages;
   }
@@ -1271,6 +1425,8 @@ export class LangGraphOrchestratorService {
     output: string,
     citations: Citation[],
     emit?: (event: RuntimeEvent) => void | Promise<void>,
+    otelContext?: OtelTraceContext,
+    retrieveToolName?: string,
   ): Promise<void> {
     const finalStep: GraphStep = {
       type: 'final',
@@ -1280,7 +1436,7 @@ export class LangGraphOrchestratorService {
       ...(citations.length ? { citations } : {}),
       timestamp: new Date().toISOString(),
     };
-    await this.recordStep(runId, steps, finalStep, emit);
+    await this.recordStep(runId, steps, finalStep, emit, { otelContext, retrieveToolName });
   }
 
   private async persistCheckpointSafely(
@@ -1345,9 +1501,20 @@ export class LangGraphOrchestratorService {
     steps: Step[],
     step: Step,
     emit?: (event: RuntimeEvent) => void | Promise<void>,
+    otel?: {
+      otelContext?: OtelTraceContext;
+      retrieveToolName?: string;
+      spanId?: string;
+      startTimeMs?: number;
+    },
   ): Promise<void> {
     steps.push(step);
     await this.trace.addStep(runId, step);
+    this.telemetry?.recordStepSpan(otel?.otelContext, step, {
+      retrieveToolName: otel?.retrieveToolName,
+      spanId: otel?.spanId,
+      startTimeMs: otel?.startTimeMs,
+    });
     const sequence = steps.length;
     await emit?.({ type: 'step', step, sequence });
     this.notifySubscribers(runId, { event: 'step', data: { sequence, step } });

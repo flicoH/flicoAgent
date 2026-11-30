@@ -168,6 +168,33 @@ export async function aiRequest({ method = 'GET', path, query, body, auth, signa
   return payload;
 }
 
+export async function aiTextRequest({ method = 'GET', path, query, auth, signal }) {
+  const upper = method.toUpperCase();
+  const url = buildUrl(path, query);
+  const headers = await buildAuthHeaders(upper, url, '', auth);
+
+  const response = await fetch(url, {
+    method: upper,
+    headers,
+    credentials: 'same-origin',
+    signal,
+  });
+
+  const text = await response.text();
+  if (!response.ok) {
+    let payload = null;
+    try {
+      payload = text ? JSON.parse(text) : null;
+    } catch (_) {
+      payload = { message: text };
+    }
+    const err = new Error((payload && (payload.message || payload.error)) || `请求失败 (HTTP ${response.status})`);
+    err.status = response.status;
+    throw err;
+  }
+  return text;
+}
+
 export async function aiStream({ method = 'POST', path, query, body, auth, signal, onEvent }) {
   const upper = method.toUpperCase();
   const url = buildUrl(path, query);
@@ -388,5 +415,61 @@ export const aiApi = {
   },
   previewAccess(body, auth) {
     return aiRequest({ method: 'POST', path: '/api/ai/access/preview', body, auth });
+  },
+  // E13: OpenTelemetry 可观测性与聚合统计
+  getObservabilityMetrics(auth) {
+    return aiRequest({ method: 'GET', path: '/api/ai/observability/metrics', auth });
+  },
+  getObservabilityPrometheus(auth) {
+    return aiTextRequest({ method: 'GET', path: '/api/ai/observability/prometheus', auth });
+  },
+  listObservabilitySpans(query, auth) {
+    return aiRequest({ method: 'GET', path: '/api/ai/observability/spans', query, auth });
+  },
+  flushObservability(auth) {
+    return aiRequest({ method: 'POST', path: '/api/ai/observability/flush', auth });
+  },
+  // E14: Cron 与 Webhook 自动化触发器
+  listTriggers(auth) {
+    return aiRequest({ method: 'GET', path: '/api/ai/triggers', auth });
+  },
+  saveCronTrigger(body, auth) {
+    return aiRequest({ method: 'POST', path: '/api/ai/triggers/cron', body, auth });
+  },
+  deleteCronTrigger(id, auth) {
+    return aiRequest({ method: 'DELETE', path: `/api/ai/triggers/cron/${encodeURIComponent(id)}`, auth });
+  },
+  fireCronTrigger(id, auth) {
+    return aiRequest({ method: 'POST', path: `/api/ai/triggers/cron/${encodeURIComponent(id)}/fire`, auth });
+  },
+  saveWebhookTrigger(body, auth) {
+    return aiRequest({ method: 'POST', path: '/api/ai/triggers/webhooks', body, auth });
+  },
+  deleteWebhookTrigger(id, auth) {
+    return aiRequest({ method: 'DELETE', path: `/api/ai/triggers/webhooks/${encodeURIComponent(id)}`, auth });
+  },
+  listTriggerExecutions(query, auth) {
+    return aiRequest({ method: 'GET', path: '/api/ai/triggers/executions', query, auth });
+  },
+  // E15: 跨会话长期记忆（User Profile）
+  getMemoryProfile(userId, auth) {
+    return aiRequest({ method: 'GET', path: '/api/ai/memory/profile', query: userId ? { userId } : undefined, auth });
+  },
+  upsertMemoryFact(body, auth) {
+    return aiRequest({ method: 'POST', path: '/api/ai/memory/profile/facts', body, auth });
+  },
+  deleteMemoryFact(factId, userId, auth) {
+    return aiRequest({
+      method: 'DELETE',
+      path: `/api/ai/memory/profile/facts/${encodeURIComponent(factId)}`,
+      query: userId ? { userId } : undefined,
+      auth,
+    });
+  },
+  clearMemoryProfile(userId, auth) {
+    return aiRequest({ method: 'DELETE', path: '/api/ai/memory/profile', query: userId ? { userId } : undefined, auth });
+  },
+  listMemoryProfiles(query, auth) {
+    return aiRequest({ method: 'GET', path: '/api/ai/memory/profiles', query, auth });
   },
 };
