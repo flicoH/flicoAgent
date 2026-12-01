@@ -44,7 +44,7 @@ export interface LongTermMemoryStore {
   list?(query?: { scope?: string; offset?: number; limit?: number }): Promise<UserProfileRecord[]>;
 }
 
-export type LongTermMemoryStoreDriver = 'file' | 'memory' | 'mysql' | 'redis';
+export type LongTermMemoryStoreDriver = 'file' | 'memory' | 'mysql' | 'postgres' | 'pgsql' | 'postgresql' | 'redis';
 
 export interface LongTermMemoryStoreOptions {
   driver?: LongTermMemoryStoreDriver;
@@ -53,6 +53,8 @@ export interface LongTermMemoryStoreOptions {
   prefix?: string;
   ttlMs?: number;
   client?: RedisLikeClient;
+  /** 可选独立 Knex 连接（未提供时复用全局 DatabaseProvider.knex） */
+  connection?: unknown;
   use?: LongTermMemoryStore | ((config: ConfigService) => LongTermMemoryStore | Promise<LongTermMemoryStore>);
 }
 

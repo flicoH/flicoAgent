@@ -3,7 +3,11 @@ import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/pro
 import { join, resolve } from 'node:path';
 import type Knex from 'knex';
 import type { ConfigService } from '../../config/config.service';
-import { requireMysqlConnection } from '../store/internal/load-store-config';
+import {
+  isPostgresDriver,
+  requireMysqlConnection,
+  requirePostgresConnection,
+} from '../store/internal/load-store-config';
 import type { RedisLikeClient } from '../store/reference/redis-store';
 import type {
   LongTermMemoryOptions,
@@ -196,6 +200,72 @@ export class MysqlLongTermMemoryStore implements LongTermMemoryStore {
   }
 }
 
+/**
+ * PostgreSQL 跨会话长期记忆存储 (PostgresLongTermMemoryStore)
+ * 使用 JSONB + ON CONFLICT (namespace, profile_key) DO UPDATE 实现原子更新。
+ */
+export class PostgresLongTermMemoryStore implements LongTermMemoryStore {
+  private readonly tableName = 'flico_ai_user_memory_profiles';
+
+  constructor(
+    private readonly db: Knex,
+    private readonly namespace = 'default',
+  ) {}
+
+  async load(key: string): Promise<UserProfileRecord | null> {
+    const row = await this.db(this.tableName)
+      .where({ namespace: this.namespace, profile_key: key })
+      .first();
+    if (!row) return null;
+    const payload = typeof row.payload_json === 'string'
+      ? JSON.parse(row.payload_json)
+      : row.payload_json;
+    return payload as UserProfileRecord;
+  }
+
+  async save(record: UserProfileRecord): Promise<void> {
+    const payloadJson = JSON.stringify(record);
+    await this.db.raw(
+      `INSERT INTO ?? (namespace, profile_key, scope, user_id, payload_json, updated_at)
+       VALUES (?, ?, ?, ?, ?::jsonb, ?)
+       ON CONFLICT (namespace, profile_key) DO UPDATE SET
+         scope = EXCLUDED.scope,
+         user_id = EXCLUDED.user_id,
+         payload_json = EXCLUDED.payload_json,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        this.tableName,
+        this.namespace,
+        record.key,
+        record.scope ?? '',
+        record.userId,
+        payloadJson,
+        record.updatedAt,
+      ],
+    );
+  }
+
+  async delete(key: string): Promise<void> {
+    await this.db(this.tableName)
+      .where({ namespace: this.namespace, profile_key: key })
+      .del();
+  }
+
+  async list(query: { scope?: string; offset?: number; limit?: number } = {}): Promise<UserProfileRecord[]> {
+    let builder = this.db(this.tableName).where({ namespace: this.namespace });
+    if (query.scope !== undefined) {
+      builder = builder.andWhere({ scope: query.scope });
+    }
+    const rows = await builder
+      .orderBy('updated_at', 'desc')
+      .offset(query.offset ?? 0)
+      .limit(query.limit ?? 50);
+    return rows.map((row: { payload_json: string | UserProfileRecord }) => (
+      typeof row.payload_json === 'string' ? JSON.parse(row.payload_json) : row.payload_json
+    ));
+  }
+}
+
 export class RedisLongTermMemoryStore implements LongTermMemoryStore {
   private readonly prefix: string;
   private readonly namespace: string;
@@ -281,6 +351,7 @@ export function resolveLongTermMemoryStoreDriverName(config?: Pick<ConfigService
   const raw = readLongTermRawOptions(config)?.store;
   if (typeof raw === 'string') return 'file';
   if (raw?.use) return 'custom';
+  if (isPostgresDriver(raw?.driver)) return 'postgres';
   return raw?.driver ?? 'file';
 }
 
@@ -311,9 +382,16 @@ export async function resolveLongTermMemoryStore(
     return new FileLongTermMemoryStore(dir);
   }
   const namespace = settings?.namespace ?? 'default';
+  const dbConn = (settings?.connection as Knex | undefined) ?? connection;
   if (driver === 'mysql') {
     return new MysqlLongTermMemoryStore(
-      requireMysqlConnection(connection, 'ai.memory.longTerm.store'),
+      requireMysqlConnection(dbConn, 'ai.memory.longTerm.store'),
+      namespace,
+    );
+  }
+  if (isPostgresDriver(driver)) {
+    return new PostgresLongTermMemoryStore(
+      requirePostgresConnection(dbConn, 'ai.memory.longTerm.store'),
       namespace,
     );
   }

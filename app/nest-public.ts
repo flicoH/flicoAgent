@@ -189,6 +189,7 @@ export { AccessControlService } from './ai/access/access-control.service';
 export { AccessModule } from './ai/access/access.module';
 export { MysqlTraceStore } from './ai/store/reference/mysql-trace.store';
 export { MysqlMemoryStore } from './ai/store/reference/mysql-memory.store';
+export { PostgresMemoryStore, computePgAdvisoryLockKeys } from './ai/store/reference/postgres-memory.store';
 export { RedisTraceStore, RedisMemoryStore } from './ai/store/reference/redis-store';
 export {
   CapabilityApprovalRequired,
@@ -374,6 +375,7 @@ export {
   FileLongTermMemoryStore,
   InMemoryLongTermMemoryStore,
   MysqlLongTermMemoryStore,
+  PostgresLongTermMemoryStore,
   RedisLongTermMemoryStore,
   computeUserProfileKey,
   resolveLongTermMemoryStore,

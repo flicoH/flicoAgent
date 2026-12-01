@@ -198,7 +198,7 @@ Legacy HTTP threads and Traces lack authorization ownership and must be migrated
 
 - Agent streams emit `start`, `step`, and `delta`, ending with `done` on success. On `delta_reset`, clear temporary answer text while keeping steps. Chat streams emit `delta` and `done` (plus `delta_reset` when falling back mid-stream). Failures after stream start are returned as `error` events, and heartbeats are sent while idle.
 - Skill and Tool `inputSchema` definitions are validated before execution. `ai.tools.serviceInvoke` maps service names to arrays of exposed method names, e.g., `{ ProjectService: ['getProjectDetail'] }`.
-- `ai.store.trace.use`, `ai.store.memory.use`, and `ai.store.vector.use` accept store instances or factories taking `ConfigService`. Multi-instance session stores can implement `MemoryStore.runTurn` to coordinate turns with a shared lock. Default file stores target single-instance deployments.
+- `ai.store.trace` supports `file` (default), `mysql`, `redis`, or `use` factories; `ai.store.memory` supports `file` (default), `mysql`, `postgres`/`pgsql`, `redis`, or `use` factories (with optional standalone `connection` for MySQL/PostgreSQL); `ai.store.vector` supports `file`, `mysql`, `qdrant`, or `use` factories. Multi-instance session stores coordinate concurrent turns via `MemoryStore.runTurn` locks (MySQL `GET_LOCK`, PostgreSQL `pg_try_advisory_xact_lock`, Redis lock). Default file stores target single-instance deployments.
 - The knowledge base supports document listing, index deletion, rebuilds, retrieval preview, Wiki topic page reading, and chunk location. Sources can come from a file directory or MySQL, and vector indexes support file, MySQL, and Qdrant backends. Retrieval supports raw `rag`, LLM `wiki`, and `hybrid` modes (`ai.rag.mode`). See [RAG Knowledge Base](docs/agent-operations.en.md#rag-knowledge-base) for connection config and citation lookup.
 
 ## npm Scripts
@@ -270,7 +270,7 @@ Declare `outputSchema` (JSON Schema) and optional `maxOutputRetries` (default `2
 ### Token-Budget Memory, Summarization & Thread Management APIs
 
 - **Token Budget & Incremental Summarization**: Configure `maxContextTokens` and `summarization: { enabled: true }` under `ai.store.memory` (or `ai.memory`) to trim historical turns by multilingual token budget and incrementally summarize older turns into persistent `summary` state (automatically injected as context on subsequent turns, with graceful fallback on summarizer failure).
-- **Scoped Thread Management APIs**: Exposes `GET /api/ai/threads`, `GET /api/ai/threads/:threadId`, `PATCH /api/ai/threads/:threadId`, `POST /api/ai/threads/:threadId/clear`, and `DELETE /api/ai/threads/:threadId` with strict `scope` and `access.agents` isolation across File, MySQL, and Redis `MemoryStore` drivers.
+- **Scoped Thread Management APIs**: Exposes `GET /api/ai/threads`, `GET /api/ai/threads/:threadId`, `PATCH /api/ai/threads/:threadId`, `POST /api/ai/threads/:threadId/clear`, and `DELETE /api/ai/threads/:threadId` with strict `scope` and `access.agents` isolation across File, MySQL, PostgreSQL (`postgres`/`pgsql`, DDL in [docs/ai-store-postgres.sql](docs/ai-store-postgres.sql)), and Redis `MemoryStore` drivers.
 
 ### Structure-Aware RAG Chunking, Reranker & Metadata ACL Filtering
 
@@ -357,8 +357,40 @@ Configuring `delegates` on an Agent allows calling listed child Agents through t
 ### Multimodal Inputs & Cross-Session Long-Term Memory (User Profile)
 
 - **Multimodal Content & Attachment Parsing**: `POST /api/ai/chat`, `/api/ai/chat/stream`, and `/api/ai/agent/run*` accept `LlmContentPart[]` (`text`, `image_url`, `file`) and `{ text?, content?, attachments? }` payloads in addition to plain text. Validates URL schemes (blocking `javascript:`/`file:`), automatically parses Base64 attachments (PDF/DOCX/XLSX/CSV/HTML/MD/TXT) via the built-in document parser, runs input guardrails and PII redaction across text and parsed attachment text while preserving images, and stores compact attachment summaries in conversation checkpoints.
-- **Cross-Session User Profile Memory**: Enabling `ai.memory.longTerm.enabled: true` persists durable user preferences, constraints, profile attributes, and goals isolated strictly by `scope + userId` across `file`, `memory`, `mysql` (DDL in [docs/ai-store-mysql.sql](docs/ai-store-mysql.sql)), and `redis` drivers. Retrieves top-K relevant facts into the system prompt before execution and performs asynchronous post-run extraction (`hybrid` LLM + heuristic fallback) with deduplication and PII redaction.
+- **Cross-Session User Profile Memory**: Enabling `ai.memory.longTerm.enabled: true` persists durable user preferences, constraints, profile attributes, and goals isolated strictly by `scope + userId` across `file`, `memory`, `mysql` (DDL in [docs/ai-store-mysql.sql](docs/ai-store-mysql.sql)), `postgres`/`pgsql` (DDL in [docs/ai-store-postgres.sql](docs/ai-store-postgres.sql)), and `redis` drivers. Retrieves top-K relevant facts into the system prompt before execution and performs asynchronous post-run extraction (`hybrid` LLM + heuristic fallback) with deduplication and PII redaction.
 - **User Profile APIs**: Exposes `GET /api/ai/memory/profile`, `POST /api/ai/memory/profile/facts`, `DELETE /api/ai/memory/profile/facts/:factId`, `DELETE /api/ai/memory/profile`, and admin `GET /api/ai/memory/profiles`.
+- **Short-Term & Long-Term Memory Storage Configuration** (`config/config.*.js`; each layer can choose its own driver, and MySQL/PostgreSQL accept an optional standalone `connection` Knex instance):
+  ```js
+  module.exports = {
+    // For PostgreSQL, install `pg` in your business app and run docs/ai-store-postgres.sql (or docs/ai-store-mysql.sql for MySQL)
+    db: { client: 'pg', connection: process.env.PG_URL },
+    ai: {
+      store: {
+        // Short-term thread memory: 'file' (default data/memory) | 'mysql' | 'postgres' | 'pgsql' | 'redis', or custom `use`
+        memory: {
+          driver: 'pgsql',
+          namespace: 'my_app',
+          lockTimeoutSeconds: 10,
+          // connection: pgKnex, // Optional standalone PG connection when global `db` uses MySQL
+          maxTurns: 20,
+          maxContextTokens: 8000,
+          summarization: { enabled: true, triggerTokens: 6000, keepRecentMessages: 6 },
+        },
+      },
+      memory: {
+        // Cross-session long-term memory (disabled by default; requires caller `userId`)
+        longTerm: {
+          enabled: true,
+          mode: 'hybrid', // 'hybrid' | 'llm' | 'heuristic'
+          topK: 5,
+          maxFactsPerUser: 50,
+          // 'file' (default data/user-memory) | 'memory' | 'mysql' | 'postgres' | 'pgsql' | 'redis', or custom `use`
+          store: { driver: 'pgsql', namespace: 'my_app' },
+        },
+      },
+    },
+  };
+  ```
 
 ### Offline Evaluation
 

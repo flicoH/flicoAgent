@@ -90,7 +90,7 @@ export interface EmbeddingOptions extends EmbeddingModelOptions {
 
 export type VectorStoreDriver = 'file' | 'mysql' | 'qdrant';
 export type TraceStoreDriver = 'file' | 'mysql' | 'redis';
-export type MemoryStoreDriver = 'file' | 'mysql' | 'redis';
+export type MemoryStoreDriver = 'file' | 'mysql' | 'postgres' | 'pgsql' | 'postgresql' | 'redis';
 
 export interface TraceStoreOptions {
   driver?: TraceStoreDriver;
@@ -136,6 +136,8 @@ export interface MemoryStoreOptions {
   lockTimeoutMs?: number;
   lockTimeoutSeconds?: number;
   client?: RedisLikeClient;
+  /** 可选独立 Knex 数据库连接（用于 MySQL/PostgreSQL 与业务主库分离场景） */
+  connection?: unknown;
   maxTurns?: number;
   /** 历史上下文最大估算 Token 预算（正整数，配置后自动按预算裁剪近期消息） */
   maxContextTokens?: number;

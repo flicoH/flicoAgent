@@ -198,7 +198,7 @@ LLM/Embedding 密钥仅在实际调用相应能力时必需。Embedding provider
 
 - Agent 流发送 `start`、`step`、`delta`，成功时以 `done` 收尾。收到 `delta_reset` 时清空当前回答的临时文本，继续保留步骤。Chat 流发送 `delta` 与 `done`（主备切备中途失败时同样发送 `delta_reset`）。响应开始后的失败以 `error` 事件返回，连接空闲时会发送心跳。
 - Skill 与 Tool 的 `inputSchema` 在执行前校验。`ai.tools.serviceInvoke` 以服务名为键，以开放的方法名数组为值。例如 `{ ProjectService: ['getProjectDetail'] }`。
-- `ai.store.trace`、`ai.store.memory` 支持 `file`（默认）、`mysql`、`redis` 驱动或 `use` 工厂，`ai.store.vector` 支持 `file`、`mysql`、`qdrant` 或 `use` 工厂；`ai.access.nonceStore` 支持 `memory`（默认）、`mysql`、`redis` 跨实例防重放。详细接入见 [多实例生产存储与分布式防重放](docs/agent-operations.md#多实例生产存储与分布式防重放)。
+- `ai.store.trace` 支持 `file`（默认）、`mysql`、`redis` 或 `use` 工厂，`ai.store.memory` 支持 `file`（默认）、`mysql`、`postgres`/`pgsql`、`redis` 或 `use` 工厂（MySQL/PG 还支持传独立 `connection` 与业务主库分离），`ai.store.vector` 支持 `file`、`mysql`、`qdrant` 或 `use` 工厂；`ai.access.nonceStore` 支持 `memory`（默认）、`mysql`、`redis` 跨实例防重放。详细接入见 [多实例生产存储与分布式防重放](docs/agent-operations.md#多实例生产存储与分布式防重放)。
 - 知识库提供文档列表、删除索引、重建、检索预览、Wiki 主题页读取和切片定位。原文可来自文件目录或 MySQL，向量索引支持文件、MySQL 和 Qdrant。检索支持原文 RAG、LLM Wiki 和混合模式（`ai.rag.mode`）。连接配置和引用定位见 [RAG 知识库](docs/agent-operations.md#rag-知识库)。
 
 ## npm 脚本
@@ -271,7 +271,7 @@ export default {
 ### 记忆预算裁剪、自动摘要压缩与线程管理
 
 - **Token 预算与摘要压缩**：在 `ai.store.memory`（或 `ai.memory`）中配置 `maxContextTokens` 与 `summarization: { enabled: true }` 后，框架会在构造上下文时按中英文混合 Token 预算裁剪，并在超长会话时自动将早期对话增量压缩为持久化 `summary`（下轮自动前置注入系统摘要，失败时优雅降级），保留早期约束不丢失。
-- **线程管理 API**：提供 `GET /api/ai/threads`、`GET /api/ai/threads/:threadId`、`PATCH /api/ai/threads/:threadId`、`POST /api/ai/threads/:threadId/clear` 与 `DELETE /api/ai/threads/:threadId`，全部按 `scope` 与 `access.agents` 严格隔离并支持 File / MySQL / Redis 三套存储驱动。详见 [Token 预算裁剪、历史摘要压缩与线程管理](docs/agent-operations.md#token-预算裁剪历史摘要压缩与线程管理)。
+- **线程管理 API**：提供 `GET /api/ai/threads`、`GET /api/ai/threads/:threadId`、`PATCH /api/ai/threads/:threadId`、`POST /api/ai/threads/:threadId/clear` 与 `DELETE /api/ai/threads/:threadId`，全部按 `scope` 与 `access.agents` 严格隔离并支持 File / MySQL / PostgreSQL（`postgres`/`pgsql`）/ Redis 存储驱动（PostgreSQL 建表脚本见 [docs/ai-store-postgres.sql](docs/ai-store-postgres.sql)）。详见 [Token 预算裁剪、历史摘要压缩与线程管理](docs/agent-operations.md#token-预算裁剪历史摘要压缩与线程管理)。
 
 ### RAG 结构感知切分、Reranker 与元数据 ACL 过滤
 
@@ -365,8 +365,40 @@ export default {
 ### 多模态输入与跨会话长期记忆（User Profile）
 
 - **多模态消息与附件解析**：`POST /api/ai/chat`、`/api/ai/chat/stream` 与 `/api/ai/agent/run*` 的用户输入除纯文本外，原生支持 `LlmContentPart[]`（`text`、`image_url`、`file`）以及 `{ text?, content?, attachments? }` 对象格式；自动拦截 `javascript:`/`file:` 等危险协议，自动复用内置多格式解析器提取 Base64 文档附件正文（PDF/DOCX/XLSX/CSV/HTML/MD/TXT），文本与附件正文均走护栏与 PII 脱敏，Checkpoint 持久化时自动压缩附件为紧凑占位摘要。
-- **跨会话长期记忆（User Profile）**：开启 `ai.memory.longTerm.enabled: true` 后，框架按 `scope + userId` 强隔离持久化用户画像（内置 `file` / `memory` / `mysql` / `redis` 驱动，建表 DDL 见 [docs/ai-store-mysql.sql](docs/ai-store-mysql.sql)），支持运行前检索 Top-K 偏好/约束/画像注入系统提示词，以及运行完成后异步提取（`hybrid` 模式：优先 LLM 提取并支持启发式规则降级）、自动去重合并与 PII 脱敏落盘。
+- **跨会话长期记忆（User Profile）**：开启 `ai.memory.longTerm.enabled: true` 后，框架按 `scope + userId` 强隔离持久化用户画像（内置 `file` / `memory` / `mysql` / `postgres`（`pgsql`） / `redis` 驱动，建表 DDL 见 [docs/ai-store-mysql.sql](docs/ai-store-mysql.sql) 与 [docs/ai-store-postgres.sql](docs/ai-store-postgres.sql)），支持运行前检索 Top-K 偏好/约束/画像注入系统提示词，以及运行完成后异步提取（`hybrid` 模式：优先 LLM 提取并支持启发式规则降级）、自动去重合并与 PII 脱敏落盘。
 - **用户画像管理 API**：提供 `GET /api/ai/memory/profile`、`POST /api/ai/memory/profile/facts`、`DELETE /api/ai/memory/profile/facts/:factId`、`DELETE /api/ai/memory/profile` 与管理员接口 `GET /api/ai/memory/profiles`。
+- **短期与长期记忆存储配置示例**（`config/config.*.js`，两类记忆可独立选型，MySQL/PostgreSQL 也可通过 `connection` 传入独立 Knex 实例与业务主库分离）：
+  ```js
+  module.exports = {
+    // 使用 PostgreSQL 时在业务项目安装 `pg` 并执行 docs/ai-store-postgres.sql（MySQL 执行 docs/ai-store-mysql.sql）
+    db: { client: 'pg', connection: process.env.PG_URL },
+    ai: {
+      store: {
+        // 短期记忆（会话 Checkpoint）：driver 支持 'file'（默认 data/memory）| 'mysql' | 'postgres' | 'pgsql' | 'redis'，或用 use 自定义
+        memory: {
+          driver: 'pgsql',
+          namespace: 'my_app',
+          lockTimeoutSeconds: 10,
+          // connection: pgKnex, // 可选：全局 db 为 MySQL 时可单独指定 PG 连接
+          maxTurns: 20,
+          maxContextTokens: 8000,
+          summarization: { enabled: true, triggerTokens: 6000, keepRecentMessages: 6 },
+        },
+      },
+      memory: {
+        // 长期记忆（跨会话用户画像，默认 enabled: false；需调用方具备 userId）
+        longTerm: {
+          enabled: true,
+          mode: 'hybrid', // 'hybrid' | 'llm' | 'heuristic'
+          topK: 5,
+          maxFactsPerUser: 50,
+          // store.driver 支持 'file'（默认 data/user-memory）| 'memory' | 'mysql' | 'postgres' | 'pgsql' | 'redis'，或用 use 自定义
+          store: { driver: 'pgsql', namespace: 'my_app' },
+        },
+      },
+    },
+  };
+  ```
 
 ### 离线评测
 

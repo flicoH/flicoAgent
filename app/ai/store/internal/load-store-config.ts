@@ -9,6 +9,7 @@ import { FileVectorStore } from '../reference/file-vector.store';
 import { MysqlMemoryStore } from '../reference/mysql-memory.store';
 import { MysqlTraceStore } from '../reference/mysql-trace.store';
 import { MysqlVectorStore } from '../reference/mysql-vector.store';
+import { PostgresMemoryStore } from '../reference/postgres-memory.store';
 import { QdrantVectorStore } from '../reference/qdrant-vector.store';
 import { RedisLikeClient, RedisMemoryStore, RedisTraceStore } from '../reference/redis-store';
 import type { MemoryStore, TraceStore, VectorStore } from '../store.interface';
@@ -32,7 +33,7 @@ interface TraceStoreOptions {
 }
 
 interface MemoryStoreConfigOptions {
-  driver?: 'file' | 'mysql' | 'redis';
+  driver?: 'file' | 'mysql' | 'postgres' | 'pgsql' | 'postgresql' | 'redis';
   path?: string;
   namespace?: string;
   prefix?: string;
@@ -41,6 +42,8 @@ interface MemoryStoreConfigOptions {
   lockTimeoutMs?: number;
   lockTimeoutSeconds?: number;
   client?: RedisLikeClient;
+  /** 可选独立 Knex 数据库连接（未提供时默认复用全局 DatabaseProvider.knex） */
+  connection?: Knex;
   use?: MemoryStore | ((config: ConfigService) => MemoryStore | Promise<MemoryStore>);
 }
 
@@ -111,6 +114,25 @@ export function requireMysqlConnection(connection: Knex | undefined, option: str
   return connection!;
 }
 
+export function isPostgresDriver(driver: unknown): boolean {
+  return driver === 'postgres' || driver === 'pgsql' || driver === 'postgresql';
+}
+
+export function requirePostgresConnection(connection: Knex | undefined, option: string): Knex {
+  const client = (connection as { client?: { dialect?: string; driverName?: string } } | undefined)?.client;
+  const dialect = client?.dialect;
+  const driverName = client?.driverName;
+  if (
+    dialect !== 'postgresql'
+    && dialect !== 'postgres'
+    && dialect !== 'pg'
+    && driverName !== 'pg'
+  ) {
+    throw new Error(`${option} requires a PostgreSQL connection configured in db (e.g. client: "pg") or store.connection`);
+  }
+  return connection!;
+}
+
 export async function resolveTraceStore(config: ConfigService, connection?: Knex): Promise<TraceStore> {
   const options = config.get<AiStoreConfig>('ai')?.store?.trace ?? config.get('ai.store.trace');
   const settings = typeof options === 'object' && options !== null ? options as TraceStoreOptions : undefined;
@@ -156,9 +178,19 @@ export async function resolveMemoryStore(config: ConfigService, connection?: Kne
   }
   const namespace = validateNamespace(settings.namespace, 'ai.store.memory');
   if (settings.driver === 'mysql') {
-    return new MysqlMemoryStore(requireMysqlConnection(connection, 'ai.store.memory'), namespace, {
+    return new MysqlMemoryStore(requireMysqlConnection(settings.connection ?? connection, 'ai.store.memory'), namespace, {
       lockTimeoutSeconds: settings.lockTimeoutSeconds,
     });
+  }
+  if (isPostgresDriver(settings.driver)) {
+    return new PostgresMemoryStore(
+      requirePostgresConnection(settings.connection ?? connection, 'ai.store.memory'),
+      namespace,
+      {
+        lockTimeoutSeconds: settings.lockTimeoutSeconds,
+        lockTimeoutMs: settings.lockTimeoutMs,
+      },
+    );
   }
   if (settings.driver === 'redis') {
     if (!settings.client || typeof settings.client.get !== 'function' || typeof settings.client.set !== 'function') {
