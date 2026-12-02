@@ -1,4 +1,5 @@
 import { spawn, ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { normalizeMcpReconnectConfig } from './internal/load-mcp-config';
 import {
   McpClientConnectionState,
@@ -69,6 +70,7 @@ export class McpClient {
 
   // stdio 传输状态
   private child?: ChildProcess;
+  private stdoutDecoder = new StringDecoder('utf8');
   private stdoutBuffer = '';
   private readonly pendingRequests = new Map<number | string, PendingRequest>();
 
@@ -192,6 +194,9 @@ export class McpClient {
       this.isConnected = false;
       this.status = 'disconnected';
       this.lastError = error instanceof Error ? error.message : String(error);
+      if (this.child) {
+        await this.closeStdio().catch(() => undefined);
+      }
       throw error;
     }
   }
@@ -490,25 +495,32 @@ export class McpClient {
     if (this.reconnectPromise) {
       return this.reconnectPromise;
     }
+    if (this.isClosed) {
+      return Promise.reject(new Error(`MCP server "${this.name}" client is closed`));
+    }
 
+    let taskRef: Promise<void> | undefined;
     const task = (async () => {
-      if (this.isClosed) {
-        throw new Error(`MCP server "${this.name}" client is closed`);
-      }
-      this.stopHealthCheck();
-      if (this.child) {
-        await this.closeStdio();
-      }
-      if (this.config.url) {
-        this.sessionId = undefined;
-      }
-
-      if (!manual) {
-        this.reconnectAttempts += 1;
-      }
-      this.status = 'reconnecting';
-
+      // 确保外层同步赋值 this.reconnectPromise = task 完成后再进入 try/finally
+      await Promise.resolve();
+      let shouldReschedule = false;
       try {
+        if (this.isClosed) {
+          throw new Error(`MCP server "${this.name}" client is closed`);
+        }
+        this.stopHealthCheck();
+        if (this.child) {
+          await this.closeStdio();
+        }
+        if (this.config.url) {
+          this.sessionId = undefined;
+        }
+
+        if (!manual) {
+          this.reconnectAttempts += 1;
+        }
+        this.status = 'reconnecting';
+
         await this.establishConnection();
         this.hasEverConnected = true;
         this.isConnected = true;
@@ -527,20 +539,31 @@ export class McpClient {
         this.isConnected = false;
         this.status = 'disconnected';
         this.lastError = error instanceof Error ? error.message : String(error);
-        if (!manual && !this.isClosed && this.reconnectPolicy.autoReconnectOnExit
-          && this.reconnectAttempts < this.reconnectPolicy.maxRetries) {
-          this.scheduleReconnect();
+        if (this.child) {
+          await this.closeStdio().catch(() => undefined);
+        }
+        if (
+          !manual
+          && !this.isClosed
+          && this.reconnectPolicy.enabled
+          && this.reconnectPolicy.autoReconnectOnExit
+          && this.reconnectAttempts < this.reconnectPolicy.maxRetries
+        ) {
+          shouldReschedule = true;
         }
         throw error;
+      } finally {
+        if (this.reconnectPromise === taskRef) {
+          this.reconnectPromise = undefined;
+        }
+        if (shouldReschedule) {
+          this.scheduleReconnect();
+        }
       }
     })();
 
+    taskRef = task;
     this.reconnectPromise = task;
-    task.finally(() => {
-      if (this.reconnectPromise === task) {
-        this.reconnectPromise = undefined;
-      }
-    });
     return task;
   }
 
@@ -638,6 +661,7 @@ export class McpClient {
 
   private async connectStdio(): Promise<void> {
     const cwd = this.config.cwd || process.cwd();
+    this.stdoutDecoder = new StringDecoder('utf8');
     this.stdoutBuffer = '';
 
     return new Promise<void>((resolve, reject) => {
@@ -678,12 +702,12 @@ export class McpClient {
       spawnedChild.once('error', onEarlyError);
       spawnedChild.once('exit', onEarlyExit);
 
-      // 管道数据块不保证与消息边界对齐：保留末尾未完成的行，等下一个数据块补齐。
+      // 管道数据块不保证与消息边界或 UTF-8 多字节字符边界对齐：通过 StringDecoder 保序解码，并保留末尾未完成的行。
       spawnedChild.stdout?.on('data', (chunk: Buffer | string) => {
         if (this.child !== spawnedChild) {
           return;
         }
-        this.stdoutBuffer += chunk.toString();
+        this.stdoutBuffer += typeof chunk === 'string' ? chunk : this.stdoutDecoder.write(chunk);
         let newlineIdx = this.stdoutBuffer.indexOf('\n');
         while (newlineIdx !== -1) {
           const line = this.stdoutBuffer.slice(0, newlineIdx).trim();
@@ -692,6 +716,18 @@ export class McpClient {
             this.handleJsonRpcLine(line);
           }
           newlineIdx = this.stdoutBuffer.indexOf('\n');
+        }
+      });
+
+      spawnedChild.stdout?.on('end', () => {
+        if (this.child !== spawnedChild) {
+          return;
+        }
+        this.stdoutBuffer += this.stdoutDecoder.end();
+        const trailing = this.stdoutBuffer.trim();
+        this.stdoutBuffer = '';
+        if (trailing) {
+          this.handleJsonRpcLine(trailing);
         }
       });
 
@@ -767,6 +803,7 @@ export class McpClient {
 
     this.isConnected = false;
     this.stdoutBuffer = '';
+    this.stdoutDecoder = new StringDecoder('utf8');
     if (sourceChild) {
       this.child = undefined;
     }
@@ -850,11 +887,63 @@ export class McpClient {
     this.child = undefined;
     try {
       this.handleProcessTermination(new Error(`MCP server "${this.name}" client closed`));
-      if (target) {
-        try {
-          target.kill();
-        } catch {}
+      if (!target || target.exitCode !== null || target.signalCode !== null) {
+        return;
       }
+
+      const graceMs = Math.max(50, this.config.shutdownTimeoutMs ?? 3000);
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        let forceTimer: NodeJS.Timeout | undefined;
+        let killTimer: NodeJS.Timeout | undefined;
+
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          if (forceTimer) clearTimeout(forceTimer);
+          if (killTimer) clearTimeout(killTimer);
+          target.removeListener('exit', done);
+          target.removeListener('close', done);
+          target.removeListener('error', done);
+          resolve();
+        };
+
+        target.once('exit', done);
+        target.once('close', done);
+        target.once('error', done);
+
+        try {
+          target.stdin?.end();
+        } catch {}
+        try {
+          target.kill('SIGTERM');
+        } catch {
+          done();
+          return;
+        }
+
+        if (target.exitCode !== null || target.signalCode !== null) {
+          done();
+          return;
+        }
+
+        forceTimer = setTimeout(() => {
+          if (settled) return;
+          if (target.exitCode !== null || target.signalCode !== null) {
+            done();
+            return;
+          }
+          try {
+            target.kill('SIGKILL');
+          } catch {
+            done();
+            return;
+          }
+          killTimer = setTimeout(done, 1000);
+          killTimer.unref?.();
+        }, graceMs);
+        forceTimer.unref?.();
+      });
     } finally {
       this.isShuttingDownChild = false;
     }

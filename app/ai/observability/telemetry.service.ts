@@ -1,6 +1,7 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, OnModuleDestroy, Optional } from '@nestjs/common';
 import { ConfigService } from '../../config/config.service';
-import type { CostEstimate, RunStatus, Step, TokenUsage } from '../contracts';
+import type { CostEstimate, RunStatus, Step, TokenUsage, TraceRun } from '../contracts';
+import { TRACE_STORE, type TraceStore } from '../store/store.interface';
 import { resolveObservabilityConfig } from './load-observability-config';
 import type {
   AgentObservabilityMetrics,
@@ -146,10 +147,19 @@ export interface StartRunSpanParams {
   parentContext?: OtelTraceContext;
   parentSpanId?: string;
   delegationDepth?: number;
+  /** 审批恢复延续的既有 Trace 上下文与已记账 Token 基线 */
+  resumeFrom?: {
+    traceId: string;
+    rootSpanId: string;
+    sampled: boolean;
+    startedAtMs: number;
+    reportedUsage?: TokenUsage;
+  };
 }
 
 export interface FinishRunSpanParams {
   status: RunStatus;
+  approvalId?: string;
   usage?: TokenUsage;
   cost?: CostEstimate;
   modelDurationMs?: number;
@@ -180,6 +190,32 @@ export interface SpanListQuery {
   limit?: number;
 }
 
+interface WaitingRunEntry {
+  agent: string;
+  scope?: string;
+  approvalId?: string;
+}
+
+const WAITING_RUN_OWNERS = new Map<string, Set<TelemetryService>>();
+
+function registerWaitingOwner(runId: string, owner: TelemetryService): void {
+  let owners = WAITING_RUN_OWNERS.get(runId);
+  if (!owners) {
+    owners = new Set();
+    WAITING_RUN_OWNERS.set(runId, owners);
+  }
+  owners.add(owner);
+}
+
+function unregisterWaitingOwner(runId: string, owner: TelemetryService): void {
+  const owners = WAITING_RUN_OWNERS.get(runId);
+  if (!owners) return;
+  owners.delete(owner);
+  if (owners.size === 0) {
+    WAITING_RUN_OWNERS.delete(runId);
+  }
+}
+
 /**
  * OpenTelemetry（GenAI 规范）可观测性与聚合统计服务 (TelemetryService)
  */
@@ -190,11 +226,19 @@ export class TelemetryService implements OnModuleDestroy {
   private readonly customExporter?: OtelSpanExporter;
   private readonly recentSpans: OtelSpan[] = [];
   private readonly bucketsByScope = new Map<string, ScopedBuckets>();
+  private readonly waitingRuns = new Map<string, WaitingRunEntry>();
+  private traceLoader?: (runId: string) => Promise<TraceRun | null>;
   private readonly startedAt = new Date().toISOString();
   private updatedAt = this.startedAt;
 
-  constructor(private readonly config: ConfigService) {
+  constructor(
+    private readonly config: ConfigService,
+    @Optional() @Inject(TRACE_STORE) traceStore?: TraceStore,
+  ) {
     this.resolved = resolveObservabilityConfig(this.config);
+    if (traceStore && typeof traceStore.load === 'function') {
+      this.traceLoader = runId => traceStore.load(runId);
+    }
     if (this.resolved.enabled && this.resolved.otlp) {
       this.otlpExporter = new OtlpHttpSpanExporter(this.resolved.otlp, {
         serviceName: this.resolved.serviceName,
@@ -204,6 +248,15 @@ export class TelemetryService implements OnModuleDestroy {
     }
     if (this.resolved.enabled && this.resolved.exporter) {
       this.customExporter = this.resolved.exporter;
+    }
+  }
+
+  /**
+   * 绑定共享 Trace 读取器，供跨进程/跨副本场景校准已转移的 waiting_approval 计数。
+   */
+  bindTraceLoader(loader: (runId: string) => Promise<TraceRun | null>): void {
+    if (typeof loader === 'function') {
+      this.traceLoader = loader;
     }
   }
 
@@ -227,10 +280,27 @@ export class TelemetryService implements OnModuleDestroy {
     if (!this.resolved.enabled) {
       return undefined;
     }
+    const now = Date.now();
+    if (params.resumeFrom) {
+      this.releaseOtherWaitingOwners(params.runId);
+      return {
+        traceId: params.resumeFrom.traceId,
+        spanId: generateSpanId(),
+        parentSpanId: params.resumeFrom.rootSpanId,
+        sampled: params.resumeFrom.sampled,
+        runId: params.runId,
+        agent: params.agent,
+        threadId: params.threadId,
+        scope: params.scope,
+        startedAtMs: now,
+        lastStepEndedAtMs: now,
+        resumed: true,
+        ...(params.resumeFrom.reportedUsage ? { reportedUsage: { ...params.resumeFrom.reportedUsage } } : {}),
+      };
+    }
     const sampled = params.parentContext
       ? params.parentContext.sampled
       : (this.resolved.sampleRate >= 1 || Math.random() < this.resolved.sampleRate);
-    const now = Date.now();
     return {
       traceId: params.parentContext?.traceId ?? generateTraceId(),
       spanId: generateSpanId(),
@@ -243,6 +313,93 @@ export class TelemetryService implements OnModuleDestroy {
       startedAtMs: now,
       lastStepEndedAtMs: now,
     };
+  }
+
+  /**
+   * 通知审批已被当前副本领取：立即释放其他同进程副本上的待审批归属计数，避免跨副本重复或滞留。
+   */
+  notifyApprovalClaimed(runId: string): void {
+    if (!this.resolved.enabled || !runId) {
+      return;
+    }
+    this.releaseOtherWaitingOwners(runId);
+  }
+
+  /**
+   * 根据从共享存储观测到的最新运行快照，同步清除本副本已转移至其他副本的 waiting_approval 计数。
+   */
+  syncObservedRun(run: Pick<TraceRun, 'runId' | 'status' | 'approval'> | null | undefined): void {
+    if (!this.resolved.enabled || !run?.runId) {
+      return;
+    }
+    const entry = this.waitingRuns.get(run.runId);
+    if (!entry) {
+      return;
+    }
+    if (run.status !== 'waiting_approval' || (entry.approvalId && run.approval?.id !== entry.approvalId)) {
+      this.releaseTransferredWaitingRun(run.runId);
+    }
+  }
+
+  /**
+   * 通过共享 TraceStore 对账本副本所有处于 waiting_approval 的运行，
+   * 清除已在其他进程/副本被审批恢复或取消的待审批计数。
+   */
+  async reconcileWaitingRuns(): Promise<void> {
+    if (!this.resolved.enabled || this.waitingRuns.size === 0 || !this.traceLoader) {
+      return;
+    }
+    const entries = [...this.waitingRuns.entries()];
+    await Promise.all(entries.map(async ([runId, entry]) => {
+      try {
+        const latest = await this.traceLoader!(runId);
+        if (!latest || latest.status !== 'waiting_approval' || (entry.approvalId && latest.approval?.id !== entry.approvalId)) {
+          this.releaseTransferredWaitingRun(runId);
+        }
+      } catch {
+        // 忽略单次共享存储查询抖动，保留当前观测值待下次对账
+      }
+    }));
+  }
+
+  /**
+   * 当处于 waiting_approval 的运行被取消时，将等待中计数平滑迁移为 cancelled（跨副本取消时补齐本副本运行总数并释放原暂停副本的待批计数）。
+   */
+  recordWaitingRunCancelled(params: { runId?: string; agent: string; scope?: string }): void {
+    if (!this.resolved.enabled) {
+      return;
+    }
+    this.updatedAt = new Date().toISOString();
+    let ownedWaiting = false;
+    if (params.runId) {
+      if (this.waitingRuns.has(params.runId)) {
+        ownedWaiting = true;
+        this.waitingRuns.delete(params.runId);
+        unregisterWaitingOwner(params.runId, this);
+      } else {
+        this.releaseOtherWaitingOwners(params.runId);
+      }
+    }
+
+    for (const bucket of this.getOrCreateBuckets(params.scope)) {
+      const agentBucket = bucket.byAgent.get(params.agent) ?? createAgentBucket();
+      bucket.byAgent.set(params.agent, agentBucket);
+
+      if (ownedWaiting) {
+        if (bucket.runsWaitingApproval > 0) bucket.runsWaitingApproval--;
+        if (agentBucket.runsWaitingApproval > 0) agentBucket.runsWaitingApproval--;
+      } else if (params.runId) {
+        bucket.runsTotal++;
+        agentBucket.runsTotal++;
+      } else {
+        if (bucket.runsWaitingApproval > 0) bucket.runsWaitingApproval--;
+        else bucket.runsTotal++;
+        if (agentBucket.runsWaitingApproval > 0) agentBucket.runsWaitingApproval--;
+        else agentBucket.runsTotal++;
+      }
+      bucket.runsCancelled++;
+      agentBucket.runsCancelled++;
+    }
   }
 
   /**
@@ -313,6 +470,7 @@ export class TelemetryService implements OnModuleDestroy {
       'gen_ai.conversation.id': context.threadId,
       'flico.run.id': context.runId,
       'flico.run.status': params.status,
+      ...(context.resumed ? { 'flico.run.resumed': true } : {}),
       ...(context.scope ? { 'flico.scope': context.scope } : {}),
       ...(typeof params.delegationDepth === 'number' ? { 'flico.delegation.depth': params.delegationDepth } : {}),
       ...(typeof params.modelDurationMs === 'number' ? { 'flico.run.model_duration_ms': params.modelDurationMs } : {}),
@@ -574,6 +732,10 @@ export class TelemetryService implements OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
+    for (const runId of this.waitingRuns.keys()) {
+      unregisterWaitingOwner(runId, this);
+    }
+    this.waitingRuns.clear();
     const tasks: Promise<unknown>[] = [];
     if (this.otlpExporter) {
       tasks.push(this.otlpExporter.shutdown());
@@ -639,17 +801,69 @@ export class TelemetryService implements OnModuleDestroy {
     }
   }
 
+  private releaseOtherWaitingOwners(runId: string): void {
+    const owners = WAITING_RUN_OWNERS.get(runId);
+    if (!owners) return;
+    for (const owner of [...owners]) {
+      if (owner !== this) {
+        owner.releaseTransferredWaitingRun(runId);
+      }
+    }
+  }
+
+  private releaseTransferredWaitingRun(runId: string): void {
+    const entry = this.waitingRuns.get(runId);
+    if (!entry) return;
+    this.waitingRuns.delete(runId);
+    unregisterWaitingOwner(runId, this);
+    this.updatedAt = new Date().toISOString();
+    for (const bucket of this.getOrCreateBuckets(entry.scope)) {
+      if (bucket.runsWaitingApproval > 0) bucket.runsWaitingApproval--;
+      if (bucket.runsTotal > 0) bucket.runsTotal--;
+      const agentBucket = bucket.byAgent.get(entry.agent);
+      if (agentBucket) {
+        if (agentBucket.runsWaitingApproval > 0) agentBucket.runsWaitingApproval--;
+        if (agentBucket.runsTotal > 0) agentBucket.runsTotal--;
+      }
+    }
+  }
+
   private updateRunMetrics(
     context: OtelTraceContext,
     params: FinishRunSpanParams,
     durationMs: number,
   ): void {
     this.updatedAt = new Date().toISOString();
+    const isResumed = Boolean(context.resumed);
+    const ownedWaiting = this.waitingRuns.has(context.runId);
+    if (ownedWaiting) {
+      this.waitingRuns.delete(context.runId);
+      unregisterWaitingOwner(context.runId, this);
+    } else if (isResumed) {
+      this.releaseOtherWaitingOwners(context.runId);
+    }
+
+    const deltaUsage: TokenUsage | undefined = params.usage
+      ? (context.reportedUsage
+        ? {
+          inputTokens: Math.max(0, params.usage.inputTokens - context.reportedUsage.inputTokens),
+          outputTokens: Math.max(0, params.usage.outputTokens - context.reportedUsage.outputTokens),
+          totalTokens: Math.max(0, params.usage.totalTokens - context.reportedUsage.totalTokens),
+        }
+        : params.usage)
+      : undefined;
+
     for (const bucket of this.getOrCreateBuckets(context.scope)) {
-      bucket.runsTotal++;
       const agentBucket = bucket.byAgent.get(context.agent) ?? createAgentBucket();
       bucket.byAgent.set(context.agent, agentBucket);
-      agentBucket.runsTotal++;
+
+      if (ownedWaiting) {
+        if (bucket.runsWaitingApproval > 0) bucket.runsWaitingApproval--;
+        if (agentBucket.runsWaitingApproval > 0) agentBucket.runsWaitingApproval--;
+      } else {
+        bucket.runsTotal++;
+        agentBucket.runsTotal++;
+      }
 
       if (params.status === 'succeeded') {
         bucket.runsSucceeded++;
@@ -665,13 +879,13 @@ export class TelemetryService implements OnModuleDestroy {
         agentBucket.runsWaitingApproval++;
       }
 
-      if (params.usage) {
-        bucket.tokensInput += params.usage.inputTokens;
-        bucket.tokensOutput += params.usage.outputTokens;
-        bucket.tokensTotal += params.usage.totalTokens;
-        agentBucket.tokensInput += params.usage.inputTokens;
-        agentBucket.tokensOutput += params.usage.outputTokens;
-        agentBucket.tokensTotal += params.usage.totalTokens;
+      if (deltaUsage && (deltaUsage.inputTokens || deltaUsage.outputTokens || deltaUsage.totalTokens)) {
+        bucket.tokensInput += deltaUsage.inputTokens;
+        bucket.tokensOutput += deltaUsage.outputTokens;
+        bucket.tokensTotal += deltaUsage.totalTokens;
+        agentBucket.tokensInput += deltaUsage.inputTokens;
+        agentBucket.tokensOutput += deltaUsage.outputTokens;
+        agentBucket.tokensTotal += deltaUsage.totalTokens;
       }
 
       if (params.cost) {
@@ -689,6 +903,15 @@ export class TelemetryService implements OnModuleDestroy {
         pushSample(bucket.modelDurations, params.modelDurationMs);
         pushSample(agentBucket.modelDurations, params.modelDurationMs);
       }
+    }
+
+    if (params.status === 'waiting_approval') {
+      this.waitingRuns.set(context.runId, {
+        agent: context.agent,
+        scope: context.scope,
+        ...(params.approvalId ? { approvalId: params.approvalId } : {}),
+      });
+      registerWaitingOwner(context.runId, this);
     }
   }
 

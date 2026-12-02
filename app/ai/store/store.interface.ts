@@ -43,6 +43,21 @@ export interface TraceStore {
    * 按 scope 与可选 Agent 白名单分页列出历史运行记录（按创建时间倒序）
    */
   list?(query: TraceListQuery): Promise<TraceRun[]>;
+
+  /**
+   * 跨实例/跨进程按 runId 串行化互斥锁（分布式存储用 Redis 锁 / MySQL GET_LOCK / 文件独占锁实现），
+   * 保障审批领取、取消与状态转移的原子性。
+   */
+  withRunLock?<T>(runId: string, task: () => Promise<T>): Promise<T>;
+
+  /**
+   * 原子读取-修改-写回指定运行记录（支持分布式锁/事务/CAS 的存储可直接实现）。
+   * 若记录不存在则返回 null。
+   */
+  update?(
+    runId: string,
+    updater: (run: TraceRun) => TraceRun | void | Promise<TraceRun | void>,
+  ): Promise<TraceRun | null>;
 }
 
 /**
@@ -82,10 +97,14 @@ export interface ThreadCheckpoint {
   title?: string;
   /** 最近一次运行该线程的 Agent 名称 */
   agent?: string;
+  /** 历史上参与过该线程的 Agent 集合（跨 Agent 续聊时用于严格权限审计与白名单隔离） */
+  agents?: string[];
   /** 历史对话消息序列 */
   messages: MemoryEntry[];
   /** 早期对话增量摘要（保留关键约束、偏好与决策） */
   summary?: string;
+  /** 从即将滑出窗口或摘要降级/裁剪的早期对话中确定性抽取并常驻保留的硬性约束 */
+  pinnedConstraints?: string[];
   /** 已压缩至 summary 的累计历史消息条数 */
   summarizedCount?: number;
   /** 创建时间毫秒戳 */
@@ -262,4 +281,9 @@ export interface VectorStore {
   ): Promise<number>;
   /** 获取已发布的 Wiki 章节及其依据。自定义 Wiki 后端须在 TopK 前按 kind 过滤。 */
   wikiChunks?(root: string): Promise<IndexedChunk[]>;
+  /**
+   * 跨实例/跨进程按 (root, docId) 串行化互斥锁（文件独占锁 / MySQL GET_LOCK / 共享锁），
+   * 保证文档归属校验、原文持久化与索引替换的原子性，避免多实例并发覆盖其他租户文档。
+   */
+  withDocumentLock?<T>(root: string, docId: string, task: () => Promise<T>): Promise<T>;
 }

@@ -12,3 +12,4 @@ dist/
 !/sdd/agent-operations/eval-suite.example.json
 
 /docs/diagrams
+/output/*

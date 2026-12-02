@@ -297,4 +297,318 @@ describe('E13 OpenTelemetry GenAI 可观测性与聚合统计', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('E13 修复回归：审批恢复运行保持单 Trace ID，聚合精确记录 1 次运行与实际 Token（不重复累加）', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'otel-approval-resume-'));
+    const exportedSpans = [];
+    let app;
+    try {
+      const { SkillScannerService } = require('../../dist/ai/skill/skill-scanner.service');
+      app = await NestFactory.create(AppModule.register({
+        agentConfig: { threadEnabled: false },
+        ai: {
+          access: {
+            keys: {
+              ops: { secret: 'sec-e13-ops', scope: 'e13-team', approve: true },
+            },
+          },
+          llm: {
+            default: 'mock',
+            models: {
+              mock: {
+                use: {
+                  async chat(messages) {
+                    const last = messages.at(-1);
+                    if (last.role === 'tool') {
+                      return {
+                        output: 'resumed-complete',
+                        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                      };
+                    }
+                    return {
+                      output: '',
+                      message: {
+                        role: 'assistant',
+                        content: null,
+                        tool_calls: [{ id: 'tc-e13', type: 'function', function: { name: 'approve-skill', arguments: '{}' } }],
+                      },
+                      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                    };
+                  },
+                },
+              },
+            },
+          },
+          store: {
+            trace: join(root, 'trace'),
+            memory: { path: join(root, 'memory') },
+            vector: { path: join(root, 'vector.json') },
+          },
+          observability: {
+            enabled: true,
+            serviceName: 'flico-e13-resume',
+            exporter: spans => { exportedSpans.push(...spans); },
+          },
+        },
+      }), { logger: false, rawBody: true });
+      await app.init();
+
+      const skill = {
+        name: 'approve-skill',
+        approval: 'required',
+        description: 'requires approval',
+        inputSchema: { type: 'object' },
+        execute: async () => ({ ok: true }),
+      };
+      app.get(SkillScannerService).get = name => (name === 'approve-skill' ? skill : undefined);
+      app.get(AgentScannerService).agents.set('approver-agent', {
+        name: 'approver-agent',
+        skills: ['approve-skill'],
+        tools: [],
+      });
+
+      const submitBody = { agent: 'approver-agent', input: 'trigger approval' };
+      const submitRes = await dispatch(
+        app, 'POST', '/api/ai/agent/runs',
+        signRequest('ops', 'sec-e13-ops', 'POST', '/api/ai/agent/runs', submitBody),
+        submitBody,
+      );
+      assert.equal(submitRes.status, 202);
+      const { runId } = JSON.parse(submitRes.body).data;
+
+      let paused;
+      for (let i = 0; i < 60; i++) {
+        const res = await dispatch(app, 'GET', `/api/ai/agent/runs/${runId}`, signRequest('ops', 'sec-e13-ops', 'GET', `/api/ai/agent/runs/${runId}`));
+        paused = JSON.parse(res.body).data;
+        if (paused.status === 'waiting_approval') break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.equal(paused.status, 'waiting_approval');
+
+      const approveBody = { approvalId: paused.approval.id, approved: true };
+      const approveRes = await dispatch(
+        app, 'POST', `/api/ai/agent/runs/${runId}/approval`,
+        signRequest('ops', 'sec-e13-ops', 'POST', `/api/ai/agent/runs/${runId}/approval`, approveBody),
+        approveBody,
+      );
+      assert.equal(approveRes.status, 202);
+
+      let finalRun;
+      for (let i = 0; i < 60; i++) {
+        const res = await dispatch(app, 'GET', `/api/ai/agent/runs/${runId}`, signRequest('ops', 'sec-e13-ops', 'GET', `/api/ai/agent/runs/${runId}`));
+        finalRun = JSON.parse(res.body).data;
+        if (finalRun.status === 'succeeded') break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.equal(finalRun.status, 'succeeded');
+      assert.equal(finalRun.usage.totalTokens, 4);
+
+      const metricsRes = await dispatch(
+        app, 'GET', '/api/ai/observability/metrics',
+        signRequest('ops', 'sec-e13-ops', 'GET', '/api/ai/observability/metrics'),
+      );
+      const metrics = JSON.parse(metricsRes.body).data;
+      assert.equal(metrics.runs.total, 1);
+      assert.equal(metrics.runs.succeeded, 1);
+      assert.equal(metrics.runs.waitingApproval, 0);
+      assert.equal(metrics.tokens.total, 4);
+      assert.equal(metrics.tokens.input, 2);
+      assert.equal(metrics.tokens.output, 2);
+
+      const runSpans = exportedSpans.filter(s => s.attributes['flico.run.id'] === runId);
+      const uniqueTraceIds = new Set(runSpans.map(s => s.traceId));
+      assert.equal(uniqueTraceIds.size, 1, `Expected 1 traceId for resumed run, got ${uniqueTraceIds.size}`);
+    } finally {
+      await app?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('回归(P2-5): 跨副本审批恢复与跨副本取消后，A/B 运行总数、待审批与成功率指标保持一致且支持共享存储对账', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'otel-cross-replica-'));
+    const { SkillScannerService } = require('../../dist/ai/skill/skill-scanner.service');
+    const { LangGraphOrchestratorService } = require('../../dist/ai/runtime/langgraph/langgraph-orchestrator.service');
+
+    const sharedTraces = new Map();
+    const sharedTraceStore = {
+      async save(run) { sharedTraces.set(run.runId, structuredClone(run)); },
+      async load(id) { return sharedTraces.has(id) ? structuredClone(sharedTraces.get(id)) : null; },
+      async list(query) {
+        return [...sharedTraces.values()].filter(r => r.scope === query.scope).slice(query.offset, query.offset + query.limit);
+      },
+    };
+
+    const exportedSpans = [];
+    const createPod = async (podName) => {
+      const app = await NestFactory.create(AppModule.register({
+        agentConfig: { threadEnabled: false },
+        ai: {
+          access: {
+            keys: {
+              ops: { secret: 'sec-cross-ops', scope: 'cross-team', approve: true },
+            },
+          },
+          llm: {
+            default: 'mock',
+            models: {
+              mock: {
+                use: {
+                  async chat(messages) {
+                    const last = messages.at(-1);
+                    if (last.role === 'tool') {
+                      return {
+                        output: `done-on-${podName}`,
+                        usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
+                      };
+                    }
+                    return {
+                      output: '',
+                      message: {
+                        role: 'assistant',
+                        content: null,
+                        tool_calls: [{ id: 'tc-cross', type: 'function', function: { name: 'gate-op', arguments: '{}' } }],
+                      },
+                      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                    };
+                  },
+                },
+              },
+            },
+          },
+          store: {
+            trace: { use: sharedTraceStore },
+            memory: { path: join(root, `${podName}-memory`) },
+            vector: { path: join(root, `${podName}-vector.json`) },
+          },
+          observability: {
+            enabled: true,
+            serviceName: `flico-${podName}`,
+            exporter: spans => { exportedSpans.push(...spans); },
+          },
+        },
+      }), { logger: false, rawBody: true });
+      await app.init();
+      const skill = {
+        name: 'gate-op',
+        approval: 'required',
+        description: 'gate',
+        inputSchema: { type: 'object' },
+        execute: async () => ({ ok: true }),
+      };
+      app.get(SkillScannerService).get = name => (name === 'gate-op' ? skill : undefined);
+      app.get(AgentScannerService).agents.set('cross-agent', {
+        name: 'cross-agent',
+        skills: ['gate-op'],
+        tools: [],
+      });
+      return app;
+    };
+
+    const podA = await createPod('podA');
+    const podB = await createPod('podB');
+    try {
+      const orchA = podA.get(LangGraphOrchestratorService);
+      const orchB = podB.get(LangGraphOrchestratorService);
+      const telA = podA.get(TelemetryService);
+      const telB = podB.get(TelemetryService);
+      const access = { scope: 'cross-team', approve: true };
+
+      // 1) A 暂停审批，此时 A 记 total=1, waitingApproval=1，B 记 total=0
+      const paused = await orchA.run('cross-agent', 'start-on-a', undefined, undefined, access);
+      assert.equal(paused.status, 'waiting_approval');
+      const midA = telA.getMetrics('cross-team');
+      assert.equal(midA.runs.total, 1);
+      assert.equal(midA.runs.waitingApproval, 1);
+
+      // 2) B 批准并恢复完成
+      await orchB.decide(paused.runId, paused.approval.id, true, access);
+      let completed;
+      for (let i = 0; i < 60; i++) {
+        completed = await orchB.find(paused.runId, access);
+        if (completed?.status === 'succeeded') break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.equal(completed.status, 'succeeded');
+
+      const mA = JSON.parse((await dispatch(
+        podA, 'GET', '/api/ai/observability/metrics',
+        signRequest('ops', 'sec-cross-ops', 'GET', '/api/ai/observability/metrics'),
+      )).body).data;
+      const mB = JSON.parse((await dispatch(
+        podB, 'GET', '/api/ai/observability/metrics',
+        signRequest('ops', 'sec-cross-ops', 'GET', '/api/ai/observability/metrics'),
+      )).body).data;
+
+      // A 的待审批计数已清除且不残留孤立总数；B 完整记为总数 1、成功 1
+      assert.equal(mA.runs.total, 0);
+      assert.equal(mA.runs.waitingApproval, 0);
+      assert.equal(mA.runs.succeeded, 0);
+
+      assert.equal(mB.runs.total, 1);
+      assert.equal(mB.runs.waitingApproval, 0);
+      assert.equal(mB.runs.succeeded, 1);
+      assert.equal(mB.byAgent[0].runsTotal, 1);
+      assert.equal(mB.byAgent[0].runsSucceeded, 1);
+      assert.equal(mB.byAgent[0].runsWaitingApproval, 0);
+
+      // 集群聚合口径：总数 1、成功 1、待批 0、Token 2 + 3 = 5（不重复累加）
+      assert.equal(mA.runs.total + mB.runs.total, 1);
+      assert.equal(mA.runs.succeeded + mB.runs.succeeded, 1);
+      assert.equal(mA.runs.waitingApproval + mB.runs.waitingApproval, 0);
+      assert.equal(mA.tokens.total + mB.tokens.total, 5);
+
+      // 同一 runId 在 A 与 B 导出的 Span 仍共享同一个 traceId
+      const spansForRun = exportedSpans.filter(s => s.attributes['flico.run.id'] === paused.runId);
+      assert.equal(new Set(spansForRun.map(s => s.traceId)).size, 1);
+
+      // 3) 跨副本取消：A 暂停，B 取消 -> A 清除等待审批，B 记 total+1, cancelled+1
+      const paused2 = await orchA.run('cross-agent', 'cancel-cross', undefined, undefined, access);
+      assert.equal(paused2.status, 'waiting_approval');
+      assert.equal(telA.getMetrics('cross-team').runs.waitingApproval, 1);
+      await orchB.cancel(paused2.runId, access);
+      assert.equal(telA.getMetrics('cross-team').runs.waitingApproval, 0);
+      assert.equal(telA.getMetrics('cross-team').runs.total, 0);
+      assert.equal(telB.getMetrics('cross-team').runs.total, 2);
+      assert.equal(telB.getMetrics('cross-team').runs.cancelled, 1);
+
+      // 4) 跨进程对账模拟：直接修改共享 TraceStore 状态（绕过同进程事件），调用 reconcileWaitingRuns() 精准清除过期待批计数
+      const isolatedTel = new TelemetryService(
+        { get: key => (key === 'ai.observability' || key === 'ai' ? (key === 'ai' ? { observability: { enabled: true } } : { enabled: true }) : undefined) },
+        sharedTraceStore,
+      );
+      const fakeRunId = 'cross-proc-run-' + randomUUID();
+      await sharedTraceStore.save({
+        runId: fakeRunId,
+        agent: 'cross-agent',
+        input: 'x',
+        output: '',
+        steps: [],
+        threadId: 't-proc',
+        scope: 'proc-scope',
+        status: 'waiting_approval',
+        approval: { id: 'appr-proc-1', kind: 'skill', name: 'gate-op', input: {} },
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      const ctx = isolatedTel.startRunContext({ runId: fakeRunId, agent: 'cross-agent', threadId: 't-proc', scope: 'proc-scope' });
+      isolatedTel.finishRunContext(ctx, { status: 'waiting_approval', approvalId: 'appr-proc-1' });
+      assert.equal(isolatedTel.getMetrics('proc-scope').runs.total, 1);
+      assert.equal(isolatedTel.getMetrics('proc-scope').runs.waitingApproval, 1);
+
+      // 模拟另一独立 OS 进程完成了该审批
+      const stored = await sharedTraceStore.load(fakeRunId);
+      stored.status = 'succeeded';
+      delete stored.approval;
+      await sharedTraceStore.save(stored);
+
+      await isolatedTel.reconcileWaitingRuns();
+      assert.equal(isolatedTel.getMetrics('proc-scope').runs.waitingApproval, 0);
+      assert.equal(isolatedTel.getMetrics('proc-scope').runs.total, 0);
+      await isolatedTel.onModuleDestroy();
+    } finally {
+      await podA.close();
+      await podB.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

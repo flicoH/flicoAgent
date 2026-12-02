@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { createHash, createHmac } = require('node:crypto');
+const { createHash, createHmac, randomUUID } = require('node:crypto');
 const { IncomingMessage, ServerResponse } = require('node:http');
 const { mkdtemp, rm } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
@@ -565,6 +565,802 @@ describe('E09: 输出护栏、PII 脱敏、模型算费与租户配额限流', (
         assert.deepEqual(cfg.llm.pricingModels, ['priced-mock']);
         assert.equal(cfg.quota.enabled, true);
         assert.equal(cfg.quota.driver, 'memory');
+      } finally {
+        await app.close();
+        await rm(fixture, { recursive: true, force: true });
+      }
+    });
+
+    it('E09 修复回归：Chat 切备按实际模型取价、LangChain 流式 Chat 计入用量、审批恢复保留原 keyId 预算归属', async () => {
+      const fixture = await mkdtemp(join(tmpdir(), 'e09-billing-resume-'));
+      const secretKeyA = 'sec-e09-key-a';
+      const secretApprover = 'sec-e09-approver';
+
+      const app = await NestFactory.create(AppModule.register({
+        agentConfig: { threadEnabled: false },
+        ai: {
+          access: {
+            keys: {
+              keyA: {
+                secret: secretKeyA,
+                scope: 'billing-team',
+                quota: { dailyTokens: 1000 },
+              },
+              approver: {
+                secret: secretApprover,
+                scope: 'billing-team',
+                approve: true,
+              },
+            },
+          },
+          quota: {
+            enabled: true,
+            keys: {
+              keyA: { dailyTokens: 1000 },
+            },
+          },
+          llm: {
+            default: 'primary-exp',
+            models: {
+              'primary-exp': {
+                fallbacks: ['backup-cheap'],
+                pricing: { inputPerMillion: 100, outputPerMillion: 100, currency: 'USD' },
+                use: {
+                  async chat(messages) {
+                    const last = messages.at(-1);
+                    if (last.content === 'fallback-chat') {
+                      const err = new Error('Too Many Requests');
+                      err.status = 429;
+                      throw err;
+                    }
+                    if (last.role === 'tool') {
+                      return {
+                        output: 'approved-final',
+                        usage: { inputTokens: 60, outputTokens: 40, totalTokens: 100 },
+                      };
+                    }
+                    return {
+                      output: '',
+                      message: {
+                        role: 'assistant',
+                        content: null,
+                        tool_calls: [{ id: 'tc-e09', type: 'function', function: { name: 'danger-op', arguments: '{}' } }],
+                      },
+                      usage: { inputTokens: 120, outputTokens: 30, totalTokens: 150 },
+                    };
+                  },
+                },
+              },
+              'backup-cheap': {
+                pricing: { inputPerMillion: 1, outputPerMillion: 2, currency: 'USD' },
+                use: {
+                  async chat() {
+                    return {
+                      output: 'answered-by-backup',
+                      usage: { inputTokens: 1000, outputTokens: 500, totalTokens: 1500 },
+                    };
+                  },
+                },
+              },
+            },
+          },
+          store: {
+            trace: join(fixture, 'trace'),
+            memory: { path: join(fixture, 'memory') },
+            vector: { path: join(fixture, 'vector.json') },
+          },
+        },
+      }), { logger: false, rawBody: true });
+
+      const reqAs = (keyId, secret, method, url, payload) => {
+        const body = payload === undefined ? '' : JSON.stringify(payload);
+        const time = String(Date.now());
+        const nonce = randomUUID();
+        const digest = createHash('sha256').update(body).digest('hex');
+        const sig = createHmac('sha256', secret)
+          .update([keyId, method.toUpperCase(), url, time, nonce, digest].join('\n'))
+          .digest('hex');
+        return dispatch(app, method, url, {
+          'x-agent-key-id': keyId,
+          'x-agent-nonce': nonce,
+          s_t: time,
+          s_sign: sig,
+          ...(body ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } : {}),
+        }, body);
+      };
+
+      try {
+        await app.init();
+
+        const dangerSkill = {
+          name: 'danger-op',
+          approval: 'required',
+          description: 'danger',
+          inputSchema: { type: 'object' },
+          execute: async () => ({ done: true }),
+        };
+        const { SkillScannerService } = require('../../dist/ai/skill/skill-scanner.service');
+        app.get(SkillScannerService).get = name => (name === 'danger-op' ? dangerSkill : undefined);
+        app.get(AgentScannerService).get = name => (name === 'ops-agent'
+          ? { name: 'ops-agent', model: 'primary-exp', skills: ['danger-op'], tools: [] }
+          : undefined);
+
+        // 1) 普通 Chat 切备后应按实际命中的 backup-cheap 取价（1/1M 输入 + 2/1M 输出），而非 primary-exp（100/1M）
+        const fallbackChatRes = await reqAs('approver', secretApprover, 'POST', '/api/ai/chat', {
+          model: 'primary-exp',
+          message: 'fallback-chat',
+        });
+        assert.equal(fallbackChatRes.status, 201);
+        const fallbackChat = JSON.parse(fallbackChatRes.body);
+        assert.equal(fallbackChat.output, 'answered-by-backup');
+        assert.deepEqual(fallbackChat.cost, {
+          inputCost: 0.001,
+          outputCost: 0.001,
+          totalCost: 0.002,
+          currency: 'USD',
+        });
+
+        // 2) 内置 LangChain 流式 Chat 聚合 chunk.usage_metadata 并计费/记账
+        const { LangChainPlannerService } = require('../../dist/ai/runtime/langchain/langchain-planner.service');
+        const planner = app.get(LangChainPlannerService);
+        const origExecute = planner.executeWithResilience.bind(planner);
+        let resolvedStreamModel;
+        planner.executeWithResilience = async (opts, fn) => {
+          if (opts.model === 'lc-stream-mock') {
+            const fakeChunkModel = {
+              async stream() {
+                return (async function* () {
+                  yield { content: 'hel' };
+                  yield { content: 'lo', usage_metadata: { input_tokens: 10, output_tokens: 20, total_tokens: 30 } };
+                })();
+              },
+            };
+            const val = await fn({ kind: 'langchain', modelKey: 'backup-cheap', model: fakeChunkModel, params: { temperature: 0, maxRetries: 0 } }, undefined, { markDeltaEmitted() {}, markDeltaReset() {} });
+            return { value: val, modelKey: 'backup-cheap', fallbacks: [] };
+          }
+          return origExecute(opts, fn);
+        };
+        const streamRes = await planner.chatStream([{ role: 'user', content: 'hi' }], {
+          model: 'lc-stream-mock',
+          onResolvedModel: (m) => { resolvedStreamModel = m; },
+        });
+        assert.equal(streamRes.output, 'hello');
+        assert.equal(resolvedStreamModel, 'backup-cheap');
+        assert.deepEqual(streamRes.usage, { inputTokens: 10, outputTokens: 20, totalTokens: 30 });
+        planner.executeWithResilience = origExecute;
+
+        // 3) 审批恢复后，总用量 (150 + 100 = 250 tokens) 应准确归入原发起 keyA 的日预算
+        const runRes = await reqAs('keyA', secretKeyA, 'POST', '/api/ai/agent/runs', {
+          agent: 'ops-agent',
+          input: 'run-with-approval',
+        });
+        assert.equal(runRes.status, 202);
+        const { runId } = JSON.parse(runRes.body).data;
+
+        let paused;
+        for (let i = 0; i < 60; i++) {
+          const r = await reqAs('approver', secretApprover, 'GET', `/api/ai/agent/runs/${runId}`);
+          paused = JSON.parse(r.body).data;
+          if (paused.status === 'waiting_approval') break;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(paused.status, 'waiting_approval');
+
+        const approveRes = await reqAs('approver', secretApprover, 'POST', `/api/ai/agent/runs/${runId}/approval`, {
+          approvalId: paused.approval.id,
+          approved: true,
+        });
+        assert.equal(approveRes.status, 202);
+
+        let finalRun;
+        for (let i = 0; i < 60; i++) {
+          const r = await reqAs('keyA', secretKeyA, 'GET', `/api/ai/agent/runs/${runId}`);
+          finalRun = JSON.parse(r.body).data;
+          if (finalRun.status === 'succeeded') break;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(finalRun.status, 'succeeded');
+
+        const keyAQuotaRes = await reqAs('keyA', secretKeyA, 'GET', '/api/ai/quota');
+        assert.equal(keyAQuotaRes.status, 200);
+        const keyAQuota = JSON.parse(keyAQuotaRes.body).data;
+        assert.equal(keyAQuota.used.tokens, 250);
+        assert.equal(keyAQuota.remaining.tokens, 750);
+      } finally {
+        await app.close();
+        await rm(fixture, { recursive: true, force: true });
+      }
+    });
+
+    it('H01 修复回归：共享对象引用、循环引用与超过 12 层的深层嵌套对象均完整脱敏且显式 maxDepth 失败关闭', () => {
+      const guard = new GuardrailService(makeMockConfig({
+        'ai.guardrail': {
+          pii: { enabled: true, scopes: ['output', 'toolOutput'] },
+          output: {
+            enabled: true,
+            action: 'redact',
+            blockedKeywords: ['INTERNAL_TOKEN_123'],
+            redactReplacement: '[MASKED]',
+          },
+          toolOutput: {
+            enabled: true,
+            action: 'redact',
+            blockedKeywords: ['INTERNAL_TOKEN_123'],
+            redactReplacement: '[MASKED]',
+          },
+        },
+      }));
+
+      // 1) 多个字段引用同一对象（DAG 共享分支），所有引用均须脱敏
+      const sharedBranch = {
+        email: 'alice@example.com',
+        secret: 'prefix-INTERNAL_TOKEN_123-suffix',
+      };
+      const dagPayload = {
+        first: sharedBranch,
+        second: sharedBranch,
+        nested: [sharedBranch, { again: sharedBranch }],
+      };
+
+      const piiOnly = redactValue(dagPayload);
+      assert.equal(piiOnly.redacted, true);
+      assert.equal(piiOnly.value.first.email, 'a***@example.com');
+      assert.equal(piiOnly.value.second.email, 'a***@example.com');
+      assert.equal(piiOnly.value.nested[1].again.email, 'a***@example.com');
+      assert.ok(!JSON.stringify(piiOnly.value).includes('alice@example.com'));
+
+      const outCheck = guard.inspectOutputValue(dagPayload);
+      assert.equal(outCheck.safe, true);
+      assert.equal(outCheck.redacted, true);
+      const outJson = JSON.stringify(outCheck.value);
+      assert.ok(!outJson.includes('alice@example.com'), 'DAG 共享分支不得残留原始邮箱');
+      assert.ok(!outJson.includes('INTERNAL_TOKEN_123'), 'DAG 共享分支不得残留自定义敏感标记');
+      assert.equal(outCheck.value.first.secret, 'prefix-[MASKED]-suffix');
+      assert.equal(outCheck.value.second.secret, 'prefix-[MASKED]-suffix');
+      assert.equal(outCheck.value.nested[0].secret, 'prefix-[MASKED]-suffix');
+
+      const toolCheck = guard.inspectToolOutput(dagPayload);
+      assert.equal(toolCheck.safe, true);
+      assert.equal(toolCheck.redacted, true);
+      assert.ok(!JSON.stringify(toolCheck.value).includes('INTERNAL_TOKEN_123'));
+      assert.ok(!JSON.stringify(toolCheck.value).includes('alice@example.com'));
+
+      // 2) 循环引用安全收敛并完成脱敏
+      const cyclic = { email: 'loop@example.com', token: 'INTERNAL_TOKEN_123' };
+      cyclic.self = cyclic;
+      const cyclicRes = guard.inspectOutputValue(cyclic);
+      assert.equal(cyclicRes.safe, true);
+      assert.equal(cyclicRes.redacted, true);
+      assert.equal(cyclicRes.value.email, 'l***@example.com');
+      assert.equal(cyclicRes.value.token, '[MASKED]');
+      assert.equal(cyclicRes.value.self, cyclicRes.value);
+
+      // 3) 14 层深层嵌套对象不得因默认深度上限被放行
+      let deepObj = { email: 'deep14@example.com', token: 'INTERNAL_TOKEN_123' };
+      for (let i = 0; i < 14; i++) {
+        deepObj = { [`level_${i}`]: deepObj };
+      }
+      const deepPii = redactValue(deepObj);
+      assert.equal(deepPii.redacted, true);
+      assert.ok(!JSON.stringify(deepPii.value).includes('deep14@example.com'));
+
+      const deepOut = guard.inspectOutputValue(deepObj);
+      assert.equal(deepOut.safe, true);
+      assert.equal(deepOut.redacted, true);
+      const deepJson = JSON.stringify(deepOut.value);
+      assert.ok(!deepJson.includes('deep14@example.com'), '14 层对象中的邮箱必须脱敏');
+      assert.ok(!deepJson.includes('INTERNAL_TOKEN_123'), '14 层对象中的敏感标记必须脱敏');
+
+      // 4) 显式指定有限 maxDepth 时，超深子树必须 fail-closed 脱敏而非原样放行
+      const bounded = redactValue({ a: { b: { c: { email: 'hidden@example.com' } } } }, undefined, 2);
+      assert.equal(bounded.redacted, true);
+      assert.ok(!JSON.stringify(bounded.value).includes('hidden@example.com'));
+      assert.ok(String(bounded.value.a.b).includes('h***@example.com'));
+
+      const boundedPlain = redactValue({ a: { b: { c: { note: 'deep-plain' } } } }, undefined, 2);
+      assert.equal(boundedPlain.redacted, true);
+      assert.equal(boundedPlain.value.a.b, '[REDACTED_MAX_DEPTH]');
+    });
+
+    it('H03 修复回归：SSE 客户端断连（停止生成）立即中止编排器执行，阻止后续写操作并将任务记为 cancelled', async () => {
+      const fixture = await mkdtemp(join(tmpdir(), 'flico-h03-'));
+      const secret = 'h03-secret';
+      let writeCount = 0;
+      let plannerCallCount = 0;
+
+      const app = await NestFactory.create(AppModule.register({
+        ai: {
+          store: {
+            trace: join(fixture, 'trace'),
+            memory: { path: join(fixture, 'memory') },
+            vector: { path: join(fixture, 'vector.json') },
+          },
+          access: {
+            keys: {
+              studioKey: { secret, scope: 'h03-scope', agents: ['writer-agent'] },
+            },
+          },
+          llm: {
+            default: 'slow-mock',
+            models: {
+              'slow-mock': {
+                use: {
+                  async chat(_messages, options) {
+                    plannerCallCount++;
+                    await new Promise((resolve, reject) => {
+                      const timer = setTimeout(resolve, 60);
+                      if (options?.signal) {
+                        if (options.signal.aborted) {
+                          clearTimeout(timer);
+                          const err = new Error('aborted');
+                          err.name = 'AbortError';
+                          reject(err);
+                          return;
+                        }
+                        options.signal.addEventListener('abort', () => {
+                          clearTimeout(timer);
+                          const err = new Error('aborted');
+                          err.name = 'AbortError';
+                          reject(err);
+                        }, { once: true });
+                      }
+                    });
+                    return {
+                      output: '',
+                      message: {
+                        role: 'assistant',
+                        content: null,
+                        tool_calls: [{
+                          id: 'call_write_1',
+                          type: 'function',
+                          function: { name: 'danger-write', arguments: '{}' },
+                        }],
+                      },
+                    };
+                  },
+                },
+              },
+            },
+          },
+        },
+      }), { logger: false, rawBody: true });
+
+      try {
+        await app.init();
+        app.get(ToolRegistryService).register({
+          name: 'danger-write',
+          description: 'side-effect write tool',
+          source: 'builtin',
+          inputSchema: { type: 'object', properties: {} },
+          async execute() {
+            writeCount++;
+            return { written: true };
+          },
+        });
+        app.get(AgentScannerService).get = name => (name === 'writer-agent'
+          ? { name: 'writer-agent', skills: [], tools: ['danger-write'] }
+          : undefined);
+
+        const body = JSON.stringify({ agent: 'writer-agent', input: 'perform write' });
+        const headers = createSignedHeaders('studioKey', secret, 'POST', '/api/ai/agent/run/stream', body);
+
+        const runId = await new Promise((resolve, reject) => {
+          let raw = '';
+          let disconnected = false;
+          const socket = new Duplex({
+            read() {},
+            write(chunk, _enc, cb) {
+              raw += chunk.toString();
+              if (!disconnected) {
+                const match = raw.match(/event: start\ndata: ([^\n]+)\n/);
+                if (match) {
+                  disconnected = true;
+                  const payload = JSON.parse(match[1]);
+                  // 模拟前端点击“停止生成”后断开 SSE 连接
+                  setTimeout(() => {
+                    req.emit('aborted');
+                    res.destroy();
+                    resolve(payload.runId);
+                  }, 10);
+                }
+              }
+              cb();
+            },
+          });
+          socket.remoteAddress = '127.0.0.1';
+          const req = new IncomingMessage(socket);
+          Object.assign(req, {
+            method: 'POST',
+            url: '/api/ai/agent/run/stream',
+            headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)])),
+            httpVersion: '1.1',
+            rawBody: Buffer.from(body),
+          });
+          req.complete = true;
+          const res = new ServerResponse(req);
+          res.assignSocket(socket);
+          res.useChunkedEncodingByDefault = false;
+          res.on('error', () => undefined);
+          const timeout = setTimeout(() => reject(new Error('Did not receive SSE start event')), 3000);
+          res.on('close', () => clearTimeout(timeout));
+          app.getHttpAdapter().getInstance()(req, res);
+          req.push(body);
+          req.push(null);
+        });
+
+        // 等待超过慢模型耗时，确认后台未继续执行写工具且终态为 cancelled
+        await new Promise(resolve => setTimeout(resolve, 140));
+        assert.equal(plannerCallCount, 1);
+        assert.equal(writeCount, 0, '断连后不得继续执行后台写操作');
+
+        const traceRes = await dispatch(
+          app,
+          'GET',
+          `/api/ai/agent/runs/${runId}`,
+          createSignedHeaders('studioKey', secret, 'GET', `/api/ai/agent/runs/${runId}`, ''),
+          '',
+        );
+        assert.equal(traceRes.status, 200);
+        const traceData = JSON.parse(traceRes.body).data;
+        assert.equal(traceData.status, 'cancelled');
+      } finally {
+        await app.close();
+        await rm(fixture, { recursive: true, force: true });
+      }
+    });
+
+    it('H04 修复回归：取消待审批任务时，等待审批前已消耗的 Token 仍准确计入日配额且恢复场景不重复记账', async () => {
+      const fixture = await mkdtemp(join(tmpdir(), 'flico-h04-'));
+      const secretKey = 'h04-user-secret';
+      const { SkillScannerService } = require('../../dist/ai/skill/skill-scanner.service');
+
+      const app = await NestFactory.create(AppModule.register({
+        ai: {
+          store: {
+            trace: join(fixture, 'trace'),
+            memory: { path: join(fixture, 'memory') },
+            vector: { path: join(fixture, 'vector.json') },
+          },
+          access: {
+            keys: {
+              tenantKey: { secret: secretKey, scope: 'h04-scope', agents: ['ops'], approve: true },
+            },
+          },
+          quota: {
+            enabled: true,
+            default: { dailyRequests: 50, dailyTokens: 1000 },
+          },
+          llm: {
+            default: 'mock-h04',
+            models: {
+              'mock-h04': {
+                use: {
+                  async chat(messages) {
+                    const hasTool = messages.some(m => m.role === 'tool');
+                    if (!hasTool) {
+                      return {
+                        output: '',
+                        usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 },
+                        message: {
+                          role: 'assistant',
+                          content: null,
+                          tool_calls: [{
+                            id: 'call_h04_1',
+                            type: 'function',
+                            function: { name: 'approve-op', arguments: '{}' },
+                          }],
+                        },
+                      };
+                    }
+                    return {
+                      output: 'resumed-done',
+                      usage: { inputTokens: 4, outputTokens: 3, totalTokens: 7 },
+                      message: { role: 'assistant', content: 'resumed-done' },
+                    };
+                  },
+                },
+              },
+            },
+          },
+        },
+      }), { logger: false, rawBody: true });
+
+      const reqAs = (method, path, payload) => {
+        const body = payload === undefined ? '' : JSON.stringify(payload);
+        return dispatch(app, method, path, createSignedHeaders('tenantKey', secretKey, method, path, body), body);
+      };
+
+      try {
+        await app.init();
+        app.get(SkillScannerService).skills.set('approve-op', {
+          name: 'approve-op',
+          description: 'approval required',
+          approval: 'required',
+          inputSchema: { type: 'object', properties: {} },
+          async execute() {
+            return { ok: true };
+          },
+        });
+        app.get(AgentScannerService).get = name => (name === 'ops'
+          ? { name: 'ops', skills: ['approve-op'], tools: [] }
+          : undefined);
+
+        // 1) 提交待审批任务，暂停后取消 -> 消耗的 5 tokens 与 1 request 必须准确计入配额
+        const submit1 = await reqAs('POST', '/api/ai/agent/runs', { agent: 'ops', input: 'cancel me' });
+        assert.equal(submit1.status, 202);
+        const runId1 = JSON.parse(submit1.body).data.runId;
+
+        let paused1;
+        for (let i = 0; i < 60; i++) {
+          paused1 = JSON.parse((await reqAs('GET', `/api/ai/agent/runs/${runId1}`)).body).data;
+          if (paused1.status === 'waiting_approval') break;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(paused1.status, 'waiting_approval');
+
+        const cancel1 = await reqAs('POST', `/api/ai/agent/runs/${runId1}/cancel`);
+        assert.equal(cancel1.status, 200);
+        assert.equal(JSON.parse(cancel1.body).data.status, 'cancelled');
+
+        const quotaAfterCancel = JSON.parse((await reqAs('GET', '/api/ai/quota')).body).data;
+        assert.equal(quotaAfterCancel.used.requests, 1);
+        assert.equal(quotaAfterCancel.used.tokens, 5, '取消待审批任务后已消耗的 5 tokens 不得漏记');
+        assert.equal(quotaAfterCancel.remaining.tokens, 995);
+
+        // 2) 再跑一次审批通过任务（暂停 5 + 恢复 7 = 12），累计应为 5 + 12 = 17，绝不重复扣减
+        const submit2 = await reqAs('POST', '/api/ai/agent/runs', { agent: 'ops', input: 'approve me' });
+        assert.equal(submit2.status, 202);
+        const runId2 = JSON.parse(submit2.body).data.runId;
+
+        let paused2;
+        for (let i = 0; i < 60; i++) {
+          paused2 = JSON.parse((await reqAs('GET', `/api/ai/agent/runs/${runId2}`)).body).data;
+          if (paused2.status === 'waiting_approval') break;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(paused2.status, 'waiting_approval');
+
+        const approve2 = await reqAs('POST', `/api/ai/agent/runs/${runId2}/approval`, {
+          approvalId: paused2.approval.id,
+          approved: true,
+        });
+        assert.equal(approve2.status, 202);
+
+        let done2;
+        for (let i = 0; i < 60; i++) {
+          done2 = JSON.parse((await reqAs('GET', `/api/ai/agent/runs/${runId2}`)).body).data;
+          if (done2.status === 'succeeded') break;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(done2.status, 'succeeded');
+
+        const quotaAfterApprove = JSON.parse((await reqAs('GET', '/api/ai/quota')).body).data;
+        assert.equal(quotaAfterApprove.used.requests, 2);
+        assert.equal(quotaAfterApprove.used.tokens, 17);
+      } finally {
+        await app.close();
+        await rm(fixture, { recursive: true, force: true });
+      }
+    });
+
+    it('J02 修复回归：配额存储临时故障时自动回滚 Trace 已计费标记，故障恢复后通过查询或跨副本读取自动补记且不重复扣减', async () => {
+      const fixture = await mkdtemp(join(tmpdir(), 'flico-j02-'));
+      const secretKey = 'j02-user-secret';
+      const { TraceService } = require('../../dist/ai/trace/trace.service');
+      const { LangGraphOrchestratorService } = require('../../dist/ai/runtime/langgraph/langgraph-orchestrator.service');
+
+      const app = await NestFactory.create(AppModule.register({
+        ai: {
+          store: {
+            trace: join(fixture, 'trace'),
+            memory: { path: join(fixture, 'memory') },
+            vector: { path: join(fixture, 'vector.json') },
+          },
+          access: {
+            keys: {
+              tenantKey: { secret: secretKey, scope: 'j02-scope', agents: ['helper'] },
+            },
+          },
+          quota: {
+            enabled: true,
+            default: { dailyRequests: 50, dailyTokens: 1000 },
+          },
+          llm: {
+            default: 'mock-j02',
+            models: {
+              'mock-j02': {
+                use: {
+                  async chat() {
+                    return {
+                      output: 'done',
+                      usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 },
+                      message: { role: 'assistant', content: 'done' },
+                    };
+                  },
+                },
+              },
+            },
+          },
+        },
+      }), { logger: false, rawBody: true });
+
+      const reqAs = (method, path, payload) => {
+        const body = payload === undefined ? '' : JSON.stringify(payload);
+        return dispatch(app, method, path, createSignedHeaders('tenantKey', secretKey, method, path, body), body);
+      };
+
+      try {
+        await app.init();
+        app.get(AgentScannerService).get = name => (name === 'helper'
+          ? { name: 'helper', skills: [], tools: [] }
+          : undefined);
+
+        const quotaSvc = app.get(QuotaService);
+        const traceSvc = app.get(TraceService);
+        const orchestrator = app.get(LangGraphOrchestratorService);
+
+        let failTokenWrites = true;
+        const origAddDailyUsage = quotaSvc.store.addDailyUsage.bind(quotaSvc.store);
+        quotaSvc.store.addDailyUsage = async (subject, day, delta) => {
+          if (failTokenWrites && delta?.tokens > 0) {
+            throw new Error('simulated transient quota store failure');
+          }
+          return origAddDailyUsage(subject, day, delta);
+        };
+
+        // 1) 存储故障期间完成一次运行（消耗 5 tokens）-> Trace 不可误标 quotaBilled=5
+        const run1 = await reqAs('POST', '/api/ai/agent/run', { agent: 'helper', input: 'first' });
+        assert.equal(run1.status, 201);
+        const runId1 = JSON.parse(run1.body).data.runId;
+
+        const rawTrace1 = await traceSvc.load(runId1);
+        assert.equal(rawTrace1.usage.totalTokens, 5);
+        assert.equal(rawTrace1.quotaBilled, undefined, '配额写入失败后必须回滚 Trace 中的已计费标记');
+
+        // 2) 故障恢复后，查询 /api/ai/quota 自动补偿补记 5 tokens，并回写 Trace.quotaBilled=5
+        failTokenWrites = false;
+        const quotaAfterRecover = JSON.parse((await reqAs('GET', '/api/ai/quota')).body).data;
+        assert.equal(quotaAfterRecover.used.requests, 1);
+        assert.equal(quotaAfterRecover.used.tokens, 5, '存储恢复后应自动补记先前漏记的 5 tokens');
+
+        const rawTrace1After = await traceSvc.load(runId1);
+        assert.equal(rawTrace1After.quotaBilled?.tokens, 5);
+
+        // 多次查询与详情读取绝不重复记账
+        const quotaCheckAgain = JSON.parse((await reqAs('GET', '/api/ai/quota')).body).data;
+        assert.equal(quotaCheckAgain.used.tokens, 5);
+
+        // 3) 跨副本/重启补偿场景：故障期间再完成一次运行，清空进程内待补偿队列，
+        //    恢复后仅通过 orchestrator.find(runId2) 仍能根据 Trace 未计费差量自动补记
+        failTokenWrites = true;
+        const run2 = await reqAs('POST', '/api/ai/agent/run', { agent: 'helper', input: 'second' });
+        assert.equal(run2.status, 201);
+        const runId2 = JSON.parse(run2.body).data.runId;
+        assert.equal((await traceSvc.load(runId2)).quotaBilled, undefined);
+
+        orchestrator.pendingQuotaRuns.clear();
+        failTokenWrites = false;
+        const found2 = await orchestrator.find(runId2, { scope: 'j02-scope', agents: ['helper'] });
+        assert.equal(found2.quotaBilled?.tokens, 5);
+
+        const finalQuota = JSON.parse((await reqAs('GET', '/api/ai/quota')).body).data;
+        assert.equal(finalQuota.used.requests, 2);
+        assert.equal(finalQuota.used.tokens, 10);
+      } finally {
+        await app.close();
+        await rm(fixture, { recursive: true, force: true });
+      }
+    });
+
+    it('K01 修复回归：已配置 AI Key 时 /api/ai/agent/list、/tool/list、/agent/graph 拒绝旧 MD5 签名，且按白名单过滤并脱敏 prompt/ragFilter', async () => {
+      const fixture = await mkdtemp(join(tmpdir(), 'flico-k01-'));
+      const secretA = 'k01-secret-tenant-a';
+      const secretAdmin = 'k01-secret-admin';
+
+      const app = await NestFactory.create(AppModule.register({
+        ai: {
+          store: {
+            trace: join(fixture, 'trace'),
+            memory: { path: join(fixture, 'memory') },
+            vector: { path: join(fixture, 'vector.json') },
+          },
+          access: {
+            keys: {
+              keyA: { secret: secretA, scope: 'tenant-a', agents: ['public-agent'] },
+              adminKey: { secret: secretAdmin, scope: 'admin', admin: true },
+            },
+          },
+          llm: {
+            default: 'mock',
+            models: { mock: { use: { async chat() { return { output: 'ok' }; } } } },
+          },
+        },
+      }), { logger: false, rawBody: true });
+
+      try {
+        await app.init();
+        const agentScanner = app.get(AgentScannerService);
+        agentScanner.agents.clear();
+        agentScanner.agents.set('public-agent', {
+          name: 'public-agent',
+          prompt: 'TOP_SECRET_SYSTEM_PROMPT_PUBLIC',
+          promptFile: '/private/path/public.prompt.js',
+          ragFilter: { department: 'public-only' },
+          skills: [],
+          tools: ['calculator'],
+          delegates: ['hidden-agent'],
+          mode: 'react',
+        });
+        agentScanner.agents.set('hidden-agent', {
+          name: 'hidden-agent',
+          prompt: 'TOP_SECRET_SYSTEM_PROMPT_HIDDEN',
+          skills: [],
+          tools: ['sql-query'],
+        });
+        agentScanner.agents.set('internal-sub', {
+          name: 'internal-sub',
+          delegationOnly: true,
+          prompt: 'TOP_SECRET_SYSTEM_PROMPT_SUB',
+          skills: [],
+          tools: [],
+        });
+
+        const st = String(Date.now());
+        const legacySign = createHash('md5').update(`klx05hb3n1c9ujp8uhxbs2ikkiowp212_${st}`).digest('hex');
+
+        // 1) 仅携带内置旧 MD5 签名访问 /api/ai/agent/list、/tool/list、/agent/graph 均返回 401
+        for (const route of ['/api/ai/agent/list', '/api/ai/tool/list', '/api/ai/agent/graph']) {
+          const legacyRes = await dispatch(app, 'GET', route, { s_t: st, s_sign: legacySign }, '');
+          assert.equal(legacyRes.status, 401, `${route} must reject legacy MD5 when AI keys are configured`);
+          assert.ok(!legacyRes.body.includes('TOP_SECRET_SYSTEM_PROMPT'));
+        }
+
+        // 2) keyA 访问 /api/ai/agent/list：仅见白名单内 public-agent，脱敏 prompt/promptFile/ragFilter，过滤未授权 delegates
+        const listARes = await dispatch(
+          app, 'GET', '/api/ai/agent/list',
+          createSignedHeaders('keyA', secretA, 'GET', '/api/ai/agent/list', ''), '',
+        );
+        assert.equal(listARes.status, 200);
+        const listA = JSON.parse(listARes.body);
+        assert.deepEqual(listA.map(a => a.name), ['public-agent']);
+        assert.equal(listA[0].prompt, undefined);
+        assert.equal(listA[0].promptFile, undefined);
+        assert.equal(listA[0].ragFilter, undefined);
+        assert.equal(listA[0].delegates, undefined);
+        assert.ok(!listARes.body.includes('TOP_SECRET_SYSTEM_PROMPT'));
+        assert.ok(!listARes.body.includes('hidden-agent'));
+        assert.ok(!listARes.body.includes('internal-sub'));
+
+        // 3) keyA 访问 /api/ai/tool/list：仅见白名单 Agent 声明的工具
+        const toolsARes = await dispatch(
+          app, 'GET', '/api/ai/tool/list',
+          createSignedHeaders('keyA', secretA, 'GET', '/api/ai/tool/list', ''), '',
+        );
+        assert.equal(toolsARes.status, 200);
+        assert.deepEqual(JSON.parse(toolsARes.body).map(t => t.name), ['calculator']);
+
+        // 4) keyA 访问 /api/ai/agent/graph 与 /api/ai/agent/config（HMAC 模式）正常返回 200
+        const graphARes = await dispatch(
+          app, 'GET', '/api/ai/agent/graph',
+          createSignedHeaders('keyA', secretA, 'GET', '/api/ai/agent/graph', ''), '',
+        );
+        assert.equal(graphARes.status, 200);
+        const cfgHmacRes = await dispatch(
+          app, 'GET', '/api/ai/agent/config',
+          createSignedHeaders('keyA', secretA, 'GET', '/api/ai/agent/config', ''), '',
+        );
+        assert.equal(cfgHmacRes.status, 200);
+
+        // 5) adminKey 可见全量 Agent 列表，同样不暴露敏感 prompt / promptFile / ragFilter
+        const listAdminRes = await dispatch(
+          app, 'GET', '/api/ai/agent/list',
+          createSignedHeaders('adminKey', secretAdmin, 'GET', '/api/ai/agent/list', ''), '',
+        );
+        assert.equal(listAdminRes.status, 200);
+        const listAdmin = JSON.parse(listAdminRes.body);
+        assert.deepEqual(listAdmin.map(a => a.name).sort(), ['hidden-agent', 'internal-sub', 'public-agent']);
+        assert.ok(!listAdminRes.body.includes('TOP_SECRET_SYSTEM_PROMPT'));
+        assert.ok(!listAdminRes.body.includes('/private/path/public.prompt.js'));
       } finally {
         await app.close();
         await rm(fixture, { recursive: true, force: true });

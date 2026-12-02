@@ -28,6 +28,10 @@ interface TraceStoreOptions {
   namespace?: string;
   prefix?: string;
   ttlMs?: number;
+  lockTtlMs?: number;
+  lockRenewIntervalMs?: number;
+  lockTimeoutMs?: number;
+  lockTimeoutSeconds?: number;
   client?: RedisLikeClient;
   use?: TraceStore | ((config: ConfigService) => TraceStore | Promise<TraceStore>);
 }
@@ -39,6 +43,7 @@ interface MemoryStoreConfigOptions {
   prefix?: string;
   ttlMs?: number;
   lockTtlMs?: number;
+  lockRenewIntervalMs?: number;
   lockTimeoutMs?: number;
   lockTimeoutSeconds?: number;
   client?: RedisLikeClient;
@@ -144,11 +149,17 @@ export async function resolveTraceStore(config: ConfigService, connection?: Knex
     return store;
   }
   if (!settings?.driver || settings.driver === 'file') {
-    return new FileTraceStore(resolveTraceStorePath(config));
+    return new FileTraceStore(resolveTraceStorePath(config), {
+      lockTtlMs: settings?.lockTtlMs,
+      lockRenewIntervalMs: settings?.lockRenewIntervalMs,
+      lockTimeoutMs: settings?.lockTimeoutMs,
+    });
   }
   const namespace = validateNamespace(settings.namespace, 'ai.store.trace');
   if (settings.driver === 'mysql') {
-    return new MysqlTraceStore(requireMysqlConnection(connection, 'ai.store.trace'), namespace);
+    return new MysqlTraceStore(requireMysqlConnection(connection, 'ai.store.trace'), namespace, {
+      lockTimeoutSeconds: settings.lockTimeoutSeconds,
+    });
   }
   if (settings.driver === 'redis') {
     if (!settings.client || typeof settings.client.get !== 'function' || typeof settings.client.set !== 'function') {
@@ -158,6 +169,9 @@ export async function resolveTraceStore(config: ConfigService, connection?: Knex
       namespace,
       prefix: settings.prefix,
       ttlMs: settings.ttlMs,
+      lockTtlMs: settings.lockTtlMs,
+      lockRenewIntervalMs: settings.lockRenewIntervalMs,
+      lockTimeoutMs: settings.lockTimeoutMs,
     });
   }
   throw new Error('Unsupported ai.store.trace.driver');
@@ -201,6 +215,7 @@ export async function resolveMemoryStore(config: ConfigService, connection?: Kne
       prefix: settings.prefix,
       ttlMs: settings.ttlMs,
       lockTtlMs: settings.lockTtlMs,
+      lockRenewIntervalMs: settings.lockRenewIntervalMs,
       lockTimeoutMs: settings.lockTimeoutMs,
     });
   }

@@ -32,6 +32,7 @@ import {
   RuntimeEvent,
 } from './contracts';
 import { resolveQuotaConfig } from './governance/load-quota-config';
+import { isQuotaAdmitted, markQuotaAdmitted } from './governance/quota.guard';
 import { QuotaService } from './governance/quota.service';
 import { GuardrailService } from './guardrail/guardrail.service';
 import {
@@ -150,17 +151,25 @@ function resolveAgentRun(body: AgentRunRequest): { agent: string; input: unknown
   };
 }
 
-function resolveEffectiveRunAccess(access: AgentRunAccess | undefined, bodyUserId?: string): AgentRunAccess | undefined {
-  if (!bodyUserId) {
-    return access;
+function resolveEffectiveRunAccess(
+  access: AgentRunAccess | undefined,
+  bodyUserId?: string,
+  request?: Request,
+): AgentRunAccess | undefined {
+  let effective = access;
+  if (bodyUserId) {
+    if (access?.userId && access.userId !== bodyUserId && access.admin !== true) {
+      throw new ForbiddenException('Cannot override authenticated userId');
+    }
+    effective = {
+      ...(access ?? {}),
+      userId: bodyUserId,
+    };
   }
-  if (access?.userId && access.userId !== bodyUserId && access.admin !== true) {
-    throw new ForbiddenException('Cannot override authenticated userId');
+  if (isQuotaAdmitted(request)) {
+    return markQuotaAdmitted({ ...(effective ?? {}) });
   }
-  return {
-    ...(access ?? {}),
-    userId: bodyUserId,
-  };
+  return effective;
 }
 
 function resolveChatMessages(body: ChatRequest): { messages: LlmMessage[]; model?: string; tools?: unknown[] } {
@@ -276,10 +285,18 @@ export class AiController {
     }
 
     let result: LlmChatResult;
+    let executedModel: string | undefined;
     if (this.planner) {
-      result = await this.planner.chat(preparedMessages.messages, { model, tools });
+      result = await this.planner.chat(preparedMessages.messages, {
+        model,
+        tools,
+        onResolvedModel: (resolvedKey) => {
+          executedModel = resolvedKey;
+        },
+      });
     } else {
       const resolved = resolveLlm(this.configService, model);
+      executedModel = resolved.modelKey;
       if (resolved.kind === 'custom') {
         const res = await resolved.provider.chat(preparedMessages.messages, { model, tools });
         if (Symbol.asyncIterator in res) {
@@ -308,7 +325,8 @@ export class AiController {
     }
 
     result = this.applyChatOutputGuardrail(result);
-    const pricing = resolveModelPricing(this.configService, model);
+    const actualModel = executedModel ?? result.model ?? model;
+    const pricing = resolveModelPricing(this.configService, actualModel);
     const cost = result.usage && pricing ? calculateUsageCost(result.usage, pricing) : undefined;
     if (cost) {
       result = { ...result, cost };
@@ -321,7 +339,7 @@ export class AiController {
       ).catch(() => undefined);
     }
     this.telemetry?.recordChatSpan({
-      model: model ?? 'default',
+      model: actualModel ?? 'default',
       scope: access?.scope,
       startedAtMs,
       endedAtMs: Date.now(),
@@ -348,31 +366,50 @@ export class AiController {
 
     const bufferOutput = Boolean(this.guardrail?.requiresOutputBuffering());
     const access = request?.agentRunAccess;
+    const streamAbort = new AbortController();
+    const onClientDisconnect = () => {
+      if (!streamAbort.signal.aborted) {
+        streamAbort.abort(new Error('Client disconnected'));
+      }
+    };
+    const onResponseClose = () => {
+      if (!response.writableEnded) {
+        onClientDisconnect();
+      }
+    };
+    request?.on('aborted', onClientDisconnect);
+    response.on('close', onResponseClose);
 
     if (this.planner) {
       resolveLlmCandidates(this.configService, model);
       this.initSseResponse(response);
       const heartbeat = this.startHeartbeat(response);
       try {
+        let executedModel: string | undefined;
         let result = await this.planner.chatStream(preparedMessages.messages, {
           model,
           tools,
+          signal: streamAbort.signal,
+          onResolvedModel: (resolvedKey) => {
+            executedModel = resolvedKey;
+          },
           onDelta: (content) => {
-            if (!bufferOutput) {
+            if (!bufferOutput && !streamAbort.signal.aborted && !response.writableEnded) {
               this.sendSseEvent(response, 'delta', { content });
             }
           },
           resetDelta: () => {
-            if (!bufferOutput) {
+            if (!bufferOutput && !streamAbort.signal.aborted && !response.writableEnded) {
               this.sendSseEvent(response, 'delta_reset', {});
             }
           },
         });
         result = this.applyChatOutputGuardrail(result);
-        const pricing = resolveModelPricing(this.configService, model);
+        const actualModel = executedModel ?? result.model ?? model;
+        const pricing = resolveModelPricing(this.configService, actualModel);
         const cost = result.usage && pricing ? calculateUsageCost(result.usage, pricing) : undefined;
         if (cost) result = { ...result, cost };
-        if (bufferOutput && result.output) {
+        if (bufferOutput && result.output && !streamAbort.signal.aborted && !response.writableEnded) {
           this.sendSseEvent(response, 'delta', { content: result.output });
         }
         if (result.usage?.totalTokens || cost?.totalCost) {
@@ -382,7 +419,7 @@ export class AiController {
           ).catch(() => undefined);
         }
         this.telemetry?.recordChatSpan({
-          model: model ?? 'default',
+          model: actualModel ?? 'default',
           scope: access?.scope,
           startedAtMs,
           endedAtMs: Date.now(),
@@ -391,12 +428,18 @@ export class AiController {
           stream: true,
           outputPreview: result.output,
         });
-        this.sendSseEvent(response, 'done', result);
+        if (!streamAbort.signal.aborted && !response.writableEnded) {
+          this.sendSseEvent(response, 'done', result);
+        }
       } catch {
-        this.sendSseEvent(response, 'error', { success: false, message: 'Chat stream failed', code: 500 });
+        if (!streamAbort.signal.aborted && !response.writableEnded) {
+          this.sendSseEvent(response, 'error', { success: false, message: 'Chat stream failed', code: 500 });
+        }
       } finally {
         clearInterval(heartbeat);
-        response.end();
+        request?.off('aborted', onClientDisconnect);
+        response.off('close', onResponseClose);
+        if (!response.writableEnded) response.end();
       }
       return;
     }
@@ -406,39 +449,95 @@ export class AiController {
     const heartbeat = this.startHeartbeat(response);
     try {
       let output = '';
+      let finalResult: LlmChatResult;
       if (resolved.kind === 'custom') {
-        const result = await resolved.provider.chat(preparedMessages.messages, { model, tools, stream: true });
+        const result = await resolved.provider.chat(preparedMessages.messages, {
+          model,
+          tools,
+          stream: true,
+          signal: streamAbort.signal,
+        });
         if (Symbol.asyncIterator in result) {
           for await (const chunk of result) {
+            if (streamAbort.signal.aborted) break;
             output += chunk;
-            if (!bufferOutput) this.sendSseEvent(response, 'delta', { content: chunk });
+            if (!bufferOutput && !response.writableEnded) this.sendSseEvent(response, 'delta', { content: chunk });
           }
-          const finalResult = this.applyChatOutputGuardrail({ output });
-          if (bufferOutput && finalResult.output) this.sendSseEvent(response, 'delta', { content: finalResult.output });
-          this.sendSseEvent(response, 'done', finalResult);
+          finalResult = { output };
         } else {
-          const finalResult = this.applyChatOutputGuardrail(result);
-          if (finalResult.output) this.sendSseEvent(response, 'delta', { content: finalResult.output });
-          this.sendSseEvent(response, 'done', finalResult);
+          finalResult = result;
+          if (!bufferOutput && finalResult.output && !streamAbort.signal.aborted && !response.writableEnded) {
+            this.sendSseEvent(response, 'delta', { content: finalResult.output });
+          }
         }
       } else {
-        const stream = await resolved.model.stream(toLangChainMessages(preparedMessages.messages));
+        const stream = await resolved.model.stream(toLangChainMessages(preparedMessages.messages), {
+          signal: streamAbort.signal,
+        });
+        let aggregated: { concat?: (c: unknown) => unknown; usage_metadata?: { input_tokens: number; output_tokens: number; total_tokens: number } } | undefined;
+        let lastUsage: { input_tokens: number; output_tokens: number; total_tokens: number } | undefined;
         for await (const chunk of stream) {
+          if (streamAbort.signal.aborted) break;
+          if (chunk && typeof (chunk as { concat?: unknown }).concat === 'function') {
+            aggregated = (aggregated ? (aggregated.concat as (c: unknown) => typeof aggregated)(chunk) : chunk) as typeof aggregated;
+          } else if (chunk && typeof chunk === 'object' && (chunk as { usage_metadata?: typeof lastUsage }).usage_metadata) {
+            lastUsage = (chunk as { usage_metadata?: typeof lastUsage }).usage_metadata;
+          }
           const text = typeof chunk.content === 'string' ? chunk.content : '';
           if (text) {
             output += text;
-            if (!bufferOutput) this.sendSseEvent(response, 'delta', { content: text });
+            if (!bufferOutput && !response.writableEnded) this.sendSseEvent(response, 'delta', { content: text });
           }
         }
-        const finalResult = this.applyChatOutputGuardrail({ output });
-        if (bufferOutput && finalResult.output) this.sendSseEvent(response, 'delta', { content: finalResult.output });
+        const metadata = aggregated?.usage_metadata ?? lastUsage;
+        const usage = metadata ? {
+          inputTokens: metadata.input_tokens,
+          outputTokens: metadata.output_tokens,
+          totalTokens: metadata.total_tokens,
+        } : undefined;
+        finalResult = {
+          output,
+          message: { role: 'assistant', content: output },
+          ...(usage ? { usage } : {}),
+        };
+      }
+
+      finalResult = this.applyChatOutputGuardrail(finalResult);
+      const actualModel = resolved.modelKey ?? finalResult.model ?? model;
+      const pricing = resolveModelPricing(this.configService, actualModel);
+      const cost = finalResult.usage && pricing ? calculateUsageCost(finalResult.usage, pricing) : undefined;
+      if (cost) finalResult = { ...finalResult, cost };
+      if (bufferOutput && finalResult.output && !streamAbort.signal.aborted && !response.writableEnded) {
+        this.sendSseEvent(response, 'delta', { content: finalResult.output });
+      }
+      if (finalResult.usage?.totalTokens || cost?.totalCost) {
+        await this.quotaService?.recordUsage(
+          { scope: access?.scope, keyId: access?.keyId, userId: access?.userId, accessQuota: access?.quota },
+          { tokens: finalResult.usage?.totalTokens, cost: cost?.totalCost },
+        ).catch(() => undefined);
+      }
+      this.telemetry?.recordChatSpan({
+        model: actualModel ?? 'default',
+        scope: access?.scope,
+        startedAtMs,
+        endedAtMs: Date.now(),
+        usage: finalResult.usage,
+        cost,
+        stream: true,
+        outputPreview: finalResult.output,
+      });
+      if (!streamAbort.signal.aborted && !response.writableEnded) {
         this.sendSseEvent(response, 'done', finalResult);
       }
     } catch {
-      this.sendSseEvent(response, 'error', { success: false, message: 'Chat stream failed', code: 500 });
+      if (!streamAbort.signal.aborted && !response.writableEnded) {
+        this.sendSseEvent(response, 'error', { success: false, message: 'Chat stream failed', code: 500 });
+      }
     } finally {
       clearInterval(heartbeat);
-      response.end();
+      request?.off('aborted', onClientDisconnect);
+      response.off('close', onResponseClose);
+      if (!response.writableEnded) response.end();
     }
   }
 
@@ -448,7 +547,7 @@ export class AiController {
     @Req() request?: Request,
   ): Promise<{ success: true; data: RunResult }> {
     const { agent, input, threadId, userId } = resolveAgentRun(body);
-    const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId);
+    const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId, request);
     const result = await this.orchestrator.run(agent, input, undefined, threadId, effectiveAccess);
     return { success: true, data: result };
   }
@@ -460,10 +559,39 @@ export class AiController {
     @Req() request?: Request,
   ): Promise<void> {
     const { agent, input, threadId, userId } = resolveAgentRun(body);
-    const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId);
+    const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId, request);
     let heartbeat: NodeJS.Timeout | undefined;
+    let activeRunId: string | undefined;
+    const streamAbort = new AbortController();
+
+    const onClientDisconnect = () => {
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = undefined;
+      }
+      if (!streamAbort.signal.aborted) {
+        streamAbort.abort(new Error('Client disconnected'));
+      }
+      if (activeRunId) {
+        void this.orchestrator.cancel(activeRunId, effectiveAccess).catch(() => undefined);
+      }
+    };
+    const onResponseClose = () => {
+      if (!response.writableEnded) {
+        onClientDisconnect();
+      }
+    };
+    request?.on('aborted', onClientDisconnect);
+    response.on('close', onResponseClose);
+
     try {
       const result = await this.orchestrator.run(agent, input, (event: RuntimeEvent) => {
+        if (event.type === 'start') {
+          activeRunId = event.runId;
+        }
+        if (streamAbort.signal.aborted || response.writableEnded || response.destroyed) {
+          return;
+        }
         if (!response.headersSent) {
           this.initSseResponse(response);
           heartbeat = this.startHeartbeat(response);
@@ -489,14 +617,23 @@ export class AiController {
           return;
         }
         this.sendSseEvent(response, 'step', event.step);
-      }, threadId, effectiveAccess);
+      }, threadId, effectiveAccess, streamAbort.signal);
 
+      if (streamAbort.signal.aborted || response.writableEnded || response.destroyed) {
+        return;
+      }
       if (!response.headersSent) {
         this.initSseResponse(response);
       }
       this.sendSseEvent(response, 'done', { success: true, data: result });
       response.end();
     } catch (error) {
+      if (streamAbort.signal.aborted || response.writableEnded || response.destroyed) {
+        if (!response.writableEnded && !response.destroyed) {
+          response.end();
+        }
+        return;
+      }
       if (!response.headersSent) {
         throw error;
       }
@@ -508,6 +645,8 @@ export class AiController {
       response.end();
     } finally {
       if (heartbeat) clearInterval(heartbeat);
+      request?.off('aborted', onClientDisconnect);
+      response.off('close', onResponseClose);
     }
   }
 
@@ -518,7 +657,7 @@ export class AiController {
     @Req() request?: Request,
   ) {
     const { agent, input, threadId, userId } = resolveAgentRun(body);
-    const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId);
+    const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId, request);
     const data = await this.orchestrator.submit(agent, input, threadId, effectiveAccess);
     return { success: true as const, data };
   }
@@ -798,6 +937,8 @@ export class AiController {
         ...checkpoint,
         messages: [],
         summary: undefined,
+        pinnedConstraints: undefined,
+        agents: undefined,
         summarizedCount: 0,
         updatedAt: Math.max(Date.now(), (checkpoint.updatedAt || 0) + 1),
       };
@@ -885,25 +1026,65 @@ export class AiController {
   }
 
   @Get('tool/list')
-  listTools(): Array<{
+  listTools(@Req() request?: Request): Array<{
     name: string;
     description: string;
     inputSchema: unknown;
     source?: string;
     approval?: 'required';
   }> {
-    return this.tools.list().map(({ name, description, inputSchema, source, approval }) => ({
-      name,
-      description,
-      inputSchema,
-      ...(source ? { source } : {}),
-      ...(approval ? { approval } : {}),
-    }));
+    const access = request?.agentRunAccess;
+    let allowedToolNames: Set<string> | undefined;
+    if (access?.agents && access.admin !== true) {
+      allowedToolNames = new Set<string>();
+      for (const agent of this.agents.list()) {
+        if (!access.agents.includes(agent.name)) continue;
+        for (const toolName of agent.tools) {
+          allowedToolNames.add(toolName);
+        }
+      }
+    }
+    return this.tools.list()
+      .filter(tool => !allowedToolNames || allowedToolNames.has(tool.name))
+      .map(({ name, description, inputSchema, source, approval }) => ({
+        name,
+        description,
+        inputSchema,
+        ...(source ? { source } : {}),
+        ...(approval ? { approval } : {}),
+      }));
   }
 
   @Get('agent/list')
-  listAgents() {
-    return this.agents.list();
+  listAgents(@Req() request?: Request) {
+    const access = request?.agentRunAccess;
+    const allowedAgents = access?.agents;
+    const isAdmin = access?.admin === true;
+    return this.agents.list()
+      .filter((agent) => {
+        if (allowedAgents && !allowedAgents.includes(agent.name)) {
+          return false;
+        }
+        if (access && !isAdmin && agent.delegationOnly) {
+          return false;
+        }
+        return true;
+      })
+      .map(({
+        prompt: _prompt,
+        promptFile: _promptFile,
+        ragFilter: _ragFilter,
+        delegates,
+        ...publicAgent
+      }) => {
+        const visibleDelegates = delegates
+          ? (allowedAgents && !isAdmin ? delegates.filter(name => allowedAgents.includes(name)) : [...delegates])
+          : undefined;
+        return {
+          ...publicAgent,
+          ...(visibleDelegates && visibleDelegates.length > 0 ? { delegates: visibleDelegates } : {}),
+        };
+      });
   }
 
   @Get('agent/config')
@@ -1233,14 +1414,19 @@ export class AiController {
   }
 
   private canAccessThread(
-    checkpoint: { scope?: string; agent?: string },
+    checkpoint: { scope?: string; agent?: string; agents?: string[] },
     access?: AgentRunAccess,
   ): boolean {
     if (checkpoint.scope !== access?.scope) {
       return false;
     }
-    if (access?.agents && checkpoint.agent && !access.agents.includes(checkpoint.agent)) {
-      return false;
+    if (access?.agents) {
+      if (checkpoint.agent && !access.agents.includes(checkpoint.agent)) {
+        return false;
+      }
+      if (Array.isArray(checkpoint.agents) && checkpoint.agents.some(name => !access.agents!.includes(name))) {
+        return false;
+      }
     }
     return true;
   }
@@ -1278,7 +1464,7 @@ export class AiController {
         code: 40402,
       }, HttpStatus.OK);
     }
-    const { scope: _scope, workerId: _workerId, continuation: _continuation, ...trace } = run;
+    const { scope: _scope, workerId: _workerId, leaseExpiresAt: _lease, continuation: _continuation, ...trace } = run;
     return trace;
   }
 }

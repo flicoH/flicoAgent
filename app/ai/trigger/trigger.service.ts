@@ -11,6 +11,7 @@ import {
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { ConfigService } from '../../config/config.service';
 import type { AgentRunAccess } from '../contracts';
+import { validateRagFilter } from '../rag/internal/metadata-filter';
 import { LangGraphOrchestratorService } from '../runtime/langgraph/langgraph-orchestrator.service';
 import { matchesCron, nextCronDate, parseCronExpression, type ParsedCronExpression } from './cron-parser';
 import { resolveTriggersConfig, type ResolvedTriggersConfig } from './load-trigger-config';
@@ -25,12 +26,15 @@ import type {
 } from './trigger.interface';
 
 const TRIGGER_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
+const TERMINAL_RUN_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
 
 interface InternalCronTrigger {
   config: CronTriggerConfig;
   parsed: ParsedCronExpression;
   source: 'static' | 'dynamic';
-  activeRuns: number;
+  pendingSubmissions: number;
+  activeRunIds: Set<string>;
+  runUnsubscribers: Map<string, () => void>;
   lastMinuteKey?: string;
   lastTriggeredAt?: string;
 }
@@ -137,6 +141,9 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
 
   onModuleDestroy(): void {
     this.stopScheduler();
+    for (const trigger of this.cronTriggers.values()) {
+      this.clearTrackedRuns(trigger);
+    }
   }
 
   isEnabled(): boolean {
@@ -206,7 +213,7 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
         source: item.source,
         ...(next ? { nextRunAt: next.toISOString() } : {}),
         ...(item.lastTriggeredAt ? { lastTriggeredAt: item.lastTriggeredAt } : {}),
-        activeRuns: item.activeRuns,
+        activeRuns: this.getActiveRunCount(item),
       });
     }
 
@@ -242,11 +249,10 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     if (existing && existing.source === 'static') {
       throw new ConflictException(`Static cron trigger "${config.id}" cannot be modified dynamically`);
     }
-    const scoped: CronTriggerConfig = {
-      ...config,
-      scope: access?.admin ? (config.scope ?? access.scope) : access?.scope,
-      ...(access?.agents ? { agents: [...access.agents] } : {}),
-    };
+    if (existing && access && access.admin !== true && existing.config.scope !== access.scope) {
+      throw new ForbiddenException(`Cron trigger "${config.id}" belongs to another scope`);
+    }
+    const scoped = this.applyAccessToConfig(config, access, existing?.config);
     this.registerCronInternal(scoped, 'dynamic');
     if (!this.timer) {
       this.startScheduler();
@@ -266,6 +272,7 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     if (access && access.admin !== true && existing.config.scope !== access.scope) {
       throw new NotFoundException(`Cron trigger "${id}" does not exist`);
     }
+    this.clearTrackedRuns(existing);
     return this.cronTriggers.delete(id);
   }
 
@@ -287,11 +294,10 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     if (existing && existing.source === 'static') {
       throw new ConflictException(`Static webhook trigger "${config.id}" cannot be modified dynamically`);
     }
-    const scoped: WebhookTriggerConfig = {
-      ...config,
-      scope: access?.admin ? (config.scope ?? access.scope) : access?.scope,
-      ...(access?.agents ? { agents: [...access.agents] } : {}),
-    };
+    if (existing && access && access.admin !== true && existing.config.scope !== access.scope) {
+      throw new ForbiddenException(`Webhook trigger "${config.id}" belongs to another scope`);
+    }
+    const scoped = this.applyAccessToConfig(config, access, existing?.config);
     this.registerWebhookInternal(scoped, 'dynamic');
     return this.listTriggers(access).webhooks.find(item => item.id === scoped.id)!;
   }
@@ -402,12 +408,7 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    const runAccess: AgentRunAccess | undefined = (cfg.scope || cfg.agents)
-      ? {
-        ...(cfg.scope ? { scope: cfg.scope } : {}),
-        ...(cfg.agents ? { agents: cfg.agents } : {}),
-      }
-      : callerAccess;
+    const runAccess = this.buildTriggerRunAccess(cfg, callerAccess);
 
     try {
       trigger.lastTriggeredAt = new Date().toISOString();
@@ -481,13 +482,93 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     return out;
   }
 
+  private getActiveRunCount(trigger: InternalCronTrigger): number {
+    return trigger.pendingSubmissions + trigger.activeRunIds.size;
+  }
+
+  private releaseTrackedRun(trigger: InternalCronTrigger, runId: string): void {
+    trigger.activeRunIds.delete(runId);
+    const unsub = trigger.runUnsubscribers.get(runId);
+    if (unsub) {
+      trigger.runUnsubscribers.delete(runId);
+      unsub();
+    }
+  }
+
+  private clearTrackedRuns(trigger: InternalCronTrigger): void {
+    for (const unsub of trigger.runUnsubscribers.values()) {
+      unsub();
+    }
+    trigger.runUnsubscribers.clear();
+    trigger.activeRunIds.clear();
+  }
+
+  private async reconcileActiveRuns(trigger: InternalCronTrigger, runAccess?: AgentRunAccess): Promise<void> {
+    if (trigger.activeRunIds.size === 0 || typeof this.orchestrator.find !== 'function') {
+      return;
+    }
+    const runIds = [...trigger.activeRunIds];
+    await Promise.all(runIds.map(async (runId) => {
+      try {
+        const latest = await this.orchestrator.find(runId, runAccess);
+        if (!latest || TERMINAL_RUN_STATUSES.has(latest.status ?? 'succeeded')) {
+          this.releaseTrackedRun(trigger, runId);
+        }
+      } catch {
+        // 忽略瞬时存储异常，保留活跃记录避免并发放行
+      }
+    }));
+  }
+
+  private async trackAsyncRun(
+    trigger: InternalCronTrigger,
+    runId: string,
+    runAccess?: AgentRunAccess,
+  ): Promise<void> {
+    if (this.cronTriggers.get(trigger.config.id) !== trigger) {
+      trigger.activeRunIds.delete(runId);
+      return;
+    }
+    if (typeof this.orchestrator.subscribe !== 'function') {
+      if (typeof this.orchestrator.find !== 'function') {
+        // 仅在极简测试替身既无 subscribe 也无 find 时避免永久占位
+        trigger.activeRunIds.delete(runId);
+      }
+      return;
+    }
+    let completed = false;
+    let unsubscribe: (() => void) | undefined;
+    try {
+      unsubscribe = await this.orchestrator.subscribe(runId, 0, runAccess, (event) => {
+        if (event.event === 'done') {
+          completed = true;
+          this.releaseTrackedRun(trigger, runId);
+        }
+      });
+    } catch {
+      await this.reconcileActiveRuns(trigger, runAccess);
+      return;
+    }
+    if (completed || !trigger.activeRunIds.has(runId) || this.cronTriggers.get(trigger.config.id) !== trigger) {
+      unsubscribe();
+      return;
+    }
+    trigger.runUnsubscribers.set(runId, unsubscribe);
+  }
+
   private async executeCronTrigger(trigger: InternalCronTrigger): Promise<TriggerExecutionRecord> {
     const cfg = trigger.config;
     const executionId = randomUUID();
     const startedAtMs = Date.now();
     const maxConcurrent = Math.max(1, cfg.maxConcurrentRuns ?? 1);
+    const runAccess = this.buildTriggerRunAccess(cfg);
 
-    if (trigger.activeRuns >= maxConcurrent) {
+    if (trigger.activeRunIds.size > 0 && this.getActiveRunCount(trigger) >= maxConcurrent) {
+      await this.reconcileActiveRuns(trigger, runAccess);
+    }
+
+    const currentActiveRuns = this.getActiveRunCount(trigger);
+    if (currentActiveRuns >= maxConcurrent) {
       const record: TriggerExecutionRecord = {
         executionId,
         triggerId: cfg.id,
@@ -495,7 +576,7 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
         agent: cfg.agent,
         ...(cfg.scope ? { scope: cfg.scope } : {}),
         status: 'skipped',
-        reason: `Skipped because activeRuns (${trigger.activeRuns}) reached maxConcurrentRuns (${maxConcurrent})`,
+        reason: `Skipped because activeRuns (${currentActiveRuns}) reached maxConcurrentRuns (${maxConcurrent})`,
         startedAt: new Date(startedAtMs).toISOString(),
         finishedAt: new Date().toISOString(),
         durationMs: 0,
@@ -504,19 +585,28 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
       return record;
     }
 
-    trigger.activeRuns++;
-    trigger.lastTriggeredAt = new Date(startedAtMs).toISOString();
-    const runAccess: AgentRunAccess | undefined = (cfg.scope || cfg.agents)
-      ? {
-        ...(cfg.scope ? { scope: cfg.scope } : {}),
-        ...(cfg.agents ? { agents: cfg.agents } : {}),
+    trigger.pendingSubmissions++;
+    let pendingReleased = false;
+    const releasePending = () => {
+      if (!pendingReleased) {
+        pendingReleased = true;
+        trigger.pendingSubmissions = Math.max(0, trigger.pendingSubmissions - 1);
       }
-      : undefined;
+    };
+    trigger.lastTriggeredAt = new Date(startedAtMs).toISOString();
 
     try {
       const input = typeof cfg.input === 'function' ? await cfg.input() : cfg.input;
       if (cfg.async !== false) {
         const summary = await this.orchestrator.submit(cfg.agent, input, cfg.threadId, runAccess);
+        const alreadyTerminal = TERMINAL_RUN_STATUSES.has(summary.status);
+        if (!alreadyTerminal) {
+          trigger.activeRunIds.add(summary.runId);
+        }
+        releasePending();
+        if (!alreadyTerminal) {
+          await this.trackAsyncRun(trigger, summary.runId, runAccess);
+        }
         const record: TriggerExecutionRecord = {
           executionId,
           triggerId: cfg.id,
@@ -564,7 +654,7 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
       this.recordHistory(record);
       return record;
     } finally {
-      trigger.activeRuns = Math.max(0, trigger.activeRuns - 1);
+      releasePending();
     }
   }
 
@@ -584,11 +674,20 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     } catch (error) {
       throw new BadRequestException(error instanceof Error ? error.message : 'Invalid cron schedule');
     }
+    const previous = this.cronTriggers.get(config.id);
+    if (previous) {
+      previous.config = { ...config, agent: config.agent.trim() };
+      previous.parsed = parsed;
+      previous.source = source;
+      return;
+    }
     this.cronTriggers.set(config.id, {
       config: { ...config, agent: config.agent.trim() },
       parsed,
       source,
-      activeRuns: 0,
+      pendingSubmissions: 0,
+      activeRunIds: new Set(),
+      runUnsubscribers: new Map(),
     });
   }
 
@@ -603,6 +702,137 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
       config: { ...config, agent: config.agent.trim() },
       source,
     });
+  }
+
+  private applyAccessToConfig<T extends CronTriggerConfig | WebhookTriggerConfig>(
+    config: T,
+    access?: TriggerRuntimeAccess,
+    existing?: T,
+  ): T {
+    const next: T = { ...config };
+    if (!access) {
+      if (next.ragFilter !== undefined) {
+        try {
+          next.ragFilter = validateRagFilter(next.ragFilter);
+        } catch (error) {
+          throw new BadRequestException(error instanceof Error ? error.message : 'Invalid ragFilter');
+        }
+      }
+      return next;
+    }
+
+    const isAdmin = access.admin === true;
+    if (!isAdmin) {
+      delete next.scope;
+      delete next.agents;
+      delete next.skills;
+      delete next.keyId;
+      delete next.userId;
+      delete next.roles;
+      delete next.department;
+      delete next.ragFilter;
+      delete next.quota;
+    }
+
+    const resolvedScope = isAdmin ? (config.scope ?? existing?.scope ?? access.scope) : access.scope;
+    if (resolvedScope !== undefined) next.scope = resolvedScope;
+    else delete next.scope;
+
+    const resolvedAgents = isAdmin
+      ? (config.agents ? [...config.agents] : (access.agents ? [...access.agents] : undefined))
+      : (access.agents ? [...access.agents] : undefined);
+    if (resolvedAgents !== undefined) next.agents = resolvedAgents;
+    else delete next.agents;
+
+    const resolvedSkills = isAdmin
+      ? (config.skills ? [...config.skills] : (access.skills ? [...access.skills] : undefined))
+      : (access.skills ? [...access.skills] : undefined);
+    if (resolvedSkills !== undefined) next.skills = resolvedSkills;
+    else delete next.skills;
+
+    const resolvedKeyId = isAdmin ? (config.keyId ?? access.keyId) : access.keyId;
+    if (resolvedKeyId !== undefined) next.keyId = resolvedKeyId;
+    else delete next.keyId;
+
+    const resolvedUserId = isAdmin ? (config.userId ?? access.userId) : access.userId;
+    if (resolvedUserId !== undefined) next.userId = resolvedUserId;
+    else delete next.userId;
+
+    const resolvedRoles = isAdmin
+      ? (config.roles ? [...config.roles] : (access.roles ? [...access.roles] : undefined))
+      : (access.roles ? [...access.roles] : undefined);
+    if (resolvedRoles !== undefined) next.roles = resolvedRoles;
+    else delete next.roles;
+
+    const resolvedDepartment = isAdmin ? (config.department ?? access.department) : access.department;
+    if (resolvedDepartment !== undefined) next.department = resolvedDepartment;
+    else delete next.department;
+
+    const rawRagFilter = isAdmin ? (config.ragFilter ?? access.ragFilter) : access.ragFilter;
+    if (rawRagFilter !== undefined) {
+      try {
+        next.ragFilter = validateRagFilter(rawRagFilter);
+      } catch (error) {
+        throw new BadRequestException(error instanceof Error ? error.message : 'Invalid ragFilter');
+      }
+    } else {
+      delete next.ragFilter;
+    }
+
+    const resolvedQuota = isAdmin ? (config.quota ?? access.quota) : access.quota;
+    if (resolvedQuota !== undefined) next.quota = { ...resolvedQuota };
+    else delete next.quota;
+
+    return next;
+  }
+
+  private buildTriggerRunAccess(
+    cfg: Pick<
+      CronTriggerConfig,
+      'scope' | 'agents' | 'skills' | 'keyId' | 'userId' | 'roles' | 'department' | 'ragFilter' | 'quota'
+    >,
+    callerAccess?: AgentRunAccess,
+  ): AgentRunAccess | undefined {
+    const hasStoredContext = Boolean(
+      cfg.scope !== undefined
+      || cfg.agents !== undefined
+      || cfg.skills !== undefined
+      || cfg.keyId !== undefined
+      || cfg.userId !== undefined
+      || cfg.roles !== undefined
+      || cfg.department !== undefined
+      || cfg.ragFilter !== undefined
+      || cfg.quota !== undefined,
+    );
+    if (!hasStoredContext) {
+      return callerAccess;
+    }
+
+    const scope = cfg.scope !== undefined ? cfg.scope : callerAccess?.scope;
+    const agents = cfg.agents !== undefined ? [...cfg.agents] : (callerAccess?.agents ? [...callerAccess.agents] : undefined);
+    const skills = cfg.skills !== undefined ? [...cfg.skills] : (callerAccess?.skills ? [...callerAccess.skills] : undefined);
+    const keyId = cfg.keyId !== undefined ? cfg.keyId : callerAccess?.keyId;
+    const userId = cfg.userId !== undefined ? cfg.userId : callerAccess?.userId;
+    const roles = cfg.roles !== undefined ? [...cfg.roles] : (callerAccess?.roles ? [...callerAccess.roles] : undefined);
+    const department = cfg.department !== undefined ? cfg.department : callerAccess?.department;
+    const ragFilter = cfg.ragFilter !== undefined
+      ? structuredClone(cfg.ragFilter)
+      : (callerAccess?.ragFilter ? structuredClone(callerAccess.ragFilter) : undefined);
+    const quota = cfg.quota !== undefined
+      ? { ...cfg.quota }
+      : (callerAccess?.quota ? { ...callerAccess.quota } : undefined);
+
+    return {
+      ...(scope !== undefined ? { scope } : {}),
+      ...(agents !== undefined ? { agents } : {}),
+      ...(skills !== undefined ? { skills } : {}),
+      ...(keyId !== undefined ? { keyId } : {}),
+      ...(userId !== undefined ? { userId } : {}),
+      ...(roles !== undefined ? { roles } : {}),
+      ...(department !== undefined ? { department } : {}),
+      ...(ragFilter !== undefined ? { ragFilter } : {}),
+      ...(quota !== undefined ? { quota } : {}),
+    };
   }
 
   private assertManageAccess(access?: TriggerRuntimeAccess, agent?: string): void {

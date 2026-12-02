@@ -1,8 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { matchesRagFilters } from '../../rag/internal/metadata-filter';
 import type { RagFilter } from '../../rag/rag.interface';
+import { withFileLock } from '../internal/file-lock';
 import { knowledgeKind, wikiOwner } from '../store.interface';
 import type {
   IndexedChunk,
@@ -36,6 +37,8 @@ function belongsToDirectory(record: VectorRecord, root: string): boolean {
 export class FileVectorStore implements VectorStore {
   private readonly filePath: string;
   private memoryRecords = new Map<string, VectorRecord>();
+  private hasPublishedSnapshot = false;
+  private loadedFileSignature?: string;
   private loading?: Promise<void>;
   private writes = Promise.resolve();
 
@@ -46,11 +49,47 @@ export class FileVectorStore implements VectorStore {
   }
 
   private ensureLoaded(): Promise<void> {
-    this.loading ??= this.loadRecords().catch(error => {
-      this.loading = undefined;
-      throw error;
-    });
+    if (!this.loading) {
+      this.loading = this.syncFromDisk(false).finally(() => {
+        this.loading = undefined;
+      });
+    }
     return this.loading;
+  }
+
+  private async syncFromDisk(force = false): Promise<void> {
+    let info: Awaited<ReturnType<typeof stat>>;
+    try {
+      info = await stat(this.filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.memoryRecords = new Map();
+        this.loadedFileSignature = '__enoent__';
+        return;
+      }
+      if (!force && this.hasPublishedSnapshot) {
+        return;
+      }
+      throw error;
+    }
+    if (info.isDirectory() && !force && this.hasPublishedSnapshot) {
+      // 保留上次成功发布的内存快照，避免磁盘异常期间读路径崩溃
+      return;
+    }
+    const signature = `${info.ino}:${info.mtimeMs}:${info.size}`;
+    if (!force && this.loadedFileSignature === signature) {
+      return;
+    }
+    try {
+      await this.loadRecords();
+      this.loadedFileSignature = signature;
+      this.hasPublishedSnapshot = true;
+    } catch (error) {
+      if (!force && this.hasPublishedSnapshot) {
+        return;
+      }
+      throw error;
+    }
   }
 
   private async loadRecords(): Promise<void> {
@@ -58,7 +97,10 @@ export class FileVectorStore implements VectorStore {
     try {
       content = await readFile(this.filePath, 'utf8');
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.memoryRecords = new Map();
+        return;
+      }
       throw error;
     }
 
@@ -80,15 +122,27 @@ export class FileVectorStore implements VectorStore {
       throw error;
     }
     this.memoryRecords = records;
+    this.hasPublishedSnapshot = true;
+    try {
+      const info = await stat(this.filePath);
+      this.loadedFileSignature = `${info.ino}:${info.mtimeMs}:${info.size}`;
+    } catch {
+      this.loadedFileSignature = undefined;
+    }
   }
 
   private write<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.writes.then(async () => {
-      await this.ensureLoaded();
+    const result = this.writes.then(() => withFileLock(`${this.filePath}.lock`, async () => {
+      await this.syncFromDisk(true);
       return operation();
-    });
+    }));
     this.writes = result.then(() => undefined, () => undefined);
     return result;
+  }
+
+  withDocumentLock<T>(root: string, docId: string, task: () => Promise<T>): Promise<T> {
+    const lockHash = createHash('sha256').update(JSON.stringify([root, docId])).digest('hex').slice(0, 24);
+    return withFileLock(`${this.filePath}.${lockHash}.doc.lock`, task);
   }
 
   async upsert(records: VectorRecord[]): Promise<void> {

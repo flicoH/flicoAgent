@@ -278,6 +278,10 @@ describe('E05 · Agent 结构化输出（outputSchema 与自动纠错重试）',
       const res = await orchestrator.run('strict-agent', 'test');
 
       assert.equal(calls, 2);
+      assert.equal(res.status, 'failed');
+      assert.equal(res.failure?.code, 'INVALID_STRUCTURED_OUTPUT');
+      assert.equal(records.get(res.runId).status, 'failed');
+      assert.equal(records.get(res.runId).failure?.code, 'INVALID_STRUCTURED_OUTPUT');
       assert.equal(res.structuredOutput, undefined);
       assert.equal(records.get(res.runId).structuredOutput, undefined);
       const finalStep = res.steps.at(-1);
@@ -290,8 +294,223 @@ describe('E05 · Agent 结构化输出（outputSchema 与自动纠错重试）',
       const noRetry = makeOrchestrator({ ...agent, name: 'no-retry', maxOutputRetries: 0 }, planner);
       const res0 = await noRetry.orchestrator.run('no-retry', 'test');
       assert.equal(calls, 1);
+      assert.equal(res0.status, 'failed');
+      assert.equal(res0.failure?.code, 'INVALID_STRUCTURED_OUTPUT');
       assert.equal(res0.structuredOutput, undefined);
       assert.equal(res0.steps.at(-1).error.code, 'INVALID_STRUCTURED_OUTPUT');
+    });
+
+    it('E05 修复回归：PII 脱敏后仍满足 Schema 时同步输出并成功，若脱敏破坏 Schema 约束则 fail-closed 标为 failed', async () => {
+      const { GuardrailService } = require('../../dist/ai/guardrail/guardrail.service');
+      const { LangGraphOrchestratorService } = require('../../dist/ai/runtime/langgraph/langgraph-orchestrator.service');
+      const { ThreadService } = require('../../dist/ai/memory/thread.service');
+      const { CheckpointService } = require('../../dist/ai/memory/checkpoint.service');
+      const { ExecutorService } = require('../../dist/ai/tool/executor.service');
+
+      const piiConfig = {
+        get(key) {
+          if (key === 'agentConfig.threadEnabled') return false;
+          if (key === 'ai.guardrail' || key === 'ai') {
+            const guardrail = {
+              pii: { enabled: true, mode: 'mask', types: ['phone'], scopes: ['output'] },
+            };
+            return key === 'ai' ? { guardrail } : guardrail;
+          }
+          return undefined;
+        },
+      };
+
+      const runWithSchema = async (schema, rawJson) => {
+        const records = new Map();
+        const trace = {
+          async createRun(agentName, input, threadId, lineage, initial) {
+            const run = {
+              runId: 'pii-run-' + Math.random().toString(16).slice(2),
+              agent: agentName,
+              input,
+              output: '',
+              steps: [],
+              threadId: threadId || 't-1',
+              status: initial?.status ?? 'running',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            };
+            records.set(run.runId, run);
+            return run;
+          },
+          async addStep(runId, step) {
+            records.get(runId).steps.push(step);
+          },
+          async updateRun(runId, updater) {
+            const rec = records.get(runId);
+            if (typeof updater === 'function') await updater(rec);
+            else Object.assign(rec, updater);
+            return rec;
+          },
+          async load(runId) {
+            return records.get(runId) ?? null;
+          },
+        };
+        const agent = { name: 'pii-agent', skills: [], tools: [], outputSchema: schema, maxOutputRetries: 0 };
+        const orch = new LangGraphOrchestratorService(
+          { get: n => (n === 'pii-agent' ? agent : undefined) },
+          { get: () => undefined },
+          { get: () => undefined },
+          { async plan() { return { planner: 'langchain', finalAnswer: rawJson }; } },
+          new ExecutorService({ get: () => undefined }, { get: () => undefined }),
+          trace,
+          new ThreadService(piiConfig),
+          new CheckpointService({ async load() { return null; }, async save() {} }),
+          new GuardrailService(piiConfig),
+          piiConfig,
+        );
+        return orch.run('pii-agent', 'check');
+      };
+
+      // 1) 脱敏后仍符合 string Schema -> succeeded 且 output 与 structuredOutput 保持一致脱敏值
+      const looseSchema = {
+        type: 'object',
+        required: ['contact'],
+        properties: { contact: { type: 'string' } },
+        additionalProperties: false,
+      };
+      const okRes = await runWithSchema(looseSchema, '{"contact":"13812345678"}');
+      assert.equal(okRes.status, 'succeeded');
+      assert.deepEqual(okRes.structuredOutput, { contact: '138****5678' });
+      assert.equal(okRes.output, '{"contact":"138****5678"}');
+
+      // 2) Schema 要求 11 位纯数字，PII 脱敏引入 **** 后不再满足 pattern -> fail-closed 标为 failed 且不返回违规 structuredOutput
+      const strictPhoneSchema = {
+        type: 'object',
+        required: ['contact'],
+        properties: { contact: { type: 'string', pattern: '^[0-9]{11}$' } },
+        additionalProperties: false,
+      };
+      const failRes = await runWithSchema(strictPhoneSchema, '{"contact":"13812345678"}');
+      assert.equal(failRes.status, 'failed');
+      assert.equal(failRes.failure?.code, 'INVALID_STRUCTURED_OUTPUT');
+      assert.equal(failRes.structuredOutput, undefined);
+      assert.ok(!failRes.output.includes('13812345678'));
+    });
+
+    it('回归(P1-2): 结构化输出同时应用自定义输出脱敏规则与 PII 规则，不得绕过 [MASKED] 替换', async () => {
+      const { GuardrailService } = require('../../dist/ai/guardrail/guardrail.service');
+      const { LangGraphOrchestratorService } = require('../../dist/ai/runtime/langgraph/langgraph-orchestrator.service');
+      const { ThreadService } = require('../../dist/ai/memory/thread.service');
+      const { CheckpointService } = require('../../dist/ai/memory/checkpoint.service');
+      const { ExecutorService } = require('../../dist/ai/tool/executor.service');
+
+      const runWithGuardrail = async (guardrailObj, schema, rawJson) => {
+        const cfg = {
+          get(key) {
+            if (key === 'agentConfig.threadEnabled') return false;
+            if (key === 'ai.guardrail') return guardrailObj;
+            if (key === 'ai') return { guardrail: guardrailObj };
+            return undefined;
+          },
+        };
+        const records = new Map();
+        const trace = new TraceService({
+          async save(run) { records.set(run.runId, structuredClone(run)); },
+          async load(id) { return records.has(id) ? structuredClone(records.get(id)) : null; },
+        });
+        const agent = { name: 'redact-agent', skills: [], tools: [], outputSchema: schema, maxOutputRetries: 0 };
+        const orch = new LangGraphOrchestratorService(
+          { get: n => (n === 'redact-agent' ? agent : undefined) },
+          { get: () => undefined },
+          { get: () => undefined },
+          { async plan() { return { planner: 'langchain', finalAnswer: rawJson }; } },
+          new ExecutorService({ get: () => undefined }, { get: () => undefined }),
+          trace,
+          new ThreadService(cfg),
+          new CheckpointService({ async load() { return null; }, async save() {} }),
+          new GuardrailService(cfg),
+          cfg,
+        );
+        const res = await orch.run('redact-agent', 'check');
+        return { res, saved: records.get(res.runId) };
+      };
+
+      const tokenSchema = {
+        type: 'object',
+        required: ['token', 'note'],
+        properties: {
+          token: { type: 'string' },
+          note: { type: 'string' },
+        },
+        additionalProperties: false,
+      };
+
+      // 1) 仅配置自定义输出脱敏规则（关闭 PII）：INTERNAL_TOKEN_123 必须替换为 [MASKED]
+      const customOnly = await runWithGuardrail(
+        {
+          output: {
+            enabled: true,
+            action: 'redact',
+            blockedKeywords: ['INTERNAL_TOKEN_123'],
+            redactReplacement: '[MASKED]',
+          },
+        },
+        tokenSchema,
+        '{"token":"INTERNAL_TOKEN_123","note":"ref INTERNAL_TOKEN_123"}',
+      );
+      assert.equal(customOnly.res.status, 'succeeded');
+      assert.deepEqual(customOnly.res.structuredOutput, { token: '[MASKED]', note: 'ref [MASKED]' });
+      assert.equal(customOnly.res.output, '{"token":"[MASKED]","note":"ref [MASKED]"}');
+      assert.ok(!customOnly.res.output.includes('INTERNAL_TOKEN_123'));
+      assert.ok(!JSON.stringify(customOnly.res.structuredOutput).includes('INTERNAL_TOKEN_123'));
+      assert.ok(!JSON.stringify(customOnly.saved).includes('INTERNAL_TOKEN_123'));
+
+      // 2) 同时配置自定义输出规则 + 输出 PII 规则：两者同时生效且保持 JSON 合法
+      const combined = await runWithGuardrail(
+        {
+          output: {
+            enabled: true,
+            action: 'redact',
+            blockedPatterns: [/INTERNAL_TOKEN_\d+/],
+            redactReplacement: '[MASKED]',
+          },
+          pii: {
+            enabled: true,
+            mode: 'mask',
+            types: ['phone'],
+            scopes: ['output'],
+          },
+        },
+        tokenSchema,
+        '{"token":"INTERNAL_TOKEN_123","note":"contact 13812345678"}',
+      );
+      assert.equal(combined.res.status, 'succeeded');
+      assert.deepEqual(combined.res.structuredOutput, { token: '[MASKED]', note: 'contact 138****5678' });
+      assert.equal(combined.res.output, '{"token":"[MASKED]","note":"contact 138****5678"}');
+
+      // 3) 自定义输出脱敏破坏 Schema pattern -> fail-closed 标为 failed 且不泄露明文 token
+      const strictTokenSchema = {
+        type: 'object',
+        required: ['token', 'note'],
+        properties: {
+          token: { type: 'string', pattern: '^INTERNAL_TOKEN_[0-9]+$' },
+          note: { type: 'string' },
+        },
+        additionalProperties: false,
+      };
+      const strictFail = await runWithGuardrail(
+        {
+          output: {
+            enabled: true,
+            action: 'redact',
+            blockedKeywords: ['INTERNAL_TOKEN_123'],
+            redactReplacement: '[MASKED]',
+          },
+        },
+        strictTokenSchema,
+        '{"token":"INTERNAL_TOKEN_123","note":"ok"}',
+      );
+      assert.equal(strictFail.res.status, 'failed');
+      assert.equal(strictFail.res.failure?.code, 'INVALID_STRUCTURED_OUTPUT');
+      assert.equal(strictFail.res.structuredOutput, undefined);
+      assert.ok(!strictFail.res.output.includes('INTERNAL_TOKEN_123'));
+      assert.match(strictFail.res.output, /\[MASKED\]/);
     });
 
     it('Plan-and-Execute 与 Reflection 模式均支持 outputSchema 校验与自动纠错', async () => {

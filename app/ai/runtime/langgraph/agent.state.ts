@@ -91,6 +91,10 @@ export const AgentStateAnnotation = Annotation.Root({
     reducer: (_previous, next) => next,
     default: () => false,
   }),
+  outputValidationError: Annotation<{ code: string; message: string } | undefined>({
+    reducer: (_previous, next) => next,
+    default: () => undefined,
+  }),
   isMaxIterationError: Annotation<boolean>({
     reducer: (x, y) => (y !== undefined ? y : x),
     default: () => false,

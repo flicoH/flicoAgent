@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type Knex from 'knex';
@@ -8,13 +8,44 @@ import {
   requireMysqlConnection,
   requirePostgresConnection,
 } from '../store/internal/load-store-config';
+import { withFileLock } from '../store/internal/file-lock';
 import type { RedisLikeClient } from '../store/reference/redis-store';
 import type {
   LongTermMemoryOptions,
   LongTermMemoryStore,
   LongTermMemoryStoreOptions,
+  LongTermMemoryUpdateResult,
   UserProfileRecord,
 } from './long-term-memory.interface';
+
+const MYSQL_LOCK_TIMEOUT_SECONDS = 10;
+const REDIS_LOCK_TTL_MS = 10_000;
+const REDIS_LOCK_WAIT_MS = 10_000;
+
+function serializeByKey<T>(
+  locks: Map<string, Promise<unknown>>,
+  key: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = locks.get(key) ?? Promise.resolve();
+  const next = prev.then(fn);
+  const tracked = next.catch(() => undefined).finally(() => {
+    if (locks.get(key) === tracked) {
+      locks.delete(key);
+    }
+  });
+  locks.set(key, tracked);
+  return next;
+}
+
+function parseProfilePayload(raw: unknown): UserProfileRecord | null {
+  if (!raw) return null;
+  const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as UserProfileRecord).facts)) {
+    return null;
+  }
+  return parsed as UserProfileRecord;
+}
 
 export function computeUserProfileKey(scope: string | undefined, userId: string): string {
   const cleanUser = userId.trim();
@@ -24,6 +55,7 @@ export function computeUserProfileKey(scope: string | undefined, userId: string)
 
 export class InMemoryLongTermMemoryStore implements LongTermMemoryStore {
   private readonly records = new Map<string, UserProfileRecord>();
+  private readonly locks = new Map<string, Promise<unknown>>();
 
   async load(key: string): Promise<UserProfileRecord | null> {
     const found = this.records.get(key);
@@ -31,11 +63,34 @@ export class InMemoryLongTermMemoryStore implements LongTermMemoryStore {
   }
 
   async save(record: UserProfileRecord): Promise<void> {
-    this.records.set(record.key, structuredClone(record));
+    await serializeByKey(this.locks, record.key, async () => {
+      this.records.set(record.key, structuredClone(record));
+    });
   }
 
   async delete(key: string): Promise<void> {
-    this.records.delete(key);
+    await serializeByKey(this.locks, key, async () => {
+      this.records.delete(key);
+    });
+  }
+
+  async update<T>(
+    key: string,
+    updater: (
+      current: UserProfileRecord | null,
+    ) => Promise<LongTermMemoryUpdateResult<T>> | LongTermMemoryUpdateResult<T>,
+  ): Promise<T> {
+    return serializeByKey(this.locks, key, async () => {
+      const found = this.records.get(key);
+      const current = found ? structuredClone(found) : null;
+      const { record, result } = await updater(current);
+      if (record === null) {
+        this.records.delete(key);
+      } else if (record !== undefined) {
+        this.records.set(key, structuredClone(record));
+      }
+      return result;
+    });
   }
 
   async list(query: { scope?: string; offset?: number; limit?: number } = {}): Promise<UserProfileRecord[]> {
@@ -50,18 +105,12 @@ export class InMemoryLongTermMemoryStore implements LongTermMemoryStore {
 }
 
 export class FileLongTermMemoryStore implements LongTermMemoryStore {
-  private readonly locks = new Map<string, Promise<unknown>>();
-
   constructor(private readonly dir: string) {}
 
   async load(key: string): Promise<UserProfileRecord | null> {
     try {
       const raw = await readFile(this.filePath(key), 'utf8');
-      const parsed = JSON.parse(raw) as UserProfileRecord;
-      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.facts)) {
-        return null;
-      }
-      return parsed;
+      return parseProfilePayload(raw);
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
         return null;
@@ -71,24 +120,28 @@ export class FileLongTermMemoryStore implements LongTermMemoryStore {
   }
 
   async save(record: UserProfileRecord): Promise<void> {
-    await this.serialize(record.key, async () => {
-      await mkdir(this.dir, { recursive: true });
-      const target = this.filePath(record.key);
-      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-      await writeFile(tmp, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
-      await rename(tmp, target);
-    });
+    await this.serialize(record.key, () => this.saveUnsafe(record));
   }
 
   async delete(key: string): Promise<void> {
-    await this.serialize(key, async () => {
-      try {
-        await unlink(this.filePath(key));
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-          throw error;
-        }
+    await this.serialize(key, () => this.deleteUnsafe(key));
+  }
+
+  async update<T>(
+    key: string,
+    updater: (
+      current: UserProfileRecord | null,
+    ) => Promise<LongTermMemoryUpdateResult<T>> | LongTermMemoryUpdateResult<T>,
+  ): Promise<T> {
+    return this.serialize(key, async () => {
+      const current = await this.load(key);
+      const { record, result } = await updater(current);
+      if (record === null) {
+        await this.deleteUnsafe(key);
+      } else if (record !== undefined) {
+        await this.saveUnsafe(record);
       }
+      return result;
     });
   }
 
@@ -107,8 +160,8 @@ export class FileLongTermMemoryStore implements LongTermMemoryStore {
       if (!file.endsWith('.json')) continue;
       try {
         const raw = await readFile(join(this.dir, file), 'utf8');
-        const parsed = JSON.parse(raw) as UserProfileRecord;
-        if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.facts)) continue;
+        const parsed = parseProfilePayload(raw);
+        if (!parsed) continue;
         if (query.scope !== undefined && parsed.scope !== query.scope) continue;
         items.push(parsed);
       } catch {
@@ -120,26 +173,37 @@ export class FileLongTermMemoryStore implements LongTermMemoryStore {
     return items.sort((a, b) => b.updatedAt - a.updatedAt).slice(offset, offset + limit);
   }
 
+  private async saveUnsafe(record: UserProfileRecord): Promise<void> {
+    await mkdir(this.dir, { recursive: true });
+    const target = this.filePath(record.key);
+    const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    await writeFile(tmp, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+    await rename(tmp, target);
+  }
+
+  private async deleteUnsafe(key: string): Promise<void> {
+    try {
+      await unlink(this.filePath(key));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw error;
+      }
+    }
+  }
+
   private filePath(key: string): string {
     const safe = key.replace(/[^a-zA-Z0-9_.-]/g, '_');
     return join(this.dir, `${safe}.json`);
   }
 
   private serialize<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.locks.get(key) ?? Promise.resolve();
-    const next = prev.then(fn);
-    const tracked = next.catch(() => undefined).finally(() => {
-      if (this.locks.get(key) === tracked) {
-        this.locks.delete(key);
-      }
-    });
-    this.locks.set(key, tracked);
-    return next;
+    return withFileLock(`${this.filePath(key)}.lock`, fn);
   }
 }
 
 export class MysqlLongTermMemoryStore implements LongTermMemoryStore {
   private readonly tableName = 'flico_ai_user_memory_profiles';
+  private readonly locks = new Map<string, Promise<unknown>>();
 
   constructor(
     private readonly db: Knex,
@@ -151,15 +215,70 @@ export class MysqlLongTermMemoryStore implements LongTermMemoryStore {
       .where({ namespace: this.namespace, profile_key: key })
       .first();
     if (!row) return null;
-    const payload = typeof row.payload_json === 'string'
-      ? JSON.parse(row.payload_json)
-      : row.payload_json;
-    return payload as UserProfileRecord;
+    return parseProfilePayload(row.payload_json);
   }
 
   async save(record: UserProfileRecord): Promise<void> {
+    await this.upsertWith(this.db, record);
+  }
+
+  async delete(key: string): Promise<void> {
+    await this.db(this.tableName)
+      .where({ namespace: this.namespace, profile_key: key })
+      .del();
+  }
+
+  async update<T>(
+    key: string,
+    updater: (
+      current: UserProfileRecord | null,
+    ) => Promise<LongTermMemoryUpdateResult<T>> | LongTermMemoryUpdateResult<T>,
+  ): Promise<T> {
+    return serializeByKey(this.locks, key, async () => {
+      if (typeof this.db.transaction !== 'function') {
+        const current = await this.load(key);
+        const { record, result } = await updater(current);
+        if (record === null) await this.delete(key);
+        else if (record !== undefined) await this.save(record);
+        return result;
+      }
+      return this.withAdvisoryLock(key, async (connection) => {
+        const runTx = async (trx: Knex.Transaction): Promise<T> => {
+          const query = trx(this.tableName).where({ namespace: this.namespace, profile_key: key });
+          const row = typeof query.forUpdate === 'function' ? await query.forUpdate().first() : await query.first();
+          const current = row ? parseProfilePayload(row.payload_json) : null;
+          const { record, result } = await updater(current);
+          if (record === null) {
+            await trx(this.tableName).where({ namespace: this.namespace, profile_key: key }).del();
+          } else if (record !== undefined) {
+            await this.upsertWith(trx, record);
+          }
+          return result;
+        };
+        return connection
+          ? this.db.transaction(runTx, { connection })
+          : this.db.transaction(runTx);
+      });
+    });
+  }
+
+  async list(query: { scope?: string; offset?: number; limit?: number } = {}): Promise<UserProfileRecord[]> {
+    let builder = this.db(this.tableName).where({ namespace: this.namespace });
+    if (query.scope !== undefined) {
+      builder = builder.andWhere({ scope: query.scope });
+    }
+    const rows = await builder
+      .orderBy('updated_at', 'desc')
+      .offset(query.offset ?? 0)
+      .limit(query.limit ?? 50);
+    return rows
+      .map((row: { payload_json: string | UserProfileRecord }) => parseProfilePayload(row.payload_json))
+      .filter((item): item is UserProfileRecord => item !== null);
+  }
+
+  private async upsertWith(executor: Knex | Knex.Transaction, record: UserProfileRecord): Promise<void> {
     const payloadJson = JSON.stringify(record);
-    await this.db.raw(
+    await executor.raw(
       `INSERT INTO ?? (namespace, profile_key, scope, user_id, payload_json, updated_at)
        VALUES (?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
@@ -179,33 +298,48 @@ export class MysqlLongTermMemoryStore implements LongTermMemoryStore {
     );
   }
 
-  async delete(key: string): Promise<void> {
-    await this.db(this.tableName)
-      .where({ namespace: this.namespace, profile_key: key })
-      .del();
-  }
-
-  async list(query: { scope?: string; offset?: number; limit?: number } = {}): Promise<UserProfileRecord[]> {
-    let builder = this.db(this.tableName).where({ namespace: this.namespace });
-    if (query.scope !== undefined) {
-      builder = builder.andWhere({ scope: query.scope });
+  private async withAdvisoryLock<T>(
+    key: string,
+    operation: (connection?: unknown) => Promise<T>,
+  ): Promise<T> {
+    const client = (this.db as unknown as {
+      client?: {
+        acquireConnection?: () => Promise<unknown>;
+        releaseConnection?: (conn: unknown) => Promise<void> | void;
+      };
+    }).client;
+    if (!client || typeof client.acquireConnection !== 'function' || typeof client.releaseConnection !== 'function') {
+      return operation(undefined);
     }
-    const rows = await builder
-      .orderBy('updated_at', 'desc')
-      .offset(query.offset ?? 0)
-      .limit(query.limit ?? 50);
-    return rows.map((row: { payload_json: string | UserProfileRecord }) => (
-      typeof row.payload_json === 'string' ? JSON.parse(row.payload_json) : row.payload_json
-    ));
+
+    const lockName = `flico_ltm_${createHash('sha256').update(`${this.namespace}:${key}`).digest('hex').slice(0, 48)}`;
+    const connection = await client.acquireConnection();
+    let acquired = false;
+    try {
+      const lockRes = await this.db.raw('SELECT GET_LOCK(?, ?) AS acquired', [lockName, MYSQL_LOCK_TIMEOUT_SECONDS]).connection(connection);
+      const rows = Array.isArray(lockRes) ? lockRes[0] : (lockRes?.rows ?? []);
+      const flag = Array.isArray(rows) ? Number((rows[0] as { acquired?: unknown } | undefined)?.acquired) : 0;
+      if (flag !== 1) {
+        throw new Error(`Timed out acquiring MySQL lock for user memory profile "${key}"`);
+      }
+      acquired = true;
+      return await operation(connection);
+    } finally {
+      if (acquired) {
+        await this.db.raw('SELECT RELEASE_LOCK(?)', [lockName]).connection(connection).catch(() => undefined);
+      }
+      await Promise.resolve(client.releaseConnection(connection)).catch(() => undefined);
+    }
   }
 }
 
 /**
  * PostgreSQL 跨会话长期记忆存储 (PostgresLongTermMemoryStore)
- * 使用 JSONB + ON CONFLICT (namespace, profile_key) DO UPDATE 实现原子更新。
+ * 使用 JSONB + ON CONFLICT (namespace, profile_key) DO UPDATE 与事务级 Advisory Lock 实现原子更新。
  */
 export class PostgresLongTermMemoryStore implements LongTermMemoryStore {
   private readonly tableName = 'flico_ai_user_memory_profiles';
+  private readonly locks = new Map<string, Promise<unknown>>();
 
   constructor(
     private readonly db: Knex,
@@ -217,15 +351,66 @@ export class PostgresLongTermMemoryStore implements LongTermMemoryStore {
       .where({ namespace: this.namespace, profile_key: key })
       .first();
     if (!row) return null;
-    const payload = typeof row.payload_json === 'string'
-      ? JSON.parse(row.payload_json)
-      : row.payload_json;
-    return payload as UserProfileRecord;
+    return parseProfilePayload(row.payload_json);
   }
 
   async save(record: UserProfileRecord): Promise<void> {
+    await this.upsertWith(this.db, record);
+  }
+
+  async delete(key: string): Promise<void> {
+    await this.db(this.tableName)
+      .where({ namespace: this.namespace, profile_key: key })
+      .del();
+  }
+
+  async update<T>(
+    key: string,
+    updater: (
+      current: UserProfileRecord | null,
+    ) => Promise<LongTermMemoryUpdateResult<T>> | LongTermMemoryUpdateResult<T>,
+  ): Promise<T> {
+    return serializeByKey(this.locks, key, async () => {
+      if (typeof this.db.transaction !== 'function') {
+        const current = await this.load(key);
+        const { record, result } = await updater(current);
+        if (record === null) await this.delete(key);
+        else if (record !== undefined) await this.save(record);
+        return result;
+      }
+      return this.db.transaction(async (trx) => {
+        await trx.raw('SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))', [this.namespace, key]);
+        const query = trx(this.tableName).where({ namespace: this.namespace, profile_key: key });
+        const row = typeof query.forUpdate === 'function' ? await query.forUpdate().first() : await query.first();
+        const current = row ? parseProfilePayload(row.payload_json) : null;
+        const { record, result } = await updater(current);
+        if (record === null) {
+          await trx(this.tableName).where({ namespace: this.namespace, profile_key: key }).del();
+        } else if (record !== undefined) {
+          await this.upsertWith(trx, record);
+        }
+        return result;
+      });
+    });
+  }
+
+  async list(query: { scope?: string; offset?: number; limit?: number } = {}): Promise<UserProfileRecord[]> {
+    let builder = this.db(this.tableName).where({ namespace: this.namespace });
+    if (query.scope !== undefined) {
+      builder = builder.andWhere({ scope: query.scope });
+    }
+    const rows = await builder
+      .orderBy('updated_at', 'desc')
+      .offset(query.offset ?? 0)
+      .limit(query.limit ?? 50);
+    return rows
+      .map((row: { payload_json: string | UserProfileRecord }) => parseProfilePayload(row.payload_json))
+      .filter((item): item is UserProfileRecord => item !== null);
+  }
+
+  private async upsertWith(executor: Knex | Knex.Transaction, record: UserProfileRecord): Promise<void> {
     const payloadJson = JSON.stringify(record);
-    await this.db.raw(
+    await executor.raw(
       `INSERT INTO ?? (namespace, profile_key, scope, user_id, payload_json, updated_at)
        VALUES (?, ?, ?, ?, ?::jsonb, ?)
        ON CONFLICT (namespace, profile_key) DO UPDATE SET
@@ -244,32 +429,13 @@ export class PostgresLongTermMemoryStore implements LongTermMemoryStore {
       ],
     );
   }
-
-  async delete(key: string): Promise<void> {
-    await this.db(this.tableName)
-      .where({ namespace: this.namespace, profile_key: key })
-      .del();
-  }
-
-  async list(query: { scope?: string; offset?: number; limit?: number } = {}): Promise<UserProfileRecord[]> {
-    let builder = this.db(this.tableName).where({ namespace: this.namespace });
-    if (query.scope !== undefined) {
-      builder = builder.andWhere({ scope: query.scope });
-    }
-    const rows = await builder
-      .orderBy('updated_at', 'desc')
-      .offset(query.offset ?? 0)
-      .limit(query.limit ?? 50);
-    return rows.map((row: { payload_json: string | UserProfileRecord }) => (
-      typeof row.payload_json === 'string' ? JSON.parse(row.payload_json) : row.payload_json
-    ));
-  }
 }
 
 export class RedisLongTermMemoryStore implements LongTermMemoryStore {
   private readonly prefix: string;
   private readonly namespace: string;
   private readonly ttlMs?: number;
+  private readonly locks = new Map<string, Promise<unknown>>();
 
   constructor(
     private readonly client: RedisLikeClient,
@@ -284,6 +450,10 @@ export class RedisLongTermMemoryStore implements LongTermMemoryStore {
     return `${this.prefix}:user-memory:${this.namespace}:item:${key}`;
   }
 
+  private lockKey(key: string): string {
+    return `${this.prefix}:user-memory:${this.namespace}:lock:${key}`;
+  }
+
   private indexKey(scope?: string): string {
     return `${this.prefix}:user-memory:${this.namespace}:idx:${scope ?? '__all__'}`;
   }
@@ -292,7 +462,7 @@ export class RedisLongTermMemoryStore implements LongTermMemoryStore {
     const raw = await this.client.get(this.dataKey(key));
     if (!raw) return null;
     try {
-      return JSON.parse(raw) as UserProfileRecord;
+      return parseProfilePayload(raw);
     } catch {
       return null;
     }
@@ -315,6 +485,46 @@ export class RedisLongTermMemoryStore implements LongTermMemoryStore {
 
   async delete(key: string): Promise<void> {
     await this.client.del(this.dataKey(key));
+  }
+
+  async update<T>(
+    key: string,
+    updater: (
+      current: UserProfileRecord | null,
+    ) => Promise<LongTermMemoryUpdateResult<T>> | LongTermMemoryUpdateResult<T>,
+  ): Promise<T> {
+    return serializeByKey(this.locks, key, async () => {
+      const lockKey = this.lockKey(key);
+      const token = randomUUID();
+      const deadline = Date.now() + REDIS_LOCK_WAIT_MS;
+      let acquired = false;
+      while (Date.now() <= deadline) {
+        const res = await this.client.set(lockKey, token, 'PX', REDIS_LOCK_TTL_MS, 'NX');
+        if (res === 'OK' || res === true) {
+          acquired = true;
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      if (!acquired) {
+        throw new Error(`Timed out acquiring Redis lock for user memory profile "${key}"`);
+      }
+      try {
+        const current = await this.load(key);
+        const { record, result } = await updater(current);
+        if (record === null) {
+          await this.delete(key);
+        } else if (record !== undefined) {
+          await this.save(record);
+        }
+        return result;
+      } finally {
+        const currentToken = await this.client.get(lockKey).catch(() => null);
+        if (currentToken === token) {
+          await this.client.del(lockKey).catch(() => undefined);
+        }
+      }
+    });
   }
 
   async list(query: { scope?: string; offset?: number; limit?: number } = {}): Promise<UserProfileRecord[]> {

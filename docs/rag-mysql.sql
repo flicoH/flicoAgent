@@ -2,6 +2,8 @@ CREATE TABLE IF NOT EXISTS flico_rag_documents (
   collection VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   doc_id VARCHAR(512) NOT NULL,
   body LONGTEXT NOT NULL,
+  body_blob LONGBLOB NULL,
+  meta_json JSON NULL,
   PRIMARY KEY (collection, doc_id),
   CHECK (CHAR_LENGTH(TRIM(doc_id)) > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

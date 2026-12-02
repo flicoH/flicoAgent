@@ -50,6 +50,14 @@ function roundCost(value: number): number {
 @Injectable()
 export class QuotaService {
   private readonly store: QuotaStore;
+  private readonly pendingUsageFlushers = new Set<() => Promise<void>>();
+  private readonly pendingBucketRetries: Array<{
+    subject: string;
+    day: string;
+    tokens: number;
+    cost: number;
+  }> = [];
+  private flushingPendingUsage?: Promise<void>;
 
   constructor(
     private readonly config: ConfigService,
@@ -57,6 +65,53 @@ export class QuotaService {
     @Optional() private readonly accessControl?: AccessControlService,
   ) {
     this.store = store ?? new InMemoryQuotaStore();
+  }
+
+  /**
+   * 注册待补偿用量刷新回调（供编排器在配额存储瞬态故障恢复后补记未入账用量）
+   */
+  registerPendingUsageFlusher(flusher: () => Promise<void>): () => void {
+    this.pendingUsageFlushers.add(flusher);
+    return () => {
+      this.pendingUsageFlushers.delete(flusher);
+    };
+  }
+
+  /**
+   * 尽力补偿先前因存储瞬态故障未能入账的用量记录
+   */
+  async flushPendingUsage(): Promise<void> {
+    if (this.pendingBucketRetries.length === 0 && this.pendingUsageFlushers.size === 0) {
+      return;
+    }
+    if (!this.flushingPendingUsage) {
+      this.flushingPendingUsage = (async () => {
+        if (this.pendingBucketRetries.length > 0) {
+          const snapshot = this.pendingBucketRetries.splice(0, this.pendingBucketRetries.length);
+          const stillPending: typeof snapshot = [];
+          for (const item of snapshot) {
+            try {
+              await this.store.addDailyUsage(item.subject, item.day, {
+                ...(item.tokens > 0 ? { tokens: item.tokens } : {}),
+                ...(item.cost > 0 ? { cost: item.cost } : {}),
+              });
+            } catch {
+              stillPending.push(item);
+            }
+          }
+          if (stillPending.length > 0) {
+            this.pendingBucketRetries.unshift(...stillPending);
+          }
+        }
+        if (this.pendingUsageFlushers.size > 0) {
+          const flushers = [...this.pendingUsageFlushers];
+          await Promise.allSettled(flushers.map(flusher => flusher()));
+        }
+      })().finally(() => {
+        this.flushingPendingUsage = undefined;
+      });
+    }
+    await this.flushingPendingUsage;
   }
 
   isEnabled(ctx?: QuotaContext): boolean {
@@ -77,6 +132,7 @@ export class QuotaService {
     if (!(await this.isEnabledAsync(ctx))) {
       return { allowed: true };
     }
+    await this.flushPendingUsage();
     const buckets = await this.resolveBucketsAsync(ctx);
     if (buckets.length === 0) {
       return { allowed: true };
@@ -183,15 +239,37 @@ export class QuotaService {
     if (buckets.length === 0) return;
 
     const day = utcDayKey(now);
-    await Promise.all(
-      buckets.map(bucket => this.store.addDailyUsage(bucket.subject, day, { tokens, cost })),
-    );
+    const deltaPayload = {
+      ...(tokens > 0 ? { tokens } : {}),
+      ...(cost > 0 ? { cost } : {}),
+    };
+    for (let i = 0; i < buckets.length; i++) {
+      try {
+        await this.store.addDailyUsage(buckets[i].subject, day, deltaPayload);
+      } catch (error) {
+        if (i === 0) {
+          // 尚未写入任何桶：向上抛出，由调用方回滚已计费预留并重试补偿
+          throw error;
+        }
+        // 前序桶已成功入账：仅对剩余未入账桶登记补偿队列，避免全量重放导致前序桶重复扣减
+        for (let j = i; j < buckets.length; j++) {
+          this.pendingBucketRetries.push({
+            subject: buckets[j].subject,
+            day,
+            tokens,
+            cost,
+          });
+        }
+        return;
+      }
+    }
   }
 
   /**
    * 供管理台读取任意主体（scope:<id> / key:<id> / user:<id>）当日实时用量
    */
   async getUsageForSubject(subject: string, now = Date.now()): Promise<QuotaDailyUsage> {
+    await this.flushPendingUsage();
     return this.store.getDailyUsage(subject, utcDayKey(now));
   }
 
@@ -220,6 +298,7 @@ export class QuotaService {
       };
     }
 
+    await this.flushPendingUsage();
     const used = await this.store.getDailyUsage(callerBucket.subject, day);
     const remaining: { tokens?: number; cost?: number } = {};
     if (callerBucket.limits.dailyTokens !== undefined) {

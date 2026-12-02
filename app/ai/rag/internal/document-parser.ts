@@ -4,7 +4,6 @@ import type {
   DocumentFormat,
   DocumentParseContext,
   DocumentParser,
-  DocumentParserFn,
   ParsedDocument,
   RagParsersOptions,
 } from '../rag.interface';

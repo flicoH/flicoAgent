@@ -6,6 +6,7 @@ import {
   HttpStatus,
   Injectable,
   NotFoundException,
+  OnModuleDestroy,
   Optional,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
@@ -29,12 +30,19 @@ import {
   Step,
   TraceRun,
 } from '../../contracts';
+import {
+  createQuotaExceededException,
+  isQuotaAdmitted,
+} from '../../governance/quota.guard';
 import { QuotaService } from '../../governance/quota.service';
 import { GuardrailService } from '../../guardrail/guardrail.service';
-import { resolveGuardrailConfig } from '../../guardrail/internal/load-guardrail-config';
-import { redactValue } from '../../guardrail/internal/pii-redactor';
+import { redactValueGraph } from '../../guardrail/internal/pii-redactor';
 import { CheckpointService } from '../../memory/checkpoint.service';
-import { computeScopedCheckpointId, isScopedCheckpointKey } from '../../memory/internal/token-budget';
+import {
+  computeScopedCheckpointId,
+  extractConstraintsFromMessages,
+  isScopedCheckpointKey,
+} from '../../memory/internal/token-budget';
 import { LongTermMemoryService, type LongTermFactExtractor } from '../../memory/long-term-memory.service';
 import { ThreadService, type MemorySummarizer } from '../../memory/thread.service';
 import type { OtelTraceContext } from '../../observability/observability.interface';
@@ -59,7 +67,10 @@ import {
   normalizeAgentInput,
   summarizeContentForCheckpoint,
 } from '../internal/multimodal';
-import { buildStructuredOutputInstruction } from '../internal/structured-output';
+import {
+  buildStructuredOutputInstruction,
+  validateStructuredOutput,
+} from '../internal/structured-output';
 import { LangChainPlannerService } from '../langchain/langchain-planner.service';
 import { AdaptedStructuredTool, SkillToolAdapter } from '../langchain/skill-tool.adapter';
 import { createAgentGraph, defaultAgentGraph } from './agent.graph';
@@ -68,6 +79,10 @@ import type { GraphStep } from './agent.state';
 const DELEGATE_TOOL = 'agent-delegate';
 const MAX_CONCURRENT_RUNS = 4;
 const MAX_QUEUED_RUNS = 100;
+const DEFAULT_RUN_LEASE_TTL_MS = 30_000;
+const MIN_RUN_LEASE_TTL_MS = 200;
+const DEFAULT_REMOTE_SUBSCRIBE_POLL_MS = 250;
+const MIN_REMOTE_SUBSCRIBE_POLL_MS = 20;
 
 const TERMINAL_STATUSES = new Set<RunStatus>(['succeeded', 'failed', 'cancelled', 'interrupted']);
 
@@ -86,6 +101,21 @@ interface BackgroundJob {
 export interface RunSubscriptionEvent {
   event: 'start' | 'step' | 'status' | 'done';
   data: unknown;
+}
+
+interface RunSubscriber {
+  dispatch: (event: RunSubscriptionEvent) => void;
+  ensurePolling: () => void;
+}
+
+interface ReservedQuotaDelta {
+  tokens: number;
+  cost: number;
+  quotaAccess?: {
+    keyId?: string;
+    userId?: string;
+    accessQuota?: QuotaLimits;
+  };
 }
 
 function serializeObservation(value: unknown): string {
@@ -134,7 +164,15 @@ export function toRunSummary(run: TraceRun): RunSummary {
 }
 
 export function toPublicRunDetail(run: TraceRun): RunResult & RunSummary {
-  const { scope: _scope, workerId: _workerId, continuation: _continuation, ...rest } = run;
+  const {
+    scope: _scope,
+    workerId: _workerId,
+    leaseExpiresAt: _lease,
+    quotaContext: _quotaContext,
+    quotaBilled: _quotaBilled,
+    continuation: _continuation,
+    ...rest
+  } = run;
   return {
     ...rest,
     status: rest.status ?? 'succeeded',
@@ -142,12 +180,16 @@ export function toPublicRunDetail(run: TraceRun): RunResult & RunSummary {
 }
 
 @Injectable()
-export class LangGraphOrchestratorService {
+export class LangGraphOrchestratorService implements OnModuleDestroy {
   private readonly adapter: SkillToolAdapter;
   private readonly workerId = randomUUID();
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly leaseTimers = new Map<string, NodeJS.Timeout>();
+  private readonly subscriptionTimers = new Set<NodeJS.Timeout>();
   private readonly queuedJobs: BackgroundJob[] = [];
-  private readonly subscribers = new Map<string, Set<(event: RunSubscriptionEvent) => void>>();
+  private readonly subscribers = new Map<string, Set<RunSubscriber>>();
+  private readonly pendingQuotaRuns = new Set<string>();
+  private unregisterQuotaFlusher?: () => void;
   private runningCount = 0;
   private reservedCount = 0;
 
@@ -167,6 +209,14 @@ export class LangGraphOrchestratorService {
     @Optional() private readonly longTermMemory?: LongTermMemoryService,
   ) {
     this.adapter = new SkillToolAdapter(this.skills, this.tools);
+    if (typeof this.trace?.load === 'function') {
+      this.telemetry?.bindTraceLoader?.(runId => this.trace.load(runId));
+    }
+    if (typeof this.quotaService?.registerPendingUsageFlusher === 'function') {
+      this.unregisterQuotaFlusher = this.quotaService.registerPendingUsageFlusher(
+        () => this.flushPendingQuotaRuns(),
+      );
+    }
   }
 
   async run(
@@ -175,28 +225,75 @@ export class LangGraphOrchestratorService {
     emitOrThreadId?: ((event: RuntimeEvent) => void | Promise<void>) | string,
     rawThreadId?: string,
     access?: AgentRunAccess,
+    externalSignal?: AbortSignal,
   ): Promise<RunResult> {
+    if (externalSignal?.aborted) {
+      const abortErr = new Error('Agent execution aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
     const { emit, requestedThreadId } = this.resolveRunParams(emitOrThreadId, rawThreadId);
     const { agent, threadId } = this.prepareAgentAccess(agentName, requestedThreadId, access);
+    const threadEnabled = this.threadService.isThreadEnabled();
+    const checkpointId = this.computeCheckpointId(access?.scope, threadId);
+    if (requestedThreadId && threadEnabled) {
+      await this.assertThreadAccessById(checkpointId, access?.scope, access?.agents);
+    }
+    await this.assertQuotaAdmission(agentName, access);
+    const hasQuotaAccess = Boolean(
+      access && (access.keyId !== undefined || access.userId !== undefined || access.quota !== undefined),
+    );
+    const quotaAccess = hasQuotaAccess
+      ? { keyId: access!.keyId, userId: access!.userId, accessQuota: access!.quota }
+      : undefined;
     const run = await this.trace.createRun(agentName, input, threadId, { scope: access?.scope }, {
       status: 'running',
       workerId: this.workerId,
+      leaseExpiresAt: this.nextLeaseExpiresAt(),
+      ...(quotaAccess ? { quotaContext: quotaAccess } : {}),
     });
-    await emit?.({ type: 'start', runId: run.runId });
 
     const budget = this.createDelegationBudget(agent, access);
     const controller = new AbortController();
+    const onExternalAbort = () => {
+      controller.abort(externalSignal?.reason);
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     this.activeControllers.set(run.runId, controller);
+    this.startRunLease(run.runId);
     try {
-      const checkpointId = this.computeCheckpointId(run.scope, threadId);
-      const threadEnabled = this.threadService.isThreadEnabled();
-      const quotaAccess = access ? { keyId: access.keyId, userId: access.userId, accessQuota: access.quota } : undefined;
-      const execute = () => this.executeRun(agent, run, budget, [agentName], emit, controller.signal, access?.ragFilter, quotaAccess);
+      await emit?.({ type: 'start', runId: run.runId });
+      const execute = () => this.executeRun(
+        agent,
+        run,
+        budget,
+        [agentName],
+        emit,
+        controller.signal,
+        access?.ragFilter,
+        quotaAccess,
+        undefined,
+        access?.agents,
+      );
       return threadEnabled && typeof this.checkpointService?.runTurn === 'function'
         ? await this.checkpointService.runTurn(checkpointId, execute)
         : await execute();
+    } catch (error) {
+      await this.finalizeRunError(run.runId, error, controller.signal, emit).catch(() => undefined);
+      throw error;
     } finally {
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+      this.stopRunLease(run.runId);
       this.activeControllers.delete(run.runId);
+      this.ensureSubscribersPolling(run.runId);
     }
   }
 
@@ -207,32 +304,55 @@ export class LangGraphOrchestratorService {
     access?: AgentRunAccess,
   ): Promise<RunSummary> {
     const { agent, threadId: resolvedThreadId } = this.prepareAgentAccess(agentName, threadId, access);
+    const threadEnabled = this.threadService.isThreadEnabled();
+    const checkpointId = this.computeCheckpointId(access?.scope, resolvedThreadId);
+    if (threadId && threadEnabled) {
+      await this.assertThreadAccessById(checkpointId, access?.scope, access?.agents);
+    }
+    await this.assertQuotaAdmission(agentName, access);
     this.reserveQueueSlot();
+
+    const hasQuotaAccess = Boolean(
+      access && (access.keyId !== undefined || access.userId !== undefined || access.quota !== undefined),
+    );
+    const quotaAccess = hasQuotaAccess
+      ? { keyId: access!.keyId, userId: access!.userId, accessQuota: access!.quota }
+      : undefined;
 
     let run: TraceRun;
     try {
       run = await this.trace.createRun(agentName, input, resolvedThreadId, { scope: access?.scope }, {
         status: 'queued',
         workerId: this.workerId,
+        leaseExpiresAt: this.nextLeaseExpiresAt(),
+        ...(quotaAccess ? { quotaContext: quotaAccess } : {}),
       });
     } catch (error) {
       this.releaseReservedSlot();
       throw error;
     }
 
+    this.startRunLease(run.runId);
     const budget = this.createDelegationBudget(agent, access);
     this.enqueueReservedJob({
       runId: run.runId,
       execute: async (signal) => {
-        const current = await this.trace.load(run.runId);
-        if (!current || current.status === 'cancelled') {
+        const started = await this.markRunning(run.runId);
+        if (!started) {
           return;
         }
-        await this.markRunning(run.runId);
-        const checkpointId = this.computeCheckpointId(run.scope, resolvedThreadId);
-        const threadEnabled = this.threadService.isThreadEnabled();
-        const quotaAccess = access ? { keyId: access.keyId, userId: access.userId, accessQuota: access.quota } : undefined;
-        const task = () => this.executeRun(agent, current, budget, [agentName], undefined, signal, access?.ragFilter, quotaAccess);
+        const task = () => this.executeRun(
+          agent,
+          started,
+          budget,
+          [agentName],
+          undefined,
+          signal,
+          access?.ragFilter,
+          quotaAccess,
+          undefined,
+          access?.agents,
+        );
         if (threadEnabled) {
           await this.checkpointService.runTurn(checkpointId, task);
         } else {
@@ -252,14 +372,20 @@ export class LangGraphOrchestratorService {
     if (access && !this.canAccessRun(loaded, access)) {
       return null;
     }
-    return this.reconcileOrphanStatus(loaded);
+    const reconciled = await this.reconcileOrphanStatus(loaded);
+    const settled = await this.reconcileUnbilledQuotaIfNeeded(reconciled);
+    this.telemetry?.syncObservedRun?.(settled);
+    return settled;
   }
 
   async list(query: TraceListQuery): Promise<TraceRun[]> {
     const runs = await this.trace.list(query);
     const reconciled: TraceRun[] = [];
     for (const run of runs) {
-      reconciled.push(await this.reconcileOrphanStatus(run));
+      const latest = await this.reconcileOrphanStatus(run);
+      const settled = await this.reconcileUnbilledQuotaIfNeeded(latest);
+      this.telemetry?.syncObservedRun?.(settled);
+      reconciled.push(settled);
     }
     return reconciled;
   }
@@ -282,12 +408,35 @@ export class LangGraphOrchestratorService {
 
     const controller = this.activeControllers.get(runId);
     controller?.abort();
+    this.stopRunLease(runId);
 
+    let previousStatus: RunStatus = status;
+    let hadContinuation = Boolean(existing.continuation);
+    let reservedQuota: ReservedQuotaDelta | null = null;
+    const agentModel = this.agents.get(existing.agent)?.model;
     const updated = await this.trace.updateRun(runId, (record) => {
+      previousStatus = record.status ?? 'succeeded';
+      hadContinuation = Boolean(record.continuation);
+      if (TERMINAL_STATUSES.has(previousStatus)) {
+        throw withStatus(
+          new ConflictException(`Run "${runId}" is already in terminal status "${previousStatus}"`),
+          HttpStatus.CONFLICT,
+        );
+      }
+      reservedQuota = this.reserveUnbilledQuotaDelta(record, agentModel);
       record.status = 'cancelled';
       delete record.approval;
       delete record.continuation;
+      delete record.leaseExpiresAt;
     });
+    await this.flushReservedQuotaDelta(updated, reservedQuota);
+    if (previousStatus === 'waiting_approval' || (previousStatus === 'queued' && hadContinuation)) {
+      this.telemetry?.recordWaitingRunCancelled({
+        runId: existing.runId,
+        agent: existing.agent,
+        scope: existing.scope,
+      });
+    }
     this.notifySubscribers(runId, { event: 'status', data: { status: 'cancelled' } });
     this.notifySubscribers(runId, { event: 'done', data: { success: true, data: toPublicRunDetail(updated) } });
     return toRunSummary(updated);
@@ -325,26 +474,31 @@ export class LangGraphOrchestratorService {
     this.reserveQueueSlot();
 
     let updated: TraceRun;
-    const continuation = existing.continuation;
-    const pendingApproval = existing.approval;
-    const approvalStep: Step = {
-      type: 'approval',
-      iteration: continuation.iteration,
-      name: pendingApproval.name,
-      input: pendingApproval.input,
-      output: { approvalId, approved },
-      toolCallId: continuation.pendingCallId,
-      timestamp: new Date().toISOString(),
-    };
+    let claimedContinuation: RunContinuation | undefined;
+    let claimedStep: Step | undefined;
 
     try {
       updated = await this.trace.updateRun(runId, (record) => {
-        if (record.status !== 'waiting_approval' || record.approval?.id !== approvalId) {
+        if (record.status !== 'waiting_approval' || !record.approval || record.approval.id !== approvalId || !record.continuation) {
           throw withStatus(new ConflictException('Approval ID is invalid or already decided'), HttpStatus.CONFLICT);
         }
+        const pendingApproval = record.approval;
+        const continuation = record.continuation;
+        const approvalStep: Step = {
+          type: 'approval',
+          iteration: continuation.iteration,
+          name: pendingApproval.name,
+          input: pendingApproval.input,
+          output: { approvalId, approved },
+          toolCallId: continuation.pendingCallId,
+          timestamp: new Date().toISOString(),
+        };
+        claimedContinuation = continuation;
+        claimedStep = approvalStep;
         record.steps.push(approvalStep);
         record.status = 'queued';
         record.workerId = this.workerId;
+        record.leaseExpiresAt = this.nextLeaseExpiresAt();
         delete record.approval;
       });
     } catch (error) {
@@ -352,6 +506,10 @@ export class LangGraphOrchestratorService {
       throw error;
     }
 
+    const continuation = claimedContinuation ?? existing.continuation;
+    const approvalStep = claimedStep!;
+    this.telemetry?.notifyApprovalClaimed?.(runId);
+    this.startRunLease(runId);
     this.notifySubscribers(runId, {
       event: 'step',
       data: { sequence: updated.steps.length, step: approvalStep },
@@ -361,12 +519,11 @@ export class LangGraphOrchestratorService {
     this.enqueueReservedJob({
       runId,
       execute: async (signal) => {
-        const current = await this.trace.load(runId);
-        if (!current || current.status === 'cancelled') {
+        const started = await this.markRunning(runId);
+        if (!started) {
           return;
         }
-        await this.markRunning(runId);
-        await this.resumeFromContinuation(agent, current, continuation, approved, signal);
+        await this.resumeFromContinuation(agent, started, continuation, approved, signal);
       },
     });
 
@@ -385,11 +542,133 @@ export class LangGraphOrchestratorService {
     }
 
     const status = run.status ?? 'succeeded';
+    let sentStepCount = Math.max(0, after);
+    let lastStatus: RunStatus = status;
+    let lastApprovalId: string | undefined = run.approval?.id;
+    let closed = false;
+    let pollTimer: NodeJS.Timeout | undefined;
+    let polling = false;
+
+    const isLocallyActive = (): boolean => (
+      this.activeControllers.has(runId) || this.queuedJobs.some(job => job.runId === runId)
+    );
+
+    const stopPolling = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        this.subscriptionTimers.delete(pollTimer);
+        pollTimer = undefined;
+      }
+    };
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      stopPolling();
+      const listeners = this.subscribers.get(runId);
+      listeners?.delete(subscriber);
+      if (listeners && listeners.size === 0) {
+        this.subscribers.delete(runId);
+      }
+    };
+
+    const startPolling = () => {
+      if (closed || pollTimer) return;
+      const pollMs = this.resolveRemoteSubscribePollMs();
+      pollTimer = setInterval(() => {
+        if (closed || polling) return;
+        if (isLocallyActive() && lastStatus !== 'waiting_approval') {
+          return;
+        }
+        polling = true;
+        void (async () => {
+          try {
+            const latest = await this.find(runId, access);
+            if (!latest || closed) {
+              cleanup();
+              return;
+            }
+            for (let index = sentStepCount; index < latest.steps.length; index++) {
+              dispatch({ event: 'step', data: { sequence: index + 1, step: latest.steps[index] } });
+            }
+            const latestStatus = latest.status ?? 'succeeded';
+            if (latestStatus !== lastStatus || latest.approval?.id !== lastApprovalId) {
+              dispatch({
+                event: 'status',
+                data: {
+                  status: latestStatus,
+                  ...(latest.approval ? { approval: latest.approval } : {}),
+                  ...(latest.failure ? { failure: latest.failure } : {}),
+                },
+              });
+            }
+            if (TERMINAL_STATUSES.has(latestStatus)) {
+              dispatch({ event: 'done', data: { success: true, data: toPublicRunDetail(latest) } });
+            }
+          } catch {
+            // 忽略单次共享存储轮询瞬时错误，下个周期重试
+          } finally {
+            polling = false;
+          }
+        })();
+      }, pollMs);
+      pollTimer.unref?.();
+      this.subscriptionTimers.add(pollTimer);
+    };
+
+    const dispatch = (event: RunSubscriptionEvent) => {
+      if (closed) return;
+      if (event.event === 'step') {
+        const payload = event.data as { sequence?: number } | undefined;
+        const seq = typeof payload?.sequence === 'number' ? payload.sequence : sentStepCount + 1;
+        if (seq <= sentStepCount) return;
+        sentStepCount = seq;
+      } else if (event.event === 'status') {
+        const payload = event.data as { status?: RunStatus; approval?: PendingApproval } | undefined;
+        const nextStatus = payload?.status;
+        const nextApprovalId = payload?.approval?.id;
+        if (nextStatus && nextStatus === lastStatus && nextApprovalId === lastApprovalId) {
+          if (nextStatus === 'waiting_approval') {
+            startPolling();
+          }
+          return;
+        }
+        if (nextStatus) {
+          lastStatus = nextStatus;
+          lastApprovalId = nextApprovalId;
+          if (nextStatus === 'waiting_approval') {
+            startPolling();
+          } else if (nextStatus === 'queued' || nextStatus === 'running') {
+            if (isLocallyActive()) {
+              stopPolling();
+            } else {
+              startPolling();
+            }
+          }
+        }
+      } else if (event.event === 'done') {
+        listener(event);
+        cleanup();
+        return;
+      }
+      listener(event);
+    };
+
+    const subscriber: RunSubscriber = {
+      dispatch,
+      ensurePolling: () => {
+        if (!closed && (!isLocallyActive() || lastStatus === 'waiting_approval')) {
+          startPolling();
+        }
+      },
+    };
+
     listener({ event: 'start', data: { runId: run.runId, status } });
 
     for (let index = 0; index < run.steps.length; index++) {
       const sequence = index + 1;
       if (sequence > after) {
+        sentStepCount = sequence;
         listener({ event: 'step', data: { sequence, step: run.steps[index] } });
       }
     }
@@ -408,15 +687,32 @@ export class LangGraphOrchestratorService {
       set = new Set();
       this.subscribers.set(runId, set);
     }
-    set.add(listener);
+    set.add(subscriber);
 
-    return () => {
-      const listeners = this.subscribers.get(runId);
-      listeners?.delete(listener);
-      if (listeners && listeners.size === 0) {
-        this.subscribers.delete(runId);
-      }
-    };
+    // 当运行位于其他副本执行、或处于等待审批态（可能由任意副本批准恢复）时，立即启用共享存储轮询；
+    // 若订阅时运行在本地执行，后续进入 waiting_approval 或本地执行退出后也会动态切换为共享存储轮询。
+    if (!isLocallyActive() || run.workerId !== this.workerId || status === 'waiting_approval') {
+      startPolling();
+    }
+
+    return cleanup;
+  }
+
+  onModuleDestroy(): void {
+    this.unregisterQuotaFlusher?.();
+    this.unregisterQuotaFlusher = undefined;
+    for (const timer of this.leaseTimers.values()) {
+      clearInterval(timer);
+    }
+    this.leaseTimers.clear();
+    for (const timer of this.subscriptionTimers) {
+      clearInterval(timer);
+    }
+    this.subscriptionTimers.clear();
+    for (const controller of this.activeControllers.values()) {
+      controller.abort();
+    }
+    this.queuedJobs.length = 0;
   }
 
   private prepareAgentAccess(
@@ -467,18 +763,350 @@ export class LangGraphOrchestratorService {
     return true;
   }
 
+  private resolveRunLeaseTtlMs(): number {
+    const configured = this.config?.get<number>('ai.runtime.runLeaseTtlMs');
+    return typeof configured === 'number' && Number.isFinite(configured) && configured >= MIN_RUN_LEASE_TTL_MS
+      ? Math.floor(configured)
+      : DEFAULT_RUN_LEASE_TTL_MS;
+  }
+
+  private resolveRemoteSubscribePollMs(): number {
+    const configured = this.config?.get<number>('ai.runtime.remoteSubscribePollMs');
+    return typeof configured === 'number' && Number.isFinite(configured) && configured >= MIN_REMOTE_SUBSCRIBE_POLL_MS
+      ? Math.floor(configured)
+      : DEFAULT_REMOTE_SUBSCRIBE_POLL_MS;
+  }
+
+  private nextLeaseExpiresAt(): string {
+    return new Date(Date.now() + this.resolveRunLeaseTtlMs()).toISOString();
+  }
+
+  private startRunLease(runId: string): void {
+    this.stopRunLease(runId);
+    if (typeof this.trace?.load !== 'function' || typeof this.trace?.updateRun !== 'function') {
+      return;
+    }
+    const ttlMs = this.resolveRunLeaseTtlMs();
+    const intervalMs = Math.max(50, Math.floor(ttlMs / 3));
+    let inFlight = false;
+
+    const timer = setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      void (async () => {
+        try {
+          const latest = await this.trace.load(runId);
+          if (!latest) {
+            this.stopRunLease(runId);
+            return;
+          }
+          const latestStatus = latest.status ?? 'succeeded';
+          if (latestStatus === 'cancelled') {
+            const queueIdx = this.queuedJobs.findIndex(job => job.runId === runId);
+            if (queueIdx !== -1) {
+              this.queuedJobs.splice(queueIdx, 1);
+              this.releaseReservedSlot();
+            }
+            this.activeControllers.get(runId)?.abort();
+            this.stopRunLease(runId);
+            return;
+          }
+          if (TERMINAL_STATUSES.has(latestStatus) || latestStatus === 'waiting_approval' || latest.workerId !== this.workerId) {
+            this.stopRunLease(runId);
+            return;
+          }
+          await this.trace.updateRun(runId, (record) => {
+            if (record.workerId === this.workerId && (record.status === 'queued' || record.status === 'running')) {
+              record.leaseExpiresAt = this.nextLeaseExpiresAt();
+            }
+          });
+        } catch {
+          // 忽略单次心跳抖动，下个周期重试续租
+        } finally {
+          inFlight = false;
+        }
+      })();
+    }, intervalMs);
+    timer.unref?.();
+    this.leaseTimers.set(runId, timer);
+  }
+
+  private stopRunLease(runId: string): void {
+    const timer = this.leaseTimers.get(runId);
+    if (timer) {
+      clearInterval(timer);
+      this.leaseTimers.delete(runId);
+    }
+  }
+
+  private async assertQuotaAdmission(agentName: string, access?: AgentRunAccess): Promise<void> {
+    if (!this.quotaService || isQuotaAdmitted(access)) {
+      return;
+    }
+    const decision = await this.quotaService.checkAndConsumeRequest({
+      scope: access?.scope,
+      keyId: access?.keyId,
+      userId: access?.userId,
+      agent: agentName,
+      accessQuota: access?.quota,
+    });
+    if (!decision.allowed) {
+      throw withStatus(createQuotaExceededException(decision), HttpStatus.TOO_MANY_REQUESTS);
+    }
+  }
+
+  private reserveUnbilledQuotaDelta(
+    record: TraceRun,
+    agentModel?: string,
+    fallbackQuotaAccess?: { keyId?: string; userId?: string; accessQuota?: QuotaLimits },
+  ): ReservedQuotaDelta | null {
+    const usage = summarizeTokenUsage(record.steps);
+    const cost = summarizeRunCost(
+      record.steps,
+      model => resolveModelPricing(this.config, model),
+      agentModel ?? this.agents.get(record.agent)?.model,
+    );
+    if (usage) record.usage = usage;
+    if (cost) record.cost = cost;
+    if (!this.quotaService || record.parentRunId) {
+      return null;
+    }
+    const totalTokens = usage?.totalTokens ?? 0;
+    const totalCost = cost?.totalCost ?? 0;
+    const billedTokens = record.quotaBilled?.tokens ?? 0;
+    const billedCost = record.quotaBilled?.cost ?? 0;
+    const deltaTokens = Math.max(0, totalTokens - billedTokens);
+    const deltaCost = Math.max(0, Number((totalCost - billedCost).toFixed(6)));
+    if (deltaTokens === 0 && deltaCost === 0) {
+      return null;
+    }
+    record.quotaBilled = {
+      tokens: billedTokens + deltaTokens,
+      cost: Number((billedCost + deltaCost).toFixed(6)),
+    };
+    const quotaAccess = record.quotaContext ?? record.continuation?.quotaAccess ?? fallbackQuotaAccess;
+    return {
+      tokens: deltaTokens,
+      cost: deltaCost,
+      ...(quotaAccess ? { quotaAccess: { ...quotaAccess } } : {}),
+    };
+  }
+
+  private async rollbackReservedQuotaDelta(runId: string, delta: ReservedQuotaDelta): Promise<void> {
+    if (typeof this.trace?.updateRun !== 'function') {
+      return;
+    }
+    await this.trace.updateRun(runId, (record) => {
+      const currentTokens = record.quotaBilled?.tokens ?? 0;
+      const currentCost = record.quotaBilled?.cost ?? 0;
+      const nextTokens = Math.max(0, currentTokens - delta.tokens);
+      const nextCost = Math.max(0, Number((currentCost - delta.cost).toFixed(6)));
+      if (nextTokens === 0 && nextCost === 0) {
+        delete record.quotaBilled;
+      } else {
+        record.quotaBilled = {
+          tokens: nextTokens,
+          cost: nextCost,
+        };
+      }
+    }).catch(() => undefined);
+  }
+
+  private async flushReservedQuotaDelta(
+    run: Pick<TraceRun, 'runId' | 'scope' | 'agent'>,
+    delta: ReservedQuotaDelta | null,
+  ): Promise<boolean> {
+    if (!delta || (delta.tokens <= 0 && delta.cost <= 0) || !this.quotaService) {
+      return true;
+    }
+    try {
+      await this.quotaService.recordUsage(
+        {
+          scope: run.scope,
+          keyId: delta.quotaAccess?.keyId,
+          userId: delta.quotaAccess?.userId,
+          agent: run.agent,
+          accessQuota: delta.quotaAccess?.accessQuota,
+        },
+        {
+          ...(delta.tokens > 0 ? { tokens: delta.tokens } : {}),
+          ...(delta.cost > 0 ? { cost: delta.cost } : {}),
+        },
+      );
+      return true;
+    } catch {
+      // J02：配额写入失败时立即回滚 Trace 中的已计费预留标记并加入补偿集合，
+      // 防止未入账用量被永久标为“已计费”而漏记。
+      await this.rollbackReservedQuotaDelta(run.runId, delta);
+      this.pendingQuotaRuns.add(run.runId);
+      return false;
+    }
+  }
+
+  async reconcilePendingQuota(runId?: string): Promise<void> {
+    if (runId) {
+      await this.reconcileSingleRunQuota(runId);
+      return;
+    }
+    await this.flushPendingQuotaRuns();
+  }
+
+  private async flushPendingQuotaRuns(): Promise<void> {
+    if (!this.quotaService || this.pendingQuotaRuns.size === 0) {
+      return;
+    }
+    const runIds = [...this.pendingQuotaRuns];
+    for (const runId of runIds) {
+      await this.reconcileSingleRunQuota(runId);
+    }
+  }
+
+  private async reconcileSingleRunQuota(runId: string): Promise<TraceRun | null> {
+    if (!this.quotaService || typeof this.trace?.updateRun !== 'function') {
+      this.pendingQuotaRuns.delete(runId);
+      return null;
+    }
+    let delta: ReservedQuotaDelta | null = null;
+    const updated = await this.trace.updateRun(runId, (record) => {
+      const status = record.status ?? 'succeeded';
+      if (!TERMINAL_STATUSES.has(status) && status !== 'waiting_approval') {
+        return;
+      }
+      delta = this.reserveUnbilledQuotaDelta(record);
+    }).catch(() => null);
+    if (!updated) {
+      return null;
+    }
+    if (!delta) {
+      this.pendingQuotaRuns.delete(runId);
+      return updated;
+    }
+    const flushed = await this.flushReservedQuotaDelta(updated, delta);
+    if (flushed) {
+      this.pendingQuotaRuns.delete(runId);
+      return updated;
+    }
+    return (await this.trace.load(runId).catch(() => updated)) ?? updated;
+  }
+
+  private async reconcileUnbilledQuotaIfNeeded(run: TraceRun): Promise<TraceRun> {
+    if (!this.quotaService || run.parentRunId) {
+      return run;
+    }
+    const status = run.status ?? 'succeeded';
+    if (!TERMINAL_STATUSES.has(status) && status !== 'waiting_approval') {
+      return run;
+    }
+    const totalTokens = run.usage?.totalTokens ?? 0;
+    const totalCost = run.cost?.totalCost ?? 0;
+    const billedTokens = run.quotaBilled?.tokens ?? 0;
+    const billedCost = run.quotaBilled?.cost ?? 0;
+    if (totalTokens <= billedTokens && totalCost <= billedCost) {
+      return run;
+    }
+    return (await this.reconcileSingleRunQuota(run.runId)) ?? run;
+  }
+
+  private async finalizeRunError(
+    runId: string,
+    error: unknown,
+    signal: AbortSignal,
+    emit?: (event: RuntimeEvent) => void | Promise<void>,
+  ): Promise<void> {
+    if (typeof this.trace?.updateRun !== 'function') {
+      return;
+    }
+    if (isAbortError(error, signal)) {
+      let transitioned = false;
+      let reservedQuota: ReservedQuotaDelta | null = null;
+      const cancelled = await this.trace.updateRun(runId, (record) => {
+        reservedQuota = this.reserveUnbilledQuotaDelta(record);
+        if (TERMINAL_STATUSES.has(record.status ?? 'running')) {
+          return;
+        }
+        record.status = 'cancelled';
+        delete record.approval;
+        delete record.continuation;
+        delete record.leaseExpiresAt;
+        transitioned = true;
+      });
+      await this.flushReservedQuotaDelta(cancelled, reservedQuota);
+      if (transitioned) {
+        await Promise.resolve(emit?.({ type: 'status', status: 'cancelled' })).catch(() => undefined);
+        this.notifySubscribers(runId, { event: 'status', data: { status: 'cancelled' } });
+        this.notifySubscribers(runId, { event: 'done', data: { success: true, data: toPublicRunDetail(cancelled) } });
+      }
+      return;
+    }
+
+    const failure: RunFailure = error instanceof ForbiddenException
+      ? { code: 'FORBIDDEN', message: error.message }
+      : { code: 'MODEL_FAILED', message: 'Agent execution failed' };
+    let transitionedToFailed = false;
+    let reservedQuota: ReservedQuotaDelta | null = null;
+    const updated = await this.trace.updateRun(runId, (record) => {
+      reservedQuota = this.reserveUnbilledQuotaDelta(record);
+      if (TERMINAL_STATUSES.has(record.status ?? 'running')) {
+        return;
+      }
+      record.status = 'failed';
+      record.failure = failure;
+      delete record.approval;
+      delete record.continuation;
+      delete record.leaseExpiresAt;
+      transitionedToFailed = true;
+    });
+    await this.flushReservedQuotaDelta(updated, reservedQuota);
+    if (transitionedToFailed) {
+      await Promise.resolve(emit?.({ type: 'status', status: 'failed', failure })).catch(() => undefined);
+      this.notifySubscribers(runId, { event: 'status', data: { status: 'failed', failure } });
+      this.notifySubscribers(runId, { event: 'done', data: { success: true, data: toPublicRunDetail(updated) } });
+    } else if (updated.status === 'cancelled') {
+      this.notifySubscribers(runId, { event: 'status', data: { status: 'cancelled' } });
+      this.notifySubscribers(runId, { event: 'done', data: { success: true, data: toPublicRunDetail(updated) } });
+    }
+  }
+
   private async reconcileOrphanStatus(run: TraceRun): Promise<TraceRun> {
-    if ((run.status === 'queued' || run.status === 'running') && run.workerId && run.workerId !== this.workerId) {
-      return this.trace.updateRun(run.runId, (record) => {
-        if ((record.status === 'queued' || record.status === 'running') && record.workerId !== this.workerId) {
+    const isOrphanForeign = Boolean(run.workerId && run.workerId !== this.workerId);
+    const isOrphanLocal = Boolean(
+      run.workerId === this.workerId
+      && !this.activeControllers.has(run.runId)
+      && !this.queuedJobs.some(job => job.runId === run.runId),
+    );
+    if ((run.status === 'queued' || run.status === 'running') && (isOrphanForeign || isOrphanLocal)) {
+      const leaseExpiryMs = typeof run.leaseExpiresAt === 'string' ? Date.parse(run.leaseExpiresAt) : Number.NaN;
+      // 另一副本持有未过期租约时，属于正常多副本并发执行，严禁误判为孤儿中断
+      if (Number.isFinite(leaseExpiryMs) && leaseExpiryMs > Date.now()) {
+        return run;
+      }
+      let orphanQuotaDelta: ReservedQuotaDelta | null = null;
+      const updated = await this.trace.updateRun(run.runId, (record) => {
+        const currentLeaseMs = typeof record.leaseExpiresAt === 'string' ? Date.parse(record.leaseExpiresAt) : Number.NaN;
+        const stillOrphan = Boolean(
+          record.workerId
+          && (
+            record.workerId !== this.workerId
+            || (!this.activeControllers.has(record.runId) && !this.queuedJobs.some(job => job.runId === record.runId))
+          ),
+        );
+        if (
+          (record.status === 'queued' || record.status === 'running')
+          && stillOrphan
+          && (!Number.isFinite(currentLeaseMs) || currentLeaseMs <= Date.now())
+        ) {
+          orphanQuotaDelta = this.reserveUnbilledQuotaDelta(record);
           record.status = 'interrupted';
           record.failure = {
             code: 'RUN_INTERRUPTED',
             message: 'Run was interrupted before completion',
           };
+          delete record.leaseExpiresAt;
           delete record.continuation;
         }
       });
+      await this.flushReservedQuotaDelta(updated, orphanQuotaDelta);
+      return updated;
     }
     return run;
   }
@@ -516,33 +1144,11 @@ export class LangGraphOrchestratorService {
         try {
           await job.execute(controller.signal);
         } catch (error) {
-          if (isAbortError(error, controller.signal)) {
-            const latest = await this.trace.load(job.runId);
-            if (latest && latest.status !== 'cancelled') {
-              const cancelled = await this.trace.updateRun(job.runId, (record) => {
-                record.status = 'cancelled';
-                delete record.approval;
-                delete record.continuation;
-              });
-              this.notifySubscribers(job.runId, { event: 'status', data: { status: 'cancelled' } });
-              this.notifySubscribers(job.runId, { event: 'done', data: { success: true, data: toPublicRunDetail(cancelled) } });
-            }
-          } else {
-            const failure: RunFailure = {
-              code: 'MODEL_FAILED',
-              message: 'Agent execution failed',
-            };
-            const failed = await this.trace.updateRun(job.runId, (record) => {
-              record.status = 'failed';
-              record.failure = failure;
-              delete record.approval;
-              delete record.continuation;
-            });
-            this.notifySubscribers(job.runId, { event: 'status', data: { status: 'failed', failure } });
-            this.notifySubscribers(job.runId, { event: 'done', data: { success: true, data: toPublicRunDetail(failed) } });
-          }
+          await this.finalizeRunError(job.runId, error, controller.signal);
         } finally {
+          this.stopRunLease(job.runId);
           this.activeControllers.delete(job.runId);
+          this.ensureSubscribersPolling(job.runId);
           this.runningCount--;
           this.drainQueue();
         }
@@ -550,14 +1156,35 @@ export class LangGraphOrchestratorService {
     }
   }
 
-  private async markRunning(runId: string): Promise<void> {
-    await this.trace.updateRun(runId, (record) => {
-      if (record.status !== 'cancelled') {
+  private async markRunning(runId: string): Promise<TraceRun | null> {
+    let claimed = false;
+    const updated = await this.trace.updateRun(runId, (record) => {
+      if (record.status === 'queued' && (!record.workerId || record.workerId === this.workerId)) {
         record.status = 'running';
         record.workerId = this.workerId;
+        record.leaseExpiresAt = this.nextLeaseExpiresAt();
+        claimed = true;
       }
     });
+    if (!claimed || updated.status !== 'running') {
+      return null;
+    }
     this.notifySubscribers(runId, { event: 'status', data: { status: 'running' } });
+    return updated;
+  }
+
+  private ensureSubscribersPolling(runId: string): void {
+    const listeners = this.subscribers.get(runId);
+    if (!listeners?.size) {
+      return;
+    }
+    for (const subscriber of [...listeners]) {
+      try {
+        subscriber.ensurePolling();
+      } catch {
+        // 忽略单个监听方异常
+      }
+    }
   }
 
   private notifySubscribers(runId: string, event: RunSubscriptionEvent): void {
@@ -565,9 +1192,9 @@ export class LangGraphOrchestratorService {
     if (!listeners?.size) {
       return;
     }
-    for (const listener of [...listeners]) {
+    for (const subscriber of [...listeners]) {
       try {
-        listener(event);
+        subscriber.dispatch(event);
       } catch {
         // 忽略单个监听方写入异常
       }
@@ -581,9 +1208,10 @@ export class LangGraphOrchestratorService {
     ancestry: string[],
     emit?: (event: RuntimeEvent) => void | Promise<void>,
     signal?: AbortSignal,
-    accessRagFilter?: RagFilter,
+    accessRagFilter?: RagFilter | readonly RagFilter[],
     quotaAccess?: { keyId?: string; userId?: string; accessQuota?: QuotaLimits },
     parentOtel?: { context?: OtelTraceContext; parentSpanId?: string },
+    allowedAgents?: readonly string[],
   ): Promise<RunResult> {
     const { input, threadId } = run;
     const agentName = agent.name;
@@ -610,18 +1238,28 @@ export class LangGraphOrchestratorService {
       });
       if (typeof this.trace.updateRun === 'function') {
         const done = await this.trace.updateRun(run.runId, (record) => {
+          if (record.status === 'cancelled') {
+            return;
+          }
           record.status = 'succeeded';
           delete record.continuation;
           delete record.approval;
+          delete record.leaseExpiresAt;
         });
-        this.notifySubscribers(run.runId, { event: 'status', data: { status: 'succeeded' } });
+        this.stopRunLease(run.runId);
+        this.notifySubscribers(run.runId, { event: 'status', data: { status: done.status ?? 'succeeded' } });
         this.notifySubscribers(run.runId, { event: 'done', data: { success: true, data: toPublicRunDetail(done) } });
       }
       return { ...guardrailRejection, status: 'succeeded' };
     }
 
     const checkpointId = this.computeCheckpointId(run.scope, threadId);
-    const { checkpoint, contextMessages } = await this.loadHistoricalContext(threadEnabled, checkpointId);
+    const { checkpoint, contextMessages } = await this.loadHistoricalContext(
+      threadEnabled,
+      checkpointId,
+      run.scope,
+      allowedAgents,
+    );
 
     let userMessageContent: LlmUserContent = normalizedInput.content;
     let userPlainText = normalizedInput.plainText;
@@ -695,6 +1333,7 @@ export class LangGraphOrchestratorService {
       retrieveTool,
       accessRagFilter,
       quotaAccess,
+      allowedAgents,
       otelContext,
       emit,
       signal,
@@ -720,8 +1359,10 @@ export class LangGraphOrchestratorService {
       threadId: run.threadId,
       scope: run.scope,
       delegationDepth: run.delegationDepth,
+      ...(continuation.otel ? { resumeFrom: continuation.otel } : {}),
     });
     const resumedInputText = continuation.userInputText ?? this.normalizeInputText(run.input);
+    const resumedPlainText = continuation.userPlainText ?? resumedInputText;
 
     return this.runGraphLifecycle({
       agent,
@@ -750,9 +1391,10 @@ export class LangGraphOrchestratorService {
       checkpoint: null,
       checkpointUpdatedAt: continuation.checkpointUpdatedAt ?? 0,
       userInputText: resumedInputText,
-      userPlainText: resumedInputText,
+      userPlainText: resumedPlainText,
       retrieveTool,
       accessRagFilter: continuation.ragFilter,
+      quotaAccess: continuation.quotaAccess,
       otelContext,
       emit: undefined,
       signal,
@@ -774,8 +1416,9 @@ export class LangGraphOrchestratorService {
     userInputText: string;
     userPlainText: string;
     retrieveTool: string;
-    accessRagFilter?: RagFilter;
+    accessRagFilter?: RagFilter | readonly RagFilter[];
     quotaAccess?: { keyId?: string; userId?: string; accessQuota?: QuotaLimits };
+    allowedAgents?: readonly string[];
     otelContext?: OtelTraceContext;
     emit?: (event: RuntimeEvent) => void | Promise<void>;
     signal?: AbortSignal;
@@ -787,7 +1430,8 @@ export class LangGraphOrchestratorService {
     } = params;
     const agentName = agent.name;
     const isDelegated = Boolean(run.parentRunId);
-    const effectiveRagFilters = normalizeRagFilters([accessRagFilter, agent.ragFilter]);
+    const inheritedRagFilters = normalizeRagFilters(accessRagFilter);
+    const effectiveRagFilters = normalizeRagFilters([...inheritedRagFilters, agent.ragFilter]);
     const delegateSpanMeta = new Map<string, { spanId: string; startTimeMs: number }>();
 
     const structuredTools = this.adapter.adaptForAgent(
@@ -808,7 +1452,7 @@ export class LangGraphOrchestratorService {
           required: ['agent', 'input'],
           additionalProperties: false,
         },
-        args => this.delegate(agent, run, budget, ancestry, args, signal, accessRagFilter, otelContext, delegateSpanMeta),
+        args => this.delegate(agent, run, budget, ancestry, args, signal, effectiveRagFilters, otelContext, delegateSpanMeta),
       ));
     }
 
@@ -867,7 +1511,7 @@ export class LangGraphOrchestratorService {
       } : undefined,
       executeCall: (call, options) => {
         if (call.name === DELEGATE_TOOL) {
-          return this.delegate(agent, run, budget, ancestry, call.args, signal, accessRagFilter, otelContext, delegateSpanMeta);
+          return this.delegate(agent, run, budget, ancestry, call.args, signal, effectiveRagFilters, otelContext, delegateSpanMeta);
         }
         const idempotencyKey = `${run.runId}:${call.id}`;
         return this.executor.execute(
@@ -965,6 +1609,8 @@ export class LangGraphOrchestratorService {
         name: pending.name,
         input: pending.input,
       };
+      const usage = summarizeTokenUsage(steps);
+      const modelDurationMs = summarizeModelDuration(steps);
       const continuation: RunContinuation = {
         iteration: finalState.iteration,
         maxIterations: finalState.maxIterations,
@@ -982,24 +1628,52 @@ export class LangGraphOrchestratorService {
         checkpointId,
         threadEnabled,
         userInputText,
+        userPlainText,
+        ...(quotaAccess ? { quotaAccess: { ...quotaAccess } } : {}),
+        ...(otelContext ? {
+          otel: {
+            traceId: otelContext.traceId,
+            rootSpanId: otelContext.resumed && otelContext.parentSpanId ? otelContext.parentSpanId : otelContext.spanId,
+            sampled: otelContext.sampled,
+            startedAtMs: otelContext.startedAtMs,
+            ...(usage ? { reportedUsage: { ...usage } } : {}),
+          },
+        } : {}),
         ...(budget ? { budget: { ...budget } } : {}),
         ancestry,
-        ...(accessRagFilter ? { ragFilter: accessRagFilter } : {}),
+        ...(inheritedRagFilters.length === 1
+          ? { ragFilter: inheritedRagFilters[0] }
+          : (inheritedRagFilters.length > 1 ? { ragFilter: inheritedRagFilters } : {})),
       };
 
-      const usage = summarizeTokenUsage(steps);
-      const modelDurationMs = summarizeModelDuration(steps);
-      await this.trace.updateRun(run.runId, (record) => {
+      let pausedQuotaDelta: ReservedQuotaDelta | null = null;
+      const pausedRecord = await this.trace.updateRun(run.runId, (record) => {
+        if (quotaAccess && !record.quotaContext) {
+          record.quotaContext = { ...quotaAccess };
+        }
+        pausedQuotaDelta = this.reserveUnbilledQuotaDelta(record, agent.model, quotaAccess);
+        if (record.status === 'cancelled') {
+          return;
+        }
         record.status = 'waiting_approval';
         record.approval = approval;
         record.continuation = continuation;
         record.modelDurationMs = modelDurationMs;
         if (usage) record.usage = usage;
+        delete record.leaseExpiresAt;
       });
+      await this.flushReservedQuotaDelta(pausedRecord, pausedQuotaDelta);
+      this.stopRunLease(run.runId);
+      if (pausedRecord.status === 'cancelled') {
+        this.notifySubscribers(run.runId, { event: 'status', data: { status: 'cancelled' } });
+        this.notifySubscribers(run.runId, { event: 'done', data: { success: true, data: toPublicRunDetail(pausedRecord) } });
+        return toPublicRunDetail(pausedRecord);
+      }
       await emit?.({ type: 'status', status: 'waiting_approval', approval });
       this.notifySubscribers(run.runId, { event: 'status', data: { status: 'waiting_approval', approval } });
       this.telemetry?.finishRunContext(otelContext, {
         status: 'waiting_approval',
+        approvalId: approval.id,
         usage,
         modelDurationMs,
         inputPreview: userPlainText,
@@ -1020,6 +1694,7 @@ export class LangGraphOrchestratorService {
 
     let finalOutput = finalState.finalAnswer ?? '';
     let structuredOutput = finalState.structuredOutput;
+    let outputFailure: RunFailure | undefined = finalState.outputValidationError;
     let outputBlockedByGuardrail = false;
     let outputRedactedByGuardrail = false;
 
@@ -1029,12 +1704,66 @@ export class LangGraphOrchestratorService {
         outputBlockedByGuardrail = true;
         finalOutput = inspectedOutput.value;
         structuredOutput = undefined;
+        outputFailure = undefined;
       } else if (inspectedOutput.redacted) {
         outputRedactedByGuardrail = true;
-        finalOutput = inspectedOutput.value;
         if (structuredOutput !== undefined) {
-          const guardrailCfg = resolveGuardrailConfig(this.config);
-          structuredOutput = redactValue(structuredOutput, guardrailCfg.pii).value;
+          let blockedStructuredReason: string | undefined;
+          let redactedJson: string | undefined;
+
+          if (typeof this.guardrail.inspectOutputValue === 'function') {
+            const inspectedStructured = this.guardrail.inspectOutputValue(structuredOutput);
+            if (!inspectedStructured.safe) {
+              blockedStructuredReason = inspectedStructured.reason ?? inspectedOutput.value;
+            } else if (inspectedStructured.redacted) {
+              redactedJson = JSON.stringify(inspectedStructured.value);
+            } else {
+              // 规则跨 JSON 结构边界命中时，退回已脱敏字符串进行二次校验，避免绕过
+              redactedJson = inspectedOutput.value;
+            }
+          } else {
+            const fallbackRedacted = this.redactStructuredWithInspectOutput(structuredOutput);
+            if (!fallbackRedacted.safe) {
+              blockedStructuredReason = fallbackRedacted.reason ?? inspectedOutput.value;
+            } else if (fallbackRedacted.redacted) {
+              redactedJson = JSON.stringify(fallbackRedacted.value);
+            } else {
+              redactedJson = inspectedOutput.value;
+            }
+          }
+
+          if (blockedStructuredReason !== undefined) {
+            outputBlockedByGuardrail = true;
+            outputRedactedByGuardrail = false;
+            finalOutput = blockedStructuredReason;
+            structuredOutput = undefined;
+            outputFailure = undefined;
+          } else {
+            const candidateJson = redactedJson ?? inspectedOutput.value;
+            const recheck = agent.outputSchema
+              ? validateStructuredOutput(agent.outputSchema, candidateJson)
+              : (() => {
+                try {
+                  const parsed = JSON.parse(candidateJson);
+                  return { valid: true as const, value: parsed, serialized: JSON.stringify(parsed) };
+                } catch (err) {
+                  return { valid: false as const, reason: err instanceof Error ? err.message : 'invalid JSON' };
+                }
+              })();
+            if (recheck.valid) {
+              structuredOutput = recheck.value;
+              finalOutput = recheck.serialized;
+            } else {
+              structuredOutput = undefined;
+              finalOutput = candidateJson;
+              outputFailure = {
+                code: 'INVALID_STRUCTURED_OUTPUT',
+                message: `Structured output failed outputSchema validation after guardrail redaction: ${recheck.reason}`,
+              };
+            }
+          }
+        } else {
+          finalOutput = inspectedOutput.value;
         }
       }
     }
@@ -1054,10 +1783,22 @@ export class LangGraphOrchestratorService {
         ? lastStep.citations ?? []
         : collectCitations(finalOutput, steps, retrieveTool);
       if (lastStep?.type !== 'final') {
-        await this.recordFinalStep(run.runId, steps, finalState.iteration, finalOutput, citations, emit, otelContext, retrieveTool);
-      } else if (outputRedactedByGuardrail) {
+        await this.recordFinalStep(
+          run.runId,
+          steps,
+          finalState.iteration,
+          finalOutput,
+          citations,
+          emit,
+          otelContext,
+          retrieveTool,
+          outputFailure,
+          outputRedactedByGuardrail,
+        );
+      } else if (outputRedactedByGuardrail || (outputFailure && !lastStep.error)) {
         lastStep.output = finalOutput;
-        lastStep.redacted = true;
+        if (outputRedactedByGuardrail) lastStep.redacted = true;
+        if (outputFailure && !lastStep.error) lastStep.error = outputFailure;
         if (citations.length) lastStep.citations = citations;
         else delete lastStep.citations;
       }
@@ -1067,33 +1808,47 @@ export class LangGraphOrchestratorService {
       await this.emitOutput(finalOutput, emit);
     }
 
-    await this.persistCheckpointSafely(
-      threadEnabled,
-      startFromExecute,
-      checkpoint,
-      checkpointId,
-      checkpointUpdatedAt,
-      userInputText,
-      finalOutput,
-      {
-        publicThreadId: run.threadId,
-        scope: run.scope,
-        agent: agentName,
-      },
-    );
+    const finalStatus: RunStatus = outputFailure ? 'failed' : 'succeeded';
+
+    if (!outputFailure) {
+      await this.persistCheckpointSafely(
+        threadEnabled,
+        startFromExecute,
+        checkpoint,
+        checkpointId,
+        checkpointUpdatedAt,
+        userInputText,
+        finalOutput,
+        {
+          publicThreadId: run.threadId,
+          scope: run.scope,
+          agent: agentName,
+        },
+        params.allowedAgents,
+      );
+    }
 
     const usage = summarizeTokenUsage(steps);
     const cost = summarizeRunCost(steps, model => resolveModelPricing(this.config, model), agent.model);
     const modelDurationMs = summarizeModelDuration(steps);
     const hasStructuredOutput = structuredOutput !== undefined;
+    let completionQuotaDelta: ReservedQuotaDelta | null = null;
     const saved = await this.trace.updateRun(run.runId, (record) => {
-      record.status = 'succeeded';
+      if (quotaAccess && !record.quotaContext) {
+        record.quotaContext = { ...quotaAccess };
+      }
+      completionQuotaDelta = this.reserveUnbilledQuotaDelta(record, agent.model, quotaAccess);
+      if (record.status === 'cancelled') {
+        return;
+      }
+      record.status = finalStatus;
       record.output = finalOutput;
-      if (outputRedactedByGuardrail) {
+      if (outputRedactedByGuardrail || outputFailure) {
         const lastSavedStep = record.steps.at(-1);
         if (lastSavedStep?.type === 'final') {
           lastSavedStep.output = finalOutput;
-          lastSavedStep.redacted = true;
+          if (outputRedactedByGuardrail) lastSavedStep.redacted = true;
+          if (outputFailure && !lastSavedStep.error) lastSavedStep.error = outputFailure;
         }
       }
       if (hasStructuredOutput) record.structuredOutput = structuredOutput;
@@ -1106,23 +1861,28 @@ export class LangGraphOrchestratorService {
       else delete record.citations;
       delete record.approval;
       delete record.continuation;
-      delete record.failure;
+      if (outputFailure) record.failure = outputFailure;
+      else delete record.failure;
+      delete record.leaseExpiresAt;
     });
-
-    if (!isDelegated && (usage?.totalTokens || cost?.totalCost)) {
-      await this.quotaService?.recordUsage(
-        {
-          scope: run.scope,
-          keyId: quotaAccess?.keyId,
-          userId: quotaAccess?.userId,
-          agent: agentName,
-          accessQuota: quotaAccess?.accessQuota,
-        },
-        { tokens: usage?.totalTokens, cost: cost?.totalCost },
-      ).catch(() => undefined);
+    await this.flushReservedQuotaDelta(saved, completionQuotaDelta);
+    this.stopRunLease(run.runId);
+    if (saved.status === 'cancelled') {
+      this.telemetry?.finishRunContext(otelContext, {
+        status: 'cancelled',
+        usage,
+        cost,
+        modelDurationMs,
+        errorCode: 'RUN_CANCELLED',
+        inputPreview: userPlainText,
+        delegationDepth: run.delegationDepth,
+      });
+      this.notifySubscribers(run.runId, { event: 'status', data: { status: 'cancelled' } });
+      this.notifySubscribers(run.runId, { event: 'done', data: { success: true, data: toPublicRunDetail(saved) } });
+      return toPublicRunDetail(saved);
     }
 
-    if (!isDelegated && !outputBlockedByGuardrail && quotaAccess?.userId && this.longTermMemory?.isEnabled()) {
+    if (!isDelegated && !outputBlockedByGuardrail && !outputFailure && quotaAccess?.userId && this.longTermMemory?.isEnabled()) {
       const extractor: LongTermFactExtractor | undefined = typeof this.planner?.chat === 'function'
         ? async (extractMessages, opts) => (await this.planner.chat(extractMessages, { model: opts.model })).output
         : undefined;
@@ -1138,21 +1898,32 @@ export class LangGraphOrchestratorService {
     }
 
     this.telemetry?.finishRunContext(otelContext, {
-      status: 'succeeded',
+      status: finalStatus,
       usage,
       cost,
       modelDurationMs,
+      ...(outputFailure ? { errorCode: outputFailure.code, errorMessage: outputFailure.message } : {}),
       inputPreview: userPlainText,
       outputPreview: finalOutput,
       delegationDepth: run.delegationDepth,
     });
 
-    this.notifySubscribers(run.runId, { event: 'status', data: { status: 'succeeded' } });
+    if (outputFailure) {
+      await emit?.({ type: 'status', status: 'failed', failure: outputFailure });
+    }
+    this.notifySubscribers(run.runId, {
+      event: 'status',
+      data: {
+        status: finalStatus,
+        ...(outputFailure ? { failure: outputFailure } : {}),
+      },
+    });
     this.notifySubscribers(run.runId, { event: 'done', data: { success: true, data: toPublicRunDetail(saved) } });
 
     return {
       runId: run.runId,
-      status: 'succeeded',
+      status: finalStatus,
+      ...(outputFailure ? { failure: outputFailure } : {}),
       output: finalOutput,
       ...(hasStructuredOutput ? { structuredOutput } : {}),
       steps,
@@ -1176,7 +1947,7 @@ export class LangGraphOrchestratorService {
     ancestry: string[],
     args: unknown,
     signal?: AbortSignal,
-    accessRagFilter?: RagFilter,
+    accessRagFilter?: RagFilter | readonly RagFilter[],
     parentOtelContext?: OtelTraceContext,
     delegateSpanMeta?: Map<string, { spanId: string; startTimeMs: number }>,
   ): Promise<ExecutionResult> {
@@ -1217,7 +1988,9 @@ export class LangGraphOrchestratorService {
     }, {
       status: 'running',
       workerId: this.workerId,
+      leaseExpiresAt: this.nextLeaseExpiresAt(),
     });
+    this.startRunLease(childRun.runId);
     const delegateSpanId = parentOtelContext ? this.telemetry?.allocateSpanId() : undefined;
     if (delegateSpanId && delegateSpanMeta) {
       delegateSpanMeta.set(childRun.runId, { spanId: delegateSpanId, startTimeMs: Date.now() });
@@ -1256,11 +2029,14 @@ export class LangGraphOrchestratorService {
         error: { code: 'DELEGATE_FAILED', message: 'Sub-agent execution failed' },
         timestamp: new Date().toISOString(),
       });
-      await this.trace.updateRun(childRun.runId, {
-        status: 'failed',
-        failure: { code: 'DELEGATE_FAILED', message: 'Sub-agent execution failed' },
+      await this.trace.updateRun(childRun.runId, (record) => {
+        record.status = 'failed';
+        record.failure = { code: 'DELEGATE_FAILED', message: 'Sub-agent execution failed' };
+        delete record.leaseExpiresAt;
       });
       return failure('DELEGATE_FAILED', 'Sub-agent execution failed', childRun.runId);
+    } finally {
+      this.stopRunLease(childRun.runId);
     }
   }
 
@@ -1269,6 +2045,7 @@ export class LangGraphOrchestratorService {
     input: unknown,
     threadId?: string,
     access?: AgentRunAccess,
+    signal?: AbortSignal,
   ): AsyncIterable<RuntimeEvent> {
     const queue: RuntimeEvent[] = [];
     let resolveNext: (() => void) | null = null;
@@ -1283,7 +2060,7 @@ export class LangGraphOrchestratorService {
       }
     };
 
-    const task = this.run(agentName, input, emit, threadId, access)
+    const task = this.run(agentName, input, emit, threadId, access, signal)
       .then(() => {
         finished = true;
         if (resolveNext) {
@@ -1381,20 +2158,100 @@ export class LangGraphOrchestratorService {
     return { runId: run.runId, output: rejectionOutput, steps, threadId };
   }
 
+  private redactStructuredWithInspectOutput<T>(
+    value: T,
+    maxDepth?: number,
+  ): { safe: boolean; reason?: string; value: T; redacted: boolean } {
+    let blockedReason: string | undefined;
+    const processed = redactValueGraph(
+      value,
+      (raw) => {
+        if (blockedReason !== undefined) {
+          return { value: raw, changed: false };
+        }
+        const res = this.guardrail.inspectOutput(raw);
+        if (!res.safe) {
+          blockedReason = res.value;
+          return { value: res.value, changed: true };
+        }
+        return { value: res.value, changed: res.redacted };
+      },
+      { maxDepth },
+    );
+
+    if (blockedReason !== undefined) {
+      return { safe: false, reason: blockedReason, value: processed.value, redacted: false };
+    }
+    return { safe: true, value: processed.value, redacted: processed.redacted };
+  }
+
+  private assertCheckpointAccess(
+    checkpoint: ThreadCheckpoint | null,
+    expectedScope: string | undefined,
+    allowedAgents?: readonly string[],
+  ): void {
+    if (!checkpoint) {
+      return;
+    }
+    if (checkpoint.scope !== undefined && checkpoint.scope !== expectedScope) {
+      throw withStatus(
+        new ForbiddenException('Thread belongs to another scope and cannot be accessed'),
+        HttpStatus.FORBIDDEN,
+      );
+    }
+    if (allowedAgents) {
+      if (checkpoint.agent && !allowedAgents.includes(checkpoint.agent)) {
+        throw withStatus(
+          new ForbiddenException(`Thread belongs to agent "${checkpoint.agent}" which is unavailable to this caller`),
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      if (Array.isArray(checkpoint.agents) && checkpoint.agents.some(name => !allowedAgents.includes(name))) {
+        throw withStatus(
+          new ForbiddenException('Thread contains history from an agent unavailable to this caller'),
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+  }
+
+  private async assertThreadAccessById(
+    checkpointId: string,
+    expectedScope: string | undefined,
+    allowedAgents?: readonly string[],
+  ): Promise<void> {
+    if (typeof this.checkpointService?.load !== 'function') {
+      return;
+    }
+    const existing = await this.checkpointService.load(checkpointId);
+    this.assertCheckpointAccess(existing, expectedScope, allowedAgents);
+  }
+
   private async loadHistoricalContext(
     threadEnabled: boolean,
     threadId: string,
+    expectedScope?: string,
+    allowedAgents?: readonly string[],
   ): Promise<{
     checkpoint: ThreadCheckpoint | null;
     contextMessages: LlmMessage[];
   }> {
     const checkpoint = threadEnabled ? await this.checkpointService.load(threadId) : null;
-    const historicalMessages = checkpoint ? this.threadService.truncate(checkpoint.messages) : [];
+    this.assertCheckpointAccess(checkpoint, expectedScope, allowedAgents);
+    const rawMessages = Array.isArray(checkpoint?.messages) ? checkpoint.messages : [];
+    const historicalMessages = checkpoint ? this.threadService.truncate(rawMessages) : [];
+    const droppedByTruncate = rawMessages.length > historicalMessages.length
+      ? rawMessages.slice(0, rawMessages.length - historicalMessages.length)
+      : [];
+    const mergedPinned = droppedByTruncate.length > 0
+      ? extractConstraintsFromMessages(droppedByTruncate, checkpoint?.pinnedConstraints ?? [])
+      : checkpoint?.pinnedConstraints;
     const contextMessages = checkpoint
       ? this.threadService.buildContextMessages({
         ...checkpoint,
         threadId,
         messages: historicalMessages,
+        ...(mergedPinned?.length ? { pinnedConstraints: mergedPinned } : {}),
         updatedAt: checkpoint.updatedAt ?? Date.now(),
       })
       : [];
@@ -1427,6 +2284,8 @@ export class LangGraphOrchestratorService {
     emit?: (event: RuntimeEvent) => void | Promise<void>,
     otelContext?: OtelTraceContext,
     retrieveToolName?: string,
+    error?: { code: string; message: string },
+    redacted?: boolean,
   ): Promise<void> {
     const finalStep: GraphStep = {
       type: 'final',
@@ -1434,6 +2293,8 @@ export class LangGraphOrchestratorService {
       iteration,
       output,
       ...(citations.length ? { citations } : {}),
+      ...(redacted ? { redacted: true } : {}),
+      ...(error ? { error } : {}),
       timestamp: new Date().toISOString(),
     };
     await this.recordStep(runId, steps, finalStep, emit, { otelContext, retrieveToolName });
@@ -1448,6 +2309,7 @@ export class LangGraphOrchestratorService {
     userInputText: string,
     finalOutput: string,
     metadata?: { publicThreadId?: string; scope?: string; agent?: string },
+    allowedAgents?: readonly string[],
   ): Promise<void> {
     if (!threadEnabled) {
       return;
@@ -1466,6 +2328,7 @@ export class LangGraphOrchestratorService {
 
     const save = async () => {
       const latest = await this.checkpointService.load(checkpointId);
+      this.assertCheckpointAccess(latest, metadata?.scope, allowedAgents);
       if (isResumed && latest && latest.updatedAt > expectedUpdatedAt) {
         // 等待审批期间同线程已有较新对话，禁止用旧审批结果覆写。
         return;

@@ -1,4 +1,5 @@
 import type { Readable, Writable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import type { AgentRunAccess } from '../contracts';
 import type { McpServerService } from './mcp-server.service';
 
@@ -23,13 +24,14 @@ export class McpStdioServer {
   private readonly output: Writable;
   private readonly access?: AgentRunAccess;
   private readonly onError?: (error: Error) => void;
+  private decoder = new StringDecoder('utf8');
   private buffer = '';
   private started = false;
   private stopped = false;
 
   private readonly handleData = (chunk: Buffer | string) => {
     if (this.stopped) return;
-    this.buffer += chunk.toString();
+    this.buffer += typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
     let newlineIdx = this.buffer.indexOf('\n');
     while (newlineIdx !== -1) {
       const line = this.buffer.slice(0, newlineIdx).trim();
@@ -42,6 +44,7 @@ export class McpStdioServer {
   };
 
   private readonly handleEnd = () => {
+    this.buffer += this.decoder.end();
     const trailing = this.buffer.trim();
     this.buffer = '';
     if (trailing && !this.stopped) {
@@ -72,6 +75,7 @@ export class McpStdioServer {
     this.input.removeListener('data', this.handleData);
     this.input.removeListener('end', this.handleEnd);
     this.buffer = '';
+    this.decoder = new StringDecoder('utf8');
   }
 
   private async processLine(line: string): Promise<void> {

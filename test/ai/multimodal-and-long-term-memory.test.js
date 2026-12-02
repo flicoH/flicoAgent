@@ -12,6 +12,7 @@ const { AgentScannerService } = require('../../dist/ai/agent/agent-scanner.servi
 const { toLangChainMessages } = require('../../dist/ai/runtime/langchain/langchain-planner.service');
 const {
   FileLongTermMemoryStore,
+  InMemoryLongTermMemoryStore,
   LongTermMemoryService,
   RedisLongTermMemoryStore,
   estimateMessageTokens,
@@ -310,6 +311,232 @@ describe('E15 多模态输入与跨会话长期记忆（User Profile）', () => 
         assert.equal(cfg.memory.longTerm.storeDriver, 'file');
       } finally {
         await app?.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it('E15 修复回归：审批恢复路径保留原 userId 并正常触发长期记忆提取', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'e15-approval-resume-'));
+      let extractCalls = 0;
+      let app;
+      try {
+        const { SkillScannerService } = require('../../dist/ai/skill/skill-scanner.service');
+        app = await NestFactory.create(AppModule.register({
+          agentConfig: { threadEnabled: false },
+          ai: {
+            access: {
+              keys: {
+                aliceKey: { secret: 'alice-e15-sec', scope: 'team-e15', userId: 'alice', approve: true },
+              },
+            },
+            llm: {
+              default: 'mock',
+              models: {
+                mock: {
+                  use: {
+                    async chat(messages) {
+                      const sys = messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+                      if (sys.includes('durable, reusable user profile')) {
+                        extractCalls++;
+                        return {
+                          output: JSON.stringify({
+                            facts: [{ category: 'preference', content: '审批通过后也记住偏爱 TypeScript', confidence: 0.9 }],
+                          }),
+                        };
+                      }
+                      const last = messages.at(-1);
+                      if (last.role === 'tool') {
+                        return { output: 'approval-finished' };
+                      }
+                      return {
+                        output: '',
+                        message: {
+                          role: 'assistant',
+                          content: null,
+                          tool_calls: [{ id: 'tc-e15', type: 'function', function: { name: 'confirm-action', arguments: '{}' } }],
+                        },
+                      };
+                    },
+                  },
+                },
+              },
+            },
+            memory: {
+              longTerm: {
+                enabled: true,
+                mode: 'hybrid',
+                asyncExtraction: true,
+                store: { driver: 'file', path: join(root, 'profiles.json') },
+              },
+            },
+            store: {
+              trace: join(root, 'trace'),
+              memory: { path: join(root, 'memory') },
+              vector: { path: join(root, 'vector.json') },
+            },
+          },
+        }), { logger: false, rawBody: true });
+        await app.init();
+
+        const skill = {
+          name: 'confirm-action',
+          approval: 'required',
+          description: 'confirm',
+          inputSchema: { type: 'object' },
+          execute: async () => ({ confirmed: true }),
+        };
+        app.get(SkillScannerService).get = name => (name === 'confirm-action' ? skill : undefined);
+        app.get(AgentScannerService).agents.set('assistant', { name: 'assistant', skills: ['confirm-action'], tools: [] });
+        const longTermService = app.get(LongTermMemoryService);
+
+        const submitBody = { agent: 'assistant', input: '我偏爱 TypeScript，帮我执行敏感操作' };
+        const submitRes = await dispatch(
+          app, 'POST', '/api/ai/agent/runs',
+          signRequest('aliceKey', 'alice-e15-sec', 'POST', '/api/ai/agent/runs', submitBody),
+          submitBody,
+        );
+        assert.equal(submitRes.status, 202);
+        const { runId } = JSON.parse(submitRes.body).data;
+
+        let paused;
+        for (let i = 0; i < 60; i++) {
+          const res = await dispatch(app, 'GET', `/api/ai/agent/runs/${runId}`, signRequest('aliceKey', 'alice-e15-sec', 'GET', `/api/ai/agent/runs/${runId}`));
+          paused = JSON.parse(res.body).data;
+          if (paused.status === 'waiting_approval') break;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(paused.status, 'waiting_approval');
+
+        const approveBody = { approvalId: paused.approval.id, approved: true };
+        const approveRes = await dispatch(
+          app, 'POST', `/api/ai/agent/runs/${runId}/approval`,
+          signRequest('aliceKey', 'alice-e15-sec', 'POST', `/api/ai/agent/runs/${runId}/approval`, approveBody),
+          approveBody,
+        );
+        assert.equal(approveRes.status, 202);
+
+        let finalRun;
+        for (let i = 0; i < 60; i++) {
+          const res = await dispatch(app, 'GET', `/api/ai/agent/runs/${runId}`, signRequest('aliceKey', 'alice-e15-sec', 'GET', `/api/ai/agent/runs/${runId}`));
+          finalRun = JSON.parse(res.body).data;
+          if (finalRun.status === 'succeeded') break;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(finalRun.status, 'succeeded');
+        await longTermService.flushPendingExtractions();
+
+        assert.equal(extractCalls, 1);
+        const profile = await longTermService.getProfile('team-e15', 'alice');
+        assert.ok(profile.facts.some(f => f.content.includes('TypeScript')));
+      } finally {
+        await app?.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it('G08 修复回归：长期记忆并发写入（InMemory / File / 自定义延迟 Store）原子串行合并，不丢数据', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'flico-g08-ltm-'));
+      try {
+        const mockConfig = {
+          get(key) {
+            if (key === 'ai') {
+              return { memory: { longTerm: { enabled: true, mode: 'heuristic', maxFactsPerUser: 50 } } };
+            }
+            return undefined;
+          },
+        };
+
+        // 1) 内置 InMemoryLongTermMemoryStore：并发新增 4 条不同记忆 + 共享同一 store 的多实例并发写入
+        const memStore = new InMemoryLongTermMemoryStore();
+        const svc1 = new LongTermMemoryService(mockConfig, memStore);
+        const svc2 = new LongTermMemoryService(mockConfig, memStore);
+        await Promise.all([
+          svc1.upsertFact({ scope: 's1', userId: 'u1', category: 'preference', content: '回答始终使用 TypeScript 示例' }),
+          svc2.upsertFact({ scope: 's1', userId: 'u1', category: 'constraint', content: '严禁修改生产数据库结构' }),
+          svc1.upsertFact({ scope: 's1', userId: 'u1', category: 'goal', content: '本月完成可观测性改造' }),
+          svc2.upsertFact({ scope: 's1', userId: 'u1', category: 'fact', content: '当前服务运行在东京机房' }),
+        ]);
+        const memProfile = await svc1.getProfile('s1', 'u1');
+        assert.equal(memProfile.facts.length, 4);
+        assert.ok(memProfile.facts.some(f => f.content.includes('TypeScript')));
+        assert.ok(memProfile.facts.some(f => f.content.includes('生产数据库')));
+        assert.ok(memProfile.facts.some(f => f.content.includes('可观测性')));
+        assert.ok(memProfile.facts.some(f => f.content.includes('东京机房')));
+
+        // 2) 未实现 update() 的自定义异步延迟 Store：Service 层按 (store, key) 串行化仍不丢数据
+        const backing = new Map();
+        const delayedLegacyStore = {
+          async load(k) {
+            await new Promise(r => setTimeout(r, 15));
+            const v = backing.get(k);
+            return v ? structuredClone(v) : null;
+          },
+          async save(rec) {
+            await new Promise(r => setTimeout(r, 15));
+            backing.set(rec.key, structuredClone(rec));
+          },
+          async delete(k) {
+            backing.delete(k);
+          },
+        };
+        const legacySvcA = new LongTermMemoryService(mockConfig, delayedLegacyStore);
+        const legacySvcB = new LongTermMemoryService(mockConfig, delayedLegacyStore);
+        await Promise.all([
+          legacySvcA.upsertFact({ scope: 's2', userId: 'u2', category: 'preference', content: '使用中文回复' }),
+          legacySvcB.upsertFact({ scope: 's2', userId: 'u2', category: 'constraint', content: '不要输出调试日志' }),
+          legacySvcA.upsertFact({ scope: 's2', userId: 'u2', category: 'profile', content: '角色是安全工程师' }),
+        ]);
+        const legacyProfile = await legacySvcA.getProfile('s2', 'u2');
+        assert.equal(legacyProfile.facts.length, 3);
+
+        // 3) FileLongTermMemoryStore 并发写入 + 并发 retrieveRelevantFacts 命中计数刷新不覆盖新写入
+        const fileStore = new FileLongTermMemoryStore(join(root, 'file-ltm'));
+        const fileSvc = new LongTermMemoryService(mockConfig, fileStore);
+        await fileSvc.upsertFact({ scope: 's3', userId: 'u3', category: 'preference', content: '初始偏好 JSON' });
+        await Promise.all([
+          fileSvc.retrieveRelevantFacts('s3', 'u3', 'JSON'),
+          fileSvc.upsertFact({ scope: 's3', userId: 'u3', category: 'goal', content: '完成多区域容灾' }),
+          fileSvc.upsertFact({ scope: 's3', userId: 'u3', category: 'fact', content: '使用 Node 22 LTS' }),
+        ]);
+        await fileSvc.flushPendingExtractions();
+        const fileProfile = await fileSvc.getProfile('s3', 'u3');
+        assert.equal(fileProfile.facts.length, 3);
+
+        // 4) J04 修复回归：两个独立 FileLongTermMemoryStore 实例共享同一目录并发新增记忆不丢数据
+        const sharedLtmDir = join(root, 'shared-file-ltm');
+        const storeInst1 = new FileLongTermMemoryStore(sharedLtmDir);
+        const storeInst2 = new FileLongTermMemoryStore(sharedLtmDir);
+        const svcInst1 = new LongTermMemoryService(mockConfig, storeInst1);
+        const svcInst2 = new LongTermMemoryService(mockConfig, storeInst2);
+
+        // 注入读取延迟放大并发竞争窗口，验证跨实例文件锁彻底串行化读-改-写
+        const origLoad1 = storeInst1.load.bind(storeInst1);
+        const origLoad2 = storeInst2.load.bind(storeInst2);
+        storeInst1.load = async (k) => {
+          await new Promise(r => setTimeout(r, 20));
+          return origLoad1(k);
+        };
+        storeInst2.load = async (k) => {
+          await new Promise(r => setTimeout(r, 20));
+          return origLoad2(k);
+        };
+
+        await Promise.all([
+          svcInst1.upsertFact({ scope: 's4', userId: 'u4', category: 'preference', content: '偏好使用 pnpm' }),
+          svcInst2.upsertFact({ scope: 's4', userId: 'u4', category: 'constraint', content: '严禁跳过单元测试' }),
+          svcInst1.upsertFact({ scope: 's4', userId: 'u4', category: 'goal', content: '上线多区域双活架构' }),
+          svcInst2.upsertFact({ scope: 's4', userId: 'u4', category: 'fact', content: '团队驻地在新加坡' }),
+        ]);
+
+        const verifyStore = new FileLongTermMemoryStore(sharedLtmDir);
+        const verifySvc = new LongTermMemoryService(mockConfig, verifyStore);
+        const sharedProfile = await verifySvc.getProfile('s4', 'u4');
+        assert.equal(sharedProfile.facts.length, 4, '多实例共享目录并发写入不得丢失任何记忆条目');
+        assert.ok(sharedProfile.facts.some(f => f.content.includes('pnpm')));
+        assert.ok(sharedProfile.facts.some(f => f.content.includes('单元测试')));
+        assert.ok(sharedProfile.facts.some(f => f.content.includes('多区域双活')));
+        assert.ok(sharedProfile.facts.some(f => f.content.includes('新加坡')));
+      } finally {
         await rm(root, { recursive: true, force: true });
       }
     });

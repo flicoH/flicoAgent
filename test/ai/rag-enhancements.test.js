@@ -711,6 +711,100 @@ describe('E08: RAG 结构感知切分、Reranker 与元数据 ACL 过滤', () =>
         await rm(fixture, { recursive: true, force: true });
       }
     });
+
+    it('E08 修复回归：父 Agent 委派子 Agent 时一并继承父 Agent 自身的 ragFilter（与调用方过滤条件叠加）', async () => {
+      const { LangGraphOrchestratorService } = require('../../dist/ai/runtime/langgraph/langgraph-orchestrator.service');
+      const { ThreadService } = require('../../dist/ai/memory/thread.service');
+      const { CheckpointService } = require('../../dist/ai/memory/checkpoint.service');
+      const { ExecutorService } = require('../../dist/ai/tool/executor.service');
+      const { TraceService } = require('../../dist/ai/trace/trace.service');
+      const { FileTraceStore } = require('../../dist/ai/store/reference/file-trace.store');
+
+      const fixture = await mkdtemp(join(tmpdir(), 'e08-delegate-rag-filter-'));
+      try {
+        const capturedFilters = [];
+        const retrieveTool = {
+          name: 'retrieve',
+          description: 'mock retrieve',
+          inputSchema: { type: 'object', properties: { query: { type: 'string' } } },
+          async execute(_input, ctx) {
+            capturedFilters.push({ agent: ctx?.agent, ragFilter: ctx?.ragFilter });
+            return { hits: [] };
+          },
+        };
+
+        const agents = {
+          parent: {
+            name: 'parent',
+            skills: [],
+            tools: [],
+            delegates: ['child'],
+            ragFilter: { tags: ['finance-only'] },
+            prompt: 'PARENT',
+          },
+          child: {
+            name: 'child',
+            skills: [],
+            tools: ['retrieve'],
+            ragFilter: { department: 'audit' },
+            prompt: 'CHILD',
+          },
+        };
+
+        const planner = {
+          async plan(messages) {
+            const sys = messages[0]?.content || '';
+            const hasTool = messages.some(m => m.role === 'tool');
+            if (sys.includes('PARENT')) {
+              if (!hasTool) {
+                return {
+                  planner: 'langchain',
+                  toolCalls: [{ id: 'del-1', name: 'agent-delegate', args: { agent: 'child', input: 'lookup policy' } }],
+                };
+              }
+              return { planner: 'langchain', finalAnswer: 'parent done' };
+            }
+            if (!hasTool) {
+              return {
+                planner: 'langchain',
+                toolCalls: [{ id: 'ret-1', name: 'retrieve', args: { query: 'policy' } }],
+              };
+            }
+            return { planner: 'langchain', finalAnswer: 'child done' };
+          },
+        };
+
+        const config = makeMockConfig({ 'agentConfig.threadEnabled': false });
+        const orch = new LangGraphOrchestratorService(
+          { get: n => agents[n] },
+          { get: () => undefined },
+          { get: n => (n === 'retrieve' ? retrieveTool : undefined) },
+          planner,
+          new ExecutorService({ get: () => undefined }, { get: n => (n === 'retrieve' ? retrieveTool : undefined) }),
+          new TraceService(new FileTraceStore(join(fixture, 'trace'))),
+          new ThreadService(config),
+          new CheckpointService({ async load() { return null; }, async save() {} }),
+          { check: () => ({ safe: true }) },
+          config,
+        );
+
+        const res = await orch.run('parent', 'query docs', undefined, undefined, {
+          scope: 'tenant-a',
+          ragFilter: { tenant: 'acme' },
+        });
+        assert.equal(res.status, 'succeeded');
+        assert.equal(capturedFilters.length, 1);
+        assert.equal(capturedFilters[0].agent, 'child');
+        // 子 Agent 的有效过滤链必须同时包含：调用方(tenant=acme) + 父 Agent(tags=[finance-only]) + 子 Agent(department=audit)
+        assert.deepEqual(capturedFilters[0].ragFilter, [
+          { tenant: 'acme' },
+          { tags: ['finance-only'] },
+          { department: 'audit' },
+        ]);
+      } finally {
+        await rm(fixture, { recursive: true, force: true });
+      }
+    });
   });
 
   describe('6. resolveRagOptions 默认配置向后兼容', () => {

@@ -11,8 +11,13 @@ function matchesMemoryQuery(checkpoint: ThreadCheckpoint, query: MemoryListQuery
   if (query.agent !== undefined && checkpoint.agent !== query.agent) {
     return false;
   }
-  if (query.agents && checkpoint.agent && !query.agents.includes(checkpoint.agent)) {
-    return false;
+  if (query.agents) {
+    if (checkpoint.agent && !query.agents.includes(checkpoint.agent)) {
+      return false;
+    }
+    if (Array.isArray(checkpoint.agents) && checkpoint.agents.some(name => !query.agents!.includes(name))) {
+      return false;
+    }
   }
   return true;
 }

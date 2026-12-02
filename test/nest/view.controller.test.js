@@ -75,6 +75,35 @@ describe('View 壳（不启动服务）', () => {
     assert.strictEqual(Reflect.getMetadata('__headers__', ViewController.prototype.renderPage)[0].value, 'text/html; charset=utf-8');
   });
 
+  it('严禁将模型密钥、签名密钥或数据库凭据等服务端启动参数泄露到前端 HTML', () => {
+    const html = controller({
+      homePage: '/view/ai-studio',
+      db: { client: 'mysql2', connection: { host: '127.0.0.1', user: 'root', password: 'SUPER_SECRET_DB_PASSWORD' } },
+      apiSign: { secret: 'SUPER_SECRET_API_SIGN' },
+      agentConfig: { threadEnabled: true, secretToken: 'SHOULD_NOT_LEAK_AGENT_SECRET' },
+      ai: {
+        llm: { default: 'qwen', models: { qwen: { provider: 'openai-compatible', apiKey: 'sk-LEAKED-MODEL-KEY' } } },
+        access: {
+          encryptionKey: 'ENC_MASTER_SECRET_KEY',
+          keys: { ops: { secret: 'HMAC_CLIENT_SECRET_VALUE', scope: 'team-a' } },
+        },
+      },
+    }).renderPage('dashboard', 'jd');
+
+    assert(!html.includes('SUPER_SECRET_DB_PASSWORD'));
+    assert(!html.includes('SUPER_SECRET_API_SIGN'));
+    assert(!html.includes('SHOULD_NOT_LEAK_AGENT_SECRET'));
+    assert(!html.includes('sk-LEAKED-MODEL-KEY'));
+    assert(!html.includes('ENC_MASTER_SECRET_KEY'));
+    assert(!html.includes('HMAC_CLIENT_SECRET_VALUE'));
+
+    const parsed = JSON.parse(html.match(/<options>(.*?)<\/options>/)[1].replace(/&quot;/g, '"'));
+    assert.deepStrictEqual(parsed, {
+      homePage: '/view/ai-studio',
+      agentConfig: { threadEnabled: true },
+    });
+  });
+
   it('环境优先取 _ENV，兼容旧 __ENV，缺省 local', () => {
     process.env.__ENV = 'beta';
     assert(controller().renderPage('dashboard').includes('<env>beta</env>'));

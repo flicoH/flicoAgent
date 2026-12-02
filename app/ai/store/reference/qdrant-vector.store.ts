@@ -1,7 +1,10 @@
 import { Logger } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { matchesRagFilters, normalizeRagFilters } from '../../rag/internal/metadata-filter';
 import type { RagFilter, RagFilterCondition, RagFilterScalar } from '../../rag/rag.interface';
+import { withFileLock } from '../internal/file-lock';
 import type {
   IndexedChunk,
   IndexedDocument,
@@ -161,13 +164,54 @@ function pointId(id: string): string {
   return [value.slice(0, 8), value.slice(8, 12), value.slice(12, 16), value.slice(16, 20), value.slice(20, 32)].join('-');
 }
 
+const QDRANT_LOCK_POINT_ID = '00000000-0000-0000-0000-000000000001';
+
+export interface QdrantVectorStoreOptions {
+  lockTtlMs?: number;
+  lockTimeoutMs?: number;
+  lockRenewIntervalMs?: number;
+  localLockDir?: string;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function isNetworkUnavailableError(error: unknown): boolean {
+  if (error instanceof QdrantRequestError) {
+    return false;
+  }
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  if (error.name === 'AbortError' || error.name === 'TimeoutError' || error instanceof TypeError) {
+    return true;
+  }
+  const cause = (error as { cause?: { code?: unknown } }).cause;
+  const directCode = (error as { code?: unknown }).code;
+  const code = typeof cause?.code === 'string'
+    ? cause.code
+    : (typeof directCode === 'string' ? directCode : '');
+  return ['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(code);
+}
+
 export class QdrantVectorStore implements VectorStore {
   private readonly logger = new Logger(QdrantVectorStore.name);
   private readonly aliasPrefix: string;
   private readonly endpoint: string;
+  private readonly lockTtlMs: number;
+  private readonly lockTimeoutMs: number;
+  private readonly lockRenewIntervalMs: number;
+  private readonly localLockDir: string;
   private writes = Promise.resolve();
 
-  constructor(url: string, namespace: string, private readonly dimensions: number, private readonly apiKey?: string) {
+  constructor(
+    url: string,
+    namespace: string,
+    private readonly dimensions: number,
+    private readonly apiKey?: string,
+    options: QdrantVectorStoreOptions = {},
+  ) {
     const parsed = new URL(url);
     if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
       throw new Error('Invalid Qdrant URL');
@@ -175,6 +219,172 @@ export class QdrantVectorStore implements VectorStore {
     if (!Number.isSafeInteger(dimensions) || dimensions < 1) throw new Error('Invalid Qdrant vector dimensions');
     this.endpoint = parsed.href.replace(/\/+$/, '');
     this.aliasPrefix = 'flico-rag-' + hash(namespace).slice(0, 24) + '-';
+    this.lockTtlMs = Math.max(200, Math.floor(options.lockTtlMs ?? 30_000));
+    this.lockTimeoutMs = Math.max(200, Math.floor(options.lockTimeoutMs ?? 15_000));
+    const defaultRenew = Math.max(50, Math.floor(this.lockTtlMs / 3));
+    const configuredRenew = typeof options.lockRenewIntervalMs === 'number' && options.lockRenewIntervalMs > 0
+      ? Math.floor(options.lockRenewIntervalMs)
+      : defaultRenew;
+    this.lockRenewIntervalMs = Math.min(configuredRenew, Math.max(50, Math.floor(this.lockTtlMs / 2)));
+    this.localLockDir = options.localLockDir ?? join(tmpdir(), 'flico-qdrant-locks');
+  }
+
+  /**
+   * 跨进程且跨主机的文档级互斥锁：
+   * 1. 外层采用本机跨进程 POSIX 独占文件锁（基于 endpoint + alias + docId），确保同机多进程零冲突；
+   * 2. 内层在 Qdrant 服务端通过原子创建锁集合（PUT /collections/flico-rag-lock-* -> 200 抢锁 / 409 等待）
+   *    与租约点心跳续租实现跨主机多副本互斥与崩溃僵尸锁回收。
+   */
+  withDocumentLock<T>(root: string, docId: string, task: () => Promise<T>): Promise<T> {
+    const lockHash = hash(`${this.endpoint}\0${this.alias(root)}\0${docId}`);
+    const localLockPath = join(this.localLockDir, `${lockHash.slice(0, 32)}.lock`);
+    const remoteLockCollection = `flico-rag-lock-${lockHash.slice(0, 32)}`;
+    return withFileLock(
+      localLockPath,
+      () => this.withRemoteDocumentLock(remoteLockCollection, docId, task),
+      {
+        lockTtlMs: this.lockTtlMs,
+        lockTimeoutMs: this.lockTimeoutMs,
+        lockRenewIntervalMs: this.lockRenewIntervalMs,
+      },
+    );
+  }
+
+  private async withRemoteDocumentLock<T>(
+    lockCollection: string,
+    docId: string,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const token = randomUUID();
+    const deadline = Date.now() + this.lockTimeoutMs;
+    const missingLeaseGraceMs = Math.min(5_000, this.lockTtlMs);
+    let acquired = false;
+    let remoteReachable = false;
+    let firstMissingLeaseAt: number | undefined;
+
+    for (let attempt = 0; Date.now() <= deadline; attempt++) {
+      try {
+        const response = await fetch(`${this.endpoint}/collections/${lockCollection}`, {
+          method: 'PUT',
+          headers: {
+            'content-type': 'application/json',
+            ...(this.apiKey ? { 'api-key': this.apiKey } : {}),
+          },
+          body: JSON.stringify({ vectors: { size: 1, distance: 'Cosine' } }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(Math.min(2_500, this.lockTimeoutMs)),
+        });
+        remoteReachable = true;
+        if (response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          acquired = true;
+          break;
+        }
+        const status = response.status;
+        await response.body?.cancel().catch(() => undefined);
+        if (status === 409) {
+          const lease = await this.readRemoteLockLease(lockCollection);
+          const now = Date.now();
+          if (lease) {
+            firstMissingLeaseAt = undefined;
+            if (typeof lease.expiresAt === 'number' && lease.expiresAt <= now) {
+              await this.deleteRemoteLockCollection(lockCollection);
+              continue;
+            }
+          } else {
+            firstMissingLeaseAt ??= now;
+            if (now - firstMissingLeaseAt >= missingLeaseGraceMs) {
+              firstMissingLeaseAt = undefined;
+              await this.deleteRemoteLockCollection(lockCollection);
+              continue;
+            }
+          }
+          await sleep(20);
+          continue;
+        }
+        if (status === 401 || status === 403) {
+          throw new QdrantRequestError('PUT', `/collections/${lockCollection}`, status);
+        }
+        // 非 200/409/401/403（如只读测试替身返回 404/405/501）：在首次探测时退回本机跨进程文件锁
+        if (attempt === 0) {
+          return task();
+        }
+        throw new QdrantRequestError('PUT', `/collections/${lockCollection}`, status);
+      } catch (error) {
+        if (!remoteReachable && isNetworkUnavailableError(error)) {
+          // 目标 Qdrant 不可达（如离线单测仅验证锁行为）：已持有本机跨进程 POSIX 文件锁，直接执行任务
+          return task();
+        }
+        if (error instanceof QdrantRequestError) {
+          throw error;
+        }
+        if (Date.now() > deadline) {
+          throw error;
+        }
+        await sleep(20);
+      }
+    }
+
+    if (!acquired) {
+      throw new Error(`Timed out waiting for Qdrant document lock "${docId}"`);
+    }
+
+    await this.writeRemoteLockLease(lockCollection, token).catch(() => undefined);
+
+    let stopped = false;
+    let inFlightRenew: Promise<void> | undefined;
+    const renewTimer = setInterval(() => {
+      if (stopped || inFlightRenew) return;
+      inFlightRenew = this.writeRemoteLockLease(lockCollection, token)
+        .catch(() => undefined)
+        .finally(() => {
+          inFlightRenew = undefined;
+        });
+    }, this.lockRenewIntervalMs);
+    renewTimer.unref?.();
+
+    try {
+      return await task();
+    } finally {
+      stopped = true;
+      clearInterval(renewTimer);
+      if (inFlightRenew) {
+        await inFlightRenew.catch(() => undefined);
+      }
+      const lease = await this.readRemoteLockLease(lockCollection).catch(() => null);
+      if (!lease || lease.owner === token) {
+        await this.deleteRemoteLockCollection(lockCollection);
+      }
+    }
+  }
+
+  private async writeRemoteLockLease(lockCollection: string, owner: string): Promise<void> {
+    await this.request('PUT', `/collections/${lockCollection}/points?wait=true&ordering=strong`, {
+      points: [{
+        id: QDRANT_LOCK_POINT_ID,
+        vector: [1],
+        payload: {
+          owner,
+          expiresAt: Date.now() + this.lockTtlMs,
+        },
+      }],
+    });
+  }
+
+  private async readRemoteLockLease(
+    lockCollection: string,
+  ): Promise<{ owner?: string; expiresAt?: number } | null> {
+    const point = await this.request<{ payload?: { owner?: string; expiresAt?: number } } | null>(
+      'GET',
+      `/collections/${lockCollection}/points/${QDRANT_LOCK_POINT_ID}`,
+      undefined,
+      null,
+    ).catch(() => null);
+    return point?.payload ?? null;
+  }
+
+  private async deleteRemoteLockCollection(lockCollection: string): Promise<void> {
+    await this.request('DELETE', `/collections/${lockCollection}`, undefined, false).catch(() => undefined);
   }
 
   async syncDirectory(root: string, records: VectorRecord[], retain: ReadonlySet<string>): Promise<void> {

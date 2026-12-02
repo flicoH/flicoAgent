@@ -20,7 +20,8 @@ import type { AgentAccessOptions } from '../../config/bootstrap-options';
 import { ConfigService } from '../../config/config.service';
 import { DatabaseProvider } from '../../extend/database.provider';
 
-const agentRoute = /^\/api\/ai\/(?:agent\/(?:run(?:\/stream)?|runs(?:\/[^/]+(?:\/(?:events|cancel|approval))?)?)|trace\/[^/]+(?:\/usage)?|chat(?:\/stream)?|skill\/[^/]+\/invoke|threads(?:\/[^/]+(?:\/clear)?)?|quota|observability\/(?:metrics|prometheus|spans|flush)|memory\/(?:profile(?:\/facts(?:\/[^/]+)?)?|profiles))\/?$/i;
+const agentRoute = /^\/api\/ai\/(?:agent\/(?:run(?:\/stream)?|runs(?:\/[^/]+(?:\/(?:events|cancel|approval))?)?|list|graph)|tool\/list|trace\/[^/]+(?:\/usage)?|chat(?:\/stream)?|skill\/[^/]+\/invoke|threads(?:\/[^/]+(?:\/clear)?)?|quota|observability\/(?:metrics|prometheus|spans|flush)|memory\/(?:profile(?:\/facts(?:\/[^/]+)?)?|profiles))\/?$/i;
+const publicAgentConfigRoute = /^\/api\/ai\/agent\/config\/?$/i;
 const ragRoute = /^\/api\/ai\/rag\/(?:documents(?:\/tags)?|rebuild(?:\/(?:async|jobs(?:\/[^/]+)?))?|preview|chunk|chunks(?:\/tags)?|tags(?:\/auto)?|tagging\/rules|wiki\/(?:pages|page))\/?$/i;
 const accessRoute = /^\/api\/ai\/access(?:\/.*)?$/i;
 const mcpServerRoute = /^\/api\/ai\/mcp\/?$/i;
@@ -148,6 +149,17 @@ export class ApiSignGuard implements CanActivate {
             throw new UnauthorizedException('MCP authentication credentials required');
           }
           return this.verifyStandardApi(request);
+        });
+      }
+      return this.verifyStandardApi(request);
+    }
+
+    if (publicAgentConfigRoute.test(request.path)) {
+      const access = this.config.get<AgentAccessOptions>('ai.access');
+      if (request.headers['x-agent-key-id'] !== undefined || request.headers['x-agent-nonce'] !== undefined) {
+        return this.verifyAgentSignature(request, access?.keys).then(() => {
+          request[REQUEST_VERIFIED] = true;
+          return true;
         });
       }
       return this.verifyStandardApi(request);

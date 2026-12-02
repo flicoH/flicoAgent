@@ -72,7 +72,217 @@ const FORBIDDEN_KEYWORDS = new Set([
   'BENCHMARK',
   'PG_SLEEP',
   'WAITFOR',
+  'COPY',
+  'VACUUM',
+  'CLUSTER',
+  'REINDEX',
+  'REFRESH',
+  'LISTEN',
+  'NOTIFY',
+  'UNLISTEN',
+  'DISCARD',
+  'PRAGMA',
+  'ATTACH',
+  'DETACH',
+  'IMPORT',
+  'KILL',
+  'SHUTDOWN',
+  'INSTALL',
+  'UNINSTALL',
 ]);
+
+/**
+ * 禁止在只读 SQL 中调用的副作用、锁控制、服务端管理、文件 I/O、网络外连与动态执行函数（大写归一化）。
+ */
+const FORBIDDEN_FUNCTIONS = new Set([
+  // MySQL 锁控制、同步阻塞、文件 I/O、UDF 与性能管理副作用函数
+  'GET_LOCK',
+  'RELEASE_LOCK',
+  'RELEASE_ALL_LOCKS',
+  'IS_FREE_LOCK',
+  'IS_USED_LOCK',
+  'SERVICE_GET_WRITE_LOCKS',
+  'SERVICE_GET_READ_LOCKS',
+  'SERVICE_RELEASE_LOCKS',
+  'WAIT_FOR_EXECUTED_GTID_SET',
+  'WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS',
+  'MASTER_POS_WAIT',
+  'SOURCE_POS_WAIT',
+  'BINLOG_GTID_POS',
+  'LOAD_FILE',
+  'SLEEP',
+  'BENCHMARK',
+  'SYS_EXEC',
+  'SYS_EVAL',
+  'SYS_SET',
+  'SYS_GET',
+  'LIB_MYSQLUDF_SYS_INFO',
+  'PS_TRUNCATE_ALL_TABLES',
+  'MYSQL_KILL',
+  'FLUSH_REWRITE_RULES',
+
+  // PostgreSQL 进程控制、配置修改、日志/备份/复制管理与延迟函数
+  'PG_TERMINATE_BACKEND',
+  'PG_CANCEL_BACKEND',
+  'PG_RELOAD_CONF',
+  'PG_ROTATE_LOGFILE',
+  'PG_STAT_RESET',
+  'PG_STAT_RESET_SHARED',
+  'PG_STAT_RESET_SINGLE_TABLE_COUNTERS',
+  'PG_STAT_RESET_SINGLE_FUNCTION_COUNTERS',
+  'PG_STAT_RESET_SLRU',
+  'PG_STAT_RESET_REPLICATION_SLOT',
+  'PG_STAT_CLEAR_SNAPSHOT',
+  'PG_STAT_FORCE_NEXT_FLUSH',
+  'SET_CONFIG',
+  'PG_SLEEP',
+  'PG_SLEEP_FOR',
+  'PG_SLEEP_UNTIL',
+  'PG_CREATE_RESTORE_POINT',
+  'PG_SWITCH_WAL',
+  'PG_SWITCH_XLOG',
+  'PG_START_BACKUP',
+  'PG_STOP_BACKUP',
+  'PG_BACKUP_START',
+  'PG_BACKUP_STOP',
+  'PG_PROMOTE',
+  'PG_WAL_REPLAY_PAUSE',
+  'PG_WAL_REPLAY_RESUME',
+  'PG_XLOG_REPLAY_PAUSE',
+  'PG_XLOG_REPLAY_RESUME',
+  'PG_LOG_BACKEND_MEMORY_CONTEXTS',
+  'PG_LOG_STANDBY_SNAPSHOT',
+  'PG_NOTIFY',
+  'PG_IMPORT_SYSTEM_COLLATIONS',
+  'PG_CREATE_LOGICAL_REPLICATION_SLOT',
+  'PG_CREATE_PHYSICAL_REPLICATION_SLOT',
+  'PG_COPY_LOGICAL_REPLICATION_SLOT',
+  'PG_COPY_PHYSICAL_REPLICATION_SLOT',
+  'PG_DROP_REPLICATION_SLOT',
+  'PG_LOGICAL_SLOT_GET_CHANGES',
+  'PG_LOGICAL_SLOT_GET_BINARY_CHANGES',
+  'PG_LOGICAL_SLOT_PEEK_CHANGES',
+  'PG_LOGICAL_SLOT_PEEK_BINARY_CHANGES',
+  'PG_LOGICAL_EMIT_MESSAGE',
+  'PG_REPLICATION_ORIGIN_CREATE',
+  'PG_REPLICATION_ORIGIN_DROP',
+  'PG_REPLICATION_ORIGIN_ADVANCE',
+  'PG_REPLICATION_ORIGIN_SESSION_SETUP',
+  'PG_REPLICATION_ORIGIN_SESSION_RESET',
+  'PG_REPLICATION_ORIGIN_XACT_SETUP',
+  'PG_REPLICATION_ORIGIN_XACT_RESET',
+  'PG_REPLICATION_SLOT_ADVANCE',
+  'PG_SYNC_REPLICATION_SLOTS',
+
+  // PostgreSQL 服务端文件系统读取/遍历/写入函数
+  'PG_READ_FILE',
+  'PG_READ_BINARY_FILE',
+  'PG_LS_DIR',
+  'PG_LS_LOGDIR',
+  'PG_LS_WALDIR',
+  'PG_LS_TMPDIR',
+  'PG_LS_ARCHIVE_STATUSDIR',
+  'PG_LS_LOGICALMAPDIR',
+  'PG_LS_LOGICALSNAPDIR',
+  'PG_LS_REPLSLOTDIR',
+  'PG_STAT_FILE',
+
+  // PostgreSQL 大对象 (Large Object) 读写与导入导出函数
+  'LO_IMPORT',
+  'LO_EXPORT',
+  'LO_CREATE',
+  'LO_CREAT',
+  'LO_OPEN',
+  'LO_WRITE',
+  'LO_PUT',
+  'LO_UNLINK',
+  'LO_TRUNCATE',
+  'LO_TRUNCATE64',
+  'LO_FROM_BYTEA',
+  'LO_GET',
+  'LOREAD',
+  'LOWRITE',
+  'LO_LSEEK',
+  'LO_LSEEK64',
+  'LO_CLOSE',
+
+  // PostgreSQL 动态 SQL / 跨库外连 / 序列状态变更 / 索引维护函数
+  'DBLINK',
+  'DBLINK_EXEC',
+  'QUERY_TO_XML',
+  'QUERY_TO_XMLSCHEMA',
+  'QUERY_TO_XML_AND_XMLSCHEMA',
+  'CURSOR_TO_XML',
+  'CURSOR_TO_XMLSCHEMA',
+  'TABLE_TO_XML',
+  'TABLE_TO_XMLSCHEMA',
+  'TABLE_TO_XML_AND_XMLSCHEMA',
+  'DATABASE_TO_XML',
+  'DATABASE_TO_XMLSCHEMA',
+  'DATABASE_TO_XML_AND_XMLSCHEMA',
+  'SCHEMA_TO_XML',
+  'SCHEMA_TO_XMLSCHEMA',
+  'SCHEMA_TO_XML_AND_XMLSCHEMA',
+  'NEXTVAL',
+  'SETVAL',
+  'BRIN_SUMMARIZE_NEW_VALUES',
+  'BRIN_SUMMARIZE_RANGE',
+  'BRIN_DESUMMARIZE_RANGE',
+  'GIN_CLEAN_PENDING_LIST',
+
+  // SQLite / SQL Server 副作用扩展与外部数据源函数
+  'LOAD_EXTENSION',
+  'WRITEFILE',
+  'READFILE',
+  'EDIT',
+  'SP_OACREATE',
+  'SP_OAMETHOD',
+  'SP_CONFIGURE',
+  'OPENROWSET',
+  'OPENDATASOURCE',
+  'OPENQUERY',
+]);
+
+const FORBIDDEN_FUNCTION_PREFIXES = [
+  'PG_ADVISORY_',
+  'PG_TRY_ADVISORY_',
+  'PG_FILE_',
+  'DBLINK_',
+  'GROUP_REPLICATION_',
+  'ASYNCHRONOUS_CONNECTION_FAILOVER_',
+  'AUDIT_LOG_',
+  'KEYRING_',
+  'MYSQL_FIREWALL_',
+  'FIREWALL_',
+  'PS_SETUP_',
+  'CLONE_',
+  'COMPONENT_',
+  'XP_',
+];
+
+const FORBIDDEN_FUNCTION_SCHEMAS = new Set([
+  'UTL_HTTP',
+  'UTL_FILE',
+  'UTL_TCP',
+  'UTL_INADDR',
+  'UTL_SMTP',
+  'DBMS_LOCK',
+  'DBMS_SCHEDULER',
+  'DBMS_PIPE',
+  'DBMS_SQL',
+  'DBMS_XMLQUERY',
+  'DBMS_ADVISOR',
+  'DBMS_LDAP',
+  'DBMS_CRYPTO',
+  'SYS',
+]);
+
+function isForbiddenSqlFunction(fnUpper: string): boolean {
+  if (FORBIDDEN_FUNCTIONS.has(fnUpper)) {
+    return true;
+  }
+  return FORBIDDEN_FUNCTION_PREFIXES.some(prefix => fnUpper.startsWith(prefix));
+}
 
 const TABLE_CLAUSE_TERMINATORS = new Set([
   'WHERE',
@@ -389,13 +599,60 @@ export function validateReadOnlySql(
         reason: `Forbidden SQL keyword "${token.upper}" is not allowed in read-only sql-query`,
       };
     }
+    if (token.type === 'symbol' && token.value === ':' && effectiveTokens[i + 1]?.value === '=') {
+      return {
+        valid: false,
+        reason: 'Variable assignment operator ":=" is not allowed in read-only sql-query',
+      };
+    }
     if (token.type === 'word' && token.upper === 'FOR') {
       const nextUpper = effectiveTokens[i + 1]?.upper;
+      const next2Upper = effectiveTokens[i + 2]?.upper;
+      const next3Upper = effectiveTokens[i + 3]?.upper;
       if (nextUpper === 'UPDATE' || nextUpper === 'SHARE') {
         return {
           valid: false,
           reason: `Row locking clause "FOR ${nextUpper}" is not allowed in read-only sql-query`,
         };
+      }
+      if (nextUpper === 'KEY' && next2Upper === 'SHARE') {
+        return {
+          valid: false,
+          reason: 'Row locking clause "FOR KEY SHARE" is not allowed in read-only sql-query',
+        };
+      }
+      if (nextUpper === 'NO' && next2Upper === 'KEY' && next3Upper === 'UPDATE') {
+        return {
+          valid: false,
+          reason: 'Row locking clause "FOR NO KEY UPDATE" is not allowed in read-only sql-query',
+        };
+      }
+    }
+    if (
+      (token.type === 'word' || token.type === 'quoted_ident')
+      && effectiveTokens[i + 1]?.type === 'symbol'
+      && effectiveTokens[i + 1]?.value === '('
+    ) {
+      const fnUpper = unquoteIdentifier(token.value).toUpperCase();
+      if (isForbiddenSqlFunction(fnUpper)) {
+        return {
+          valid: false,
+          reason: `Forbidden SQL function "${fnUpper}" is not allowed in read-only sql-query`,
+        };
+      }
+      if (
+        i >= 2
+        && effectiveTokens[i - 1]?.type === 'symbol'
+        && effectiveTokens[i - 1]?.value === '.'
+        && (effectiveTokens[i - 2]?.type === 'word' || effectiveTokens[i - 2]?.type === 'quoted_ident')
+      ) {
+        const schemaUpper = unquoteIdentifier(effectiveTokens[i - 2].value).toUpperCase();
+        if (FORBIDDEN_FUNCTION_SCHEMAS.has(schemaUpper)) {
+          return {
+            valid: false,
+            reason: `Forbidden SQL routine "${schemaUpper}.${fnUpper}" is not allowed in read-only sql-query`,
+          };
+        }
       }
     }
   }
@@ -436,6 +693,139 @@ function unwrapQueryRows(result: unknown): unknown[] {
     return (result as { rows: unknown[] }).rows;
   }
   return [];
+}
+
+function createSqlAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) {
+    return reason;
+  }
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'SQL query aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * 在默认 Knex 路径中将超时与 AbortSignal 真正下推到底层数据库：
+ * - MySQL/mysql2：设置会话级 max_execution_time + Knex timeout(cancel) + abort 时触发 KILL QUERY <connection_id>；
+ * - PostgreSQL：设置事务级 SET LOCAL statement_timeout + Knex timeout(cancel) + abort 时触发 pg_cancel_backend(pid)；
+ * - 其他/轻量 Knex 实例：尽量应用 query.timeout(ms, { cancel: true }) 与 query.cancel()。
+ */
+async function executeKnexQueryWithCancellation(
+  knexInstance: NonNullable<DatabaseProvider['knex']>,
+  sql: string,
+  params: unknown[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  if (signal?.aborted) {
+    throw createSqlAbortError(signal.reason);
+  }
+
+  const dialect = String(
+    (knexInstance as unknown as { client?: { dialect?: string; driverName?: string } })?.client?.dialect
+    ?? (knexInstance as unknown as { client?: { driverName?: string } })?.client?.driverName
+    ?? '',
+  ).toLowerCase();
+  const isMysql = dialect === 'mysql' || dialect === 'mysql2';
+  const isPostgres = dialect === 'pg' || dialect === 'postgres' || dialect === 'postgresql';
+  const hasTransaction = typeof knexInstance.transaction === 'function';
+
+  const applyBuilderTimeoutAndSignal = <T extends PromiseLike<unknown>>(
+    builder: T & { timeout?: (ms: number, opts?: { cancel?: boolean }) => T; cancel?: () => void },
+  ): { promise: Promise<unknown>; dispose: () => void } => {
+    if (timeoutMs > 0 && typeof builder?.timeout === 'function') {
+      builder.timeout(timeoutMs, { cancel: true });
+    }
+    const onCancel = () => {
+      if (typeof builder?.cancel === 'function') {
+        try {
+          builder.cancel();
+        } catch {}
+      }
+    };
+    if (signal) {
+      signal.addEventListener('abort', onCancel, { once: true });
+    }
+    return {
+      promise: Promise.resolve(builder),
+      dispose: () => {
+        if (signal) {
+          signal.removeEventListener('abort', onCancel);
+        }
+      },
+    };
+  };
+
+  if (hasTransaction && (isMysql || isPostgres)) {
+    return knexInstance.transaction(async (trx) => {
+      let backendId: number | undefined;
+      if (isMysql) {
+        try {
+          const idRes = await trx.raw('SELECT CONNECTION_ID() AS id');
+          const idRows = unwrapQueryRows(idRes);
+          const candidate = Number((idRows[0] as { id?: unknown } | undefined)?.id);
+          if (Number.isSafeInteger(candidate) && candidate > 0) {
+            backendId = candidate;
+          }
+        } catch {}
+        if (timeoutMs > 0) {
+          await trx.raw('SET SESSION max_execution_time = ?', [timeoutMs]).catch(() => undefined);
+        }
+      } else if (isPostgres) {
+        try {
+          const pidRes = await trx.raw('SELECT pg_backend_pid() AS pid');
+          const pidRows = unwrapQueryRows(pidRes);
+          const candidate = Number((pidRows[0] as { pid?: unknown } | undefined)?.pid);
+          if (Number.isSafeInteger(candidate) && candidate > 0) {
+            backendId = candidate;
+          }
+        } catch {}
+        if (timeoutMs > 0) {
+          await trx.raw('SET LOCAL statement_timeout = ?', [timeoutMs]).catch(() => undefined);
+        }
+      }
+
+      const onAbortKill = () => {
+        if (backendId === undefined) return;
+        if (isMysql) {
+          void Promise.resolve(knexInstance.raw('KILL QUERY ?', [backendId])).catch(() => undefined);
+        } else if (isPostgres) {
+          void Promise.resolve(knexInstance.raw('SELECT pg_cancel_backend(?)', [backendId])).catch(() => undefined);
+        }
+      };
+
+      if (signal?.aborted) {
+        throw createSqlAbortError(signal.reason);
+      }
+      signal?.addEventListener('abort', onAbortKill, { once: true });
+
+      const queryBuilder = trx.raw(sql, params as any[]) as unknown as PromiseLike<unknown> & {
+        timeout?: (ms: number, opts?: { cancel?: boolean }) => any;
+        cancel?: () => void;
+      };
+      const { promise, dispose } = applyBuilderTimeoutAndSignal(queryBuilder);
+      try {
+        return await promise;
+      } finally {
+        dispose();
+        signal?.removeEventListener('abort', onAbortKill);
+        if (isMysql && timeoutMs > 0) {
+          await trx.raw('SET SESSION max_execution_time = 0').catch(() => undefined);
+        }
+      }
+    });
+  }
+
+  const queryBuilder = knexInstance.raw(sql, params as any[]) as unknown as PromiseLike<unknown> & {
+    timeout?: (ms: number, opts?: { cancel?: boolean }) => any;
+    cancel?: () => void;
+  };
+  const { promise, dispose } = applyBuilderTimeoutAndSignal(queryBuilder);
+  try {
+    return await promise;
+  } finally {
+    dispose();
+  }
 }
 
 /**
@@ -507,6 +897,9 @@ export default function createSqlQueryTool(deps: BuiltinToolDeps): ToolDefinitio
         HARD_MAX_SQL_ROWS,
       );
       const signal = ctx?.signal instanceof AbortSignal ? ctx.signal : undefined;
+      const effectiveTimeoutMs = typeof ctx?.timeoutMs === 'number' && Number.isFinite(ctx.timeoutMs) && ctx.timeoutMs > 0
+        ? Math.floor(ctx.timeoutMs)
+        : options.timeoutMs;
 
       let rows: unknown[];
       if (options.executor) {
@@ -522,7 +915,13 @@ export default function createSqlQueryTool(deps: BuiltinToolDeps): ToolDefinitio
         if (!dbProvider?.knex) {
           throw new Error('Database connection is not configured (db or ai.tools.sql.executor is required)');
         }
-        const raw = await dbProvider.knex.raw(validation.normalizedSql, params as any[]);
+        const raw = await executeKnexQueryWithCancellation(
+          dbProvider.knex,
+          validation.normalizedSql,
+          params,
+          effectiveTimeoutMs,
+          signal,
+        );
         rows = unwrapQueryRows(raw);
       }
 

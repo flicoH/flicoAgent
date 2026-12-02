@@ -472,6 +472,9 @@
               }
             }
           },
+          "400": {
+            "description": "请求体字段缺失或格式非法（agent/input/threadId/userId）。"
+          },
           "401": {
             "description": "未通过 AI 身份验证。"
           },
@@ -691,6 +694,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "approvalId（UUID）或 approved（布尔值）格式非法。"
           },
           "401": {
             "description": "未通过 AI 身份验证。"
@@ -1564,7 +1570,19 @@
             "description": "成功。",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "data": {}
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
+                }
               }
             }
           },
@@ -1575,7 +1593,13 @@
             "description": "缺少有效的 AI 请求签名或业务登录授权。"
           },
           "403": {
-            "description": "无权直接调用该 Skill。"
+            "description": "无权直接调用该 Skill、该 Skill 需要人工审批或命中安全护栏拦截。"
+          },
+          "404": {
+            "description": "Skill 未注册或执行器不可用。"
+          },
+          "408": {
+            "description": "Skill 执行超出配置的 timeoutMs 上限。"
           }
         }
       }
@@ -2228,6 +2252,327 @@
           "400": {
             "description": "参数无效"
           }
+        }
+      }
+    },
+    "/api/ai/observability/metrics": {
+      "get": {
+        "summary": "获取 OpenTelemetry 与运行聚合指标快照",
+        "responses": {
+          "200": {
+            "description": "成功返回聚合指标快照。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "type": "object" }
+                  },
+                  "required": ["success", "data"]
+                }
+              }
+            }
+          },
+          "401": { "description": "未通过 AI 身份验证。" }
+        }
+      }
+    },
+    "/api/ai/observability/prometheus": {
+      "get": {
+        "summary": "导出 Prometheus 文本格式监控指标",
+        "responses": {
+          "200": {
+            "description": "Prometheus exposition format 文本。",
+            "content": {
+              "text/plain": {
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "description": "未通过 AI 身份验证。" }
+        }
+      }
+    },
+    "/api/ai/observability/spans": {
+      "get": {
+        "summary": "查询最近采集的 OTel Span 列表",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }
+          },
+          {
+            "name": "traceId",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "runId",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功返回 Span 数组。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "type": "array", "items": { "type": "object" } }
+                  },
+                  "required": ["success", "data"]
+                }
+              }
+            }
+          },
+          "400": { "description": "查询参数无效。" },
+          "401": { "description": "未通过 AI 身份验证。" }
+        }
+      }
+    },
+    "/api/ai/observability/flush": {
+      "post": {
+        "summary": "手动刷出待导出的 OTLP Span 队列",
+        "responses": {
+          "201": {
+            "description": "刷新成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": {
+                      "type": "object",
+                      "properties": { "flushed": { "type": "boolean" } },
+                      "required": ["flushed"]
+                    }
+                  },
+                  "required": ["success", "data"]
+                }
+              }
+            }
+          },
+          "401": { "description": "未通过 AI 身份验证。" },
+          "403": { "description": "需要 admin 或 ingest 权限。" }
+        }
+      }
+    },
+    "/api/ai/triggers": {
+      "get": {
+        "summary": "列出当前作用域可见的 Cron 与 Webhook 触发器",
+        "responses": {
+          "200": {
+            "description": "成功返回触发器清单。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "type": "object" }
+                  },
+                  "required": ["success", "data"]
+                }
+              }
+            }
+          },
+          "401": { "description": "未通过 AI 身份验证。" }
+        }
+      }
+    },
+    "/api/ai/triggers/executions": {
+      "get": {
+        "summary": "查询触发器历史执行记录",
+        "parameters": [
+          { "name": "triggerId", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 } }
+        ],
+        "responses": {
+          "200": { "description": "成功返回触发执行记录列表。" },
+          "400": { "description": "limit 参数无效。" },
+          "401": { "description": "未通过 AI 身份验证。" }
+        }
+      }
+    },
+    "/api/ai/triggers/cron": {
+      "post": {
+        "summary": "创建或更新 Cron 定时触发器",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object" } } }
+        },
+        "responses": {
+          "201": { "description": "保存成功。" },
+          "400": { "description": "Cron 表达式或配置无效。" },
+          "401": { "description": "未通过 AI 身份验证。" },
+          "403": { "description": "缺少管理触发器权限。" }
+        }
+      }
+    },
+    "/api/ai/triggers/cron/{id}": {
+      "delete": {
+        "summary": "删除指定 Cron 定时触发器",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "删除成功。" },
+          "401": { "description": "未通过 AI 身份验证。" },
+          "403": { "description": "缺少权限。" },
+          "404": { "description": "触发器不存在。" }
+        }
+      }
+    },
+    "/api/ai/triggers/cron/{id}/fire": {
+      "post": {
+        "summary": "手动立即触发一次指定 Cron 任务",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "201": { "description": "触发成功。" },
+          "401": { "description": "未通过 AI 身份验证。" },
+          "403": { "description": "缺少权限。" },
+          "404": { "description": "触发器不存在。" }
+        }
+      }
+    },
+    "/api/ai/triggers/webhooks": {
+      "post": {
+        "summary": "创建或更新 Webhook 触发器",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object" } } }
+        },
+        "responses": {
+          "201": { "description": "保存成功。" },
+          "400": { "description": "配置无效。" },
+          "401": { "description": "未通过 AI 身份验证。" },
+          "403": { "description": "缺少权限。" }
+        }
+      }
+    },
+    "/api/ai/triggers/webhooks/{id}": {
+      "delete": {
+        "summary": "删除指定 Webhook 触发器",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "删除成功。" },
+          "401": { "description": "未通过 AI 身份验证。" },
+          "403": { "description": "缺少权限。" },
+          "404": { "description": "触发器不存在。" }
+        }
+      },
+      "post": {
+        "summary": "外部系统调用 Webhook 触发 Agent 运行（支持 HMAC 验签）",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": { "application/json": { "schema": {} } }
+        },
+        "responses": {
+          "202": { "description": "已接收并触发 Agent 运行。" },
+          "400": { "description": "请求体无效。" },
+          "401": { "description": "Webhook 签名校验失败。" },
+          "404": { "description": "Webhook 不存在或未启用。" }
+        }
+      }
+    },
+    "/api/ai/memory/profile": {
+      "get": {
+        "summary": "查询指定用户在当前租户下的长期记忆画像",
+        "parameters": [
+          { "name": "userId", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "成功返回用户长期记忆画像。" },
+          "400": { "description": "缺少或非法的 userId。" },
+          "401": { "description": "未通过 AI 身份验证。" },
+          "403": { "description": "无权访问其他用户的长期记忆画像。" }
+        }
+      },
+      "delete": {
+        "summary": "清空指定用户的长期记忆画像",
+        "parameters": [
+          { "name": "userId", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "清空成功。" },
+          "400": { "description": "缺少或非法的 userId。" },
+          "401": { "description": "未通过 AI 身份验证。" },
+          "403": { "description": "无权操作其他用户画像。" }
+        }
+      }
+    },
+    "/api/ai/memory/profile/facts": {
+      "post": {
+        "summary": "手动新增或更新一条用户长期记忆事实",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "userId": { "type": "string" },
+                  "category": { "enum": ["preference", "profile", "constraint", "fact", "goal"] },
+                  "content": { "type": "string", "minLength": 1, "maxLength": 500 },
+                  "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+                },
+                "required": ["content"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "写入成功。" },
+          "400": { "description": "参数无效。" },
+          "401": { "description": "未通过 AI 身份验证。" },
+          "403": { "description": "无权修改其他用户画像。" }
+        }
+      }
+    },
+    "/api/ai/memory/profile/facts/{factId}": {
+      "delete": {
+        "summary": "删除指定 ID 的长期记忆事实",
+        "parameters": [
+          { "name": "factId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "userId", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "删除成功。" },
+          "400": { "description": "缺少或非法的 userId。" },
+          "401": { "description": "未通过 AI 身份验证。" },
+          "403": { "description": "无权操作其他用户画像。" },
+          "404": { "description": "指定记忆事实不存在。" }
+        }
+      }
+    },
+    "/api/ai/memory/profiles": {
+      "get": {
+        "summary": "分页列举当前作用域下的全部用户长期记忆画像（需管理员权限）",
+        "parameters": [
+          { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 } }
+        ],
+        "responses": {
+          "200": { "description": "成功返回画像摘要列表。" },
+          "400": { "description": "分页参数无效。" },
+          "401": { "description": "未通过 AI 身份验证。" },
+          "403": { "description": "需要管理员权限。" }
         }
       }
     }

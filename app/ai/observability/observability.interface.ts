@@ -128,6 +128,14 @@ export interface OtelTraceContext {
   scope?: string;
   startedAtMs: number;
   lastStepEndedAtMs: number;
+  /** 审批恢复段标记：沿用同一 traceId 且避免重复累加 runsTotal 与历史段 Token */
+  resumed?: boolean;
+  /** 审批暂停前已记入聚合指标的累计 Token，恢复完成后仅累加增量部分 */
+  reportedUsage?: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
 }
 
 export interface LatencySummary {

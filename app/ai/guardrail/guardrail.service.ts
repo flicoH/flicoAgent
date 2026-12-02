@@ -10,7 +10,12 @@ import {
   resolveGuardrailRuleSet,
   type ResolvedGuardrailStageOptions,
 } from './internal/load-guardrail-config';
-import { redactText, redactValue } from './internal/pii-redactor';
+import {
+  redactText,
+  redactValue,
+  redactValueGraph,
+  safeStringifyCycleAware,
+} from './internal/pii-redactor';
 
 function matchRuleSet(text: string, rules: GuardrailRuleSet): GuardrailCheckResult {
   if (typeof text !== 'string') {
@@ -89,50 +94,20 @@ function redactByStageRules(
 function redactValueByStageRules<T>(
   value: T,
   stage: ResolvedGuardrailStageOptions,
-  maxDepth = 12,
+  maxDepth?: number,
 ): { value: T; redacted: boolean } {
-  let redacted = false;
-  const seen = new WeakSet<object>();
-
-  const walk = (node: unknown, depth: number): unknown => {
-    if (typeof node === 'string') {
-      const res = redactByStageRules(node, stage);
-      if (res.redacted) redacted = true;
-      return res.text;
-    }
-    if (node === null || typeof node !== 'object' || depth >= maxDepth || seen.has(node)) {
-      return node;
-    }
-    seen.add(node);
-    if (Array.isArray(node)) {
-      let changed = false;
-      const next = node.map((item) => {
-        const processed = walk(item, depth + 1);
-        if (processed !== item) changed = true;
-        return processed;
-      });
-      return changed ? next : node;
-    }
-    let changed = false;
-    const nextObj: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-      const processed = walk(v, depth + 1);
-      if (processed !== v) changed = true;
-      nextObj[k] = processed;
-    }
-    return changed ? nextObj : node;
-  };
-
-  return { value: walk(value, 0) as T, redacted };
+  return redactValueGraph(
+    value,
+    (text) => {
+      const res = redactByStageRules(text, stage);
+      return { value: res.text, changed: res.redacted };
+    },
+    { maxDepth, redactKeys: true },
+  );
 }
 
 function stringifyForInspection(value: unknown): string {
-  if (typeof value === 'string') return value;
-  try {
-    return JSON.stringify(value) ?? '';
-  } catch {
-    return String(value ?? '');
-  }
+  return safeStringifyCycleAware(value);
 }
 
 /**
@@ -246,6 +221,69 @@ export class GuardrailService {
     return {
       safe: true,
       value: current,
+      redacted,
+      matchedTypes: [...matchedTypes],
+    };
+  }
+
+  /**
+   * 检测并按需脱敏结构化模型输出对象（同步应用输出自定义规则与输出阶段 PII 规则）
+   */
+  inspectOutputValue<T>(output: T, maxDepth?: number): GuardrailInspectionResult<T> {
+    const cfg = resolveGuardrailConfig(this.config);
+    const applyPii = cfg.pii.enabled && cfg.pii.scopes.includes('output');
+    if (!cfg.output.enabled && !applyPii) {
+      return { safe: true, value: output, redacted: false, matchedTypes: [] };
+    }
+
+    if (cfg.output.enabled && cfg.output.action === 'block') {
+      const res = matchRuleSet(stringifyForInspection(output), cfg.output);
+      if (!res.safe) {
+        return {
+          safe: false,
+          reason: cfg.output.fallbackMessage,
+          value: output,
+          redacted: false,
+          matchedTypes: ['output_rule'],
+        };
+      }
+    }
+
+    const applyOutputRedact = cfg.output.enabled && cfg.output.action === 'redact';
+    if (!applyOutputRedact && !applyPii) {
+      return { safe: true, value: output, redacted: false, matchedTypes: [] };
+    }
+
+    const matchedTypes = new Set<string>();
+    const { value: redactedValue, redacted } = redactValueGraph(
+      output,
+      (raw) => {
+        let current = raw;
+        let changed = false;
+        if (applyOutputRedact) {
+          const masked = redactByStageRules(current, cfg.output);
+          if (masked.redacted) {
+            current = masked.text;
+            changed = true;
+            matchedTypes.add('output_rule');
+          }
+        }
+        if (applyPii) {
+          const piiRes = redactText(current, cfg.pii);
+          if (piiRes.redacted) {
+            current = piiRes.value;
+            changed = true;
+            for (const t of piiRes.matchedTypes) matchedTypes.add(t);
+          }
+        }
+        return { value: current, changed };
+      },
+      { maxDepth, redactKeys: true, redactNumbers: true },
+    );
+
+    return {
+      safe: true,
+      value: redactedValue,
       redacted,
       matchedTypes: [...matchedTypes],
     };

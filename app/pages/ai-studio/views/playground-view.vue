@@ -329,6 +329,7 @@ const newFact = reactive({
   content: '',
 });
 let activeAbortController = null;
+let activeRunId = '';
 
 const longTermEnabled = computed(() => Boolean(
   studioStore.config
@@ -508,9 +509,14 @@ async function deleteThread(item) {
 }
 
 function abortStream() {
+  const runId = activeRunId;
+  activeRunId = '';
   if (activeAbortController) {
     activeAbortController.abort();
     activeAbortController = null;
+  }
+  if (runId) {
+    aiApi.cancelRun(runId, studioStore.auth).catch(() => undefined);
   }
 }
 
@@ -756,6 +762,7 @@ async function sendMessage() {
       onEvent: (evt) => {
         if (evt.event === 'start' && evt.data && evt.data.runId) {
           reactiveMsg.runId = evt.data.runId;
+          activeRunId = evt.data.runId;
         } else if (evt.event === 'delta' && evt.data && typeof evt.data.content === 'string') {
           reactiveMsg.content += evt.data.content;
           scrollToBottom();
@@ -805,6 +812,7 @@ async function sendMessage() {
   } finally {
     streaming.value = false;
     activeAbortController = null;
+    activeRunId = '';
   }
 }
 

@@ -2,7 +2,6 @@ import type {
   LlmContentPart,
   LlmFilePart,
   LlmImageUrlPart,
-  LlmTextPart,
   LlmUserContent,
 } from '../../contracts';
 import {

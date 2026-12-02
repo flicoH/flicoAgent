@@ -75,6 +75,7 @@ export interface ExecuteOptions {
 export class ExecutorService {
   private readonly ajv = new Ajv({ allErrors: true, coerceTypes: false });
   private readonly validatorCache = new WeakMap<object, Ajv.ValidateFunction>();
+  private readonly schemaErrorCache = new WeakMap<object, string>();
 
   constructor(
     private readonly skills: SkillScannerService,
@@ -109,17 +110,22 @@ export class ExecutorService {
     const parentSignal = context.signal instanceof AbortSignal ? context.signal : undefined;
     return executeWithTimeout(
       skill.name,
-      signal => Promise.resolve().then(() => skill.execute(input, signal ? { ...context, signal } : context)),
+      signal => Promise.resolve().then(() => skill.execute(input, {
+        ...context,
+        ...(signal ? { signal } : {}),
+        ...(policy.timeoutMs ? { timeoutMs: policy.timeoutMs } : {}),
+      })),
       { timeoutMs: policy.timeoutMs, signal: parentSignal },
     ).then((rawOutput) => {
+      let finalOutput: unknown = rawOutput;
       if (this.guardrail?.inspectToolOutput) {
         const outputCheck = this.guardrail.inspectToolOutput(rawOutput);
         if (!outputCheck.safe) {
           throw new CapabilityGuardrailBlocked(skill.name, outputCheck.reason || 'Tool output blocked by guardrail');
         }
-        return outputCheck.value;
+        finalOutput = outputCheck.value;
       }
-      return rawOutput;
+      return truncateToolOutput(finalOutput, policy.maxOutputChars).output;
     });
   }
 
@@ -198,7 +204,11 @@ export class ExecutorService {
       try {
         const rawOutput = await executeWithTimeout(
           name,
-          signal => Promise.resolve().then(() => skill.execute(input, signal ? { ...context, signal } : context)),
+          signal => Promise.resolve().then(() => skill.execute(input, {
+            ...context,
+            ...(signal ? { signal } : {}),
+            ...(policy.timeoutMs ? { timeoutMs: policy.timeoutMs } : {}),
+          })),
           { timeoutMs: policy.timeoutMs, signal: parentSignal },
         );
         const inspected = this.guardrail?.inspectToolOutput
@@ -247,7 +257,11 @@ export class ExecutorService {
       try {
         const rawOutput = await executeWithTimeout(
           name,
-          signal => Promise.resolve().then(() => tool.execute(input, signal ? { ...context, signal } : context)),
+          signal => Promise.resolve().then(() => tool.execute(input, {
+            ...context,
+            ...(signal ? { signal } : {}),
+            ...(policy.timeoutMs ? { timeoutMs: policy.timeoutMs } : {}),
+          })),
           { timeoutMs: policy.timeoutMs, signal: parentSignal },
         );
         const inspected = this.guardrail?.inspectToolOutput
@@ -286,28 +300,45 @@ export class ExecutorService {
   }
 
   validateInput(name: string, schema: unknown, input: unknown): string | null {
-    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    if (schema === undefined || schema === null || schema === true) {
       return null;
+    }
+    if (schema === false) {
+      return `Invalid input for "${name}": input is rejected by schema`;
+    }
+    if (typeof schema !== 'object' || Array.isArray(schema)) {
+      return `Invalid input schema for "${name}": schema must be a JSON Schema object or boolean`;
     }
     const schemaObj = schema as Record<string, unknown>;
     if (Object.keys(schemaObj).length === 0) {
       return null;
+    }
+    const cachedError = this.schemaErrorCache.get(schemaObj);
+    if (cachedError) {
+      return `Invalid input schema for "${name}": ${cachedError}`;
     }
     let validator = this.validatorCache.get(schemaObj);
     if (!validator) {
       try {
         validator = this.ajv.compile(schemaObj);
         this.validatorCache.set(schemaObj, validator);
-      } catch {
-        return null;
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.schemaErrorCache.set(schemaObj, detail);
+        return `Invalid input schema for "${name}": ${detail}`;
       }
     }
-    const valid = validator(input);
-    if (valid) {
-      return null;
+    try {
+      const valid = validator(input);
+      if (valid) {
+        return null;
+      }
+      const detail = this.ajv.errorsText(validator.errors);
+      return `Invalid input for "${name}": ${detail}`;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return `Invalid input for "${name}": schema validation failed (${detail})`;
     }
-    const detail = this.ajv.errorsText(validator.errors);
-    return `Invalid input for "${name}": ${detail}`;
   }
 
   private invalidInputError(name: string, message: string): ExecutionResult {

@@ -19,16 +19,19 @@ function summarizeModelDuration(steps: Step[], existing = 0): number | undefined
   return existing > 0 ? existing : undefined;
 }
 
+const STORE_RUN_QUEUES = new WeakMap<TraceStore, Map<string, Promise<unknown>>>();
+
 /**
  * 运行链路追踪服务 (TraceService)
  *
  * 【追踪职责】
- * TraceService 记录运行期间的事实，按 runId 串行化持久化更新，
- * 避免状态转移与步骤追加并发覆盖。
+ * TraceService 记录运行期间的事实，优先使用共享存储层的原子更新 (TraceStore.update)
+ * 或跨实例分布式锁 (TraceStore.withRunLock)，并在同进程共享 TraceStore 时按 (store, runId) 串行化，
+ * 避免跨副本并发审批领取、状态转移与步骤追加互相覆盖。
  */
 @Injectable()
 export class TraceService {
-  private readonly queues = new Map<string, Promise<unknown>>();
+  private readonly fallbackQueues = new Map<string, Promise<unknown>>();
 
   constructor(@Inject(TRACE_STORE) private readonly store: TraceStore) {}
 
@@ -55,17 +58,12 @@ export class TraceService {
       createdAt: initial?.createdAt ?? now,
       updatedAt: initial?.updatedAt ?? now,
     };
-    await this.serialize(run.runId, () => this.store.save(run));
+    await this.runAtomically(run.runId, () => this.store.save(run));
     return run;
   }
 
   async addStep(runId: string, step: Step): Promise<TraceRun> {
-    return this.serialize(runId, async () => {
-      const run = await this.store.load(runId);
-      if (!run) {
-        throw new Error(`Trace run "${runId}" does not exist`);
-      }
-
+    return this.mutateRun(runId, (run) => {
       run.steps.push(step);
       if (step.usage) {
         run.usage = summarizeTokenUsage(run.steps);
@@ -80,8 +78,6 @@ export class TraceService {
         else delete run.citations;
       }
       run.updatedAt = new Date().toISOString();
-      await this.store.save(run);
-      return run;
     });
   }
 
@@ -89,12 +85,7 @@ export class TraceService {
     runId: string,
     updater: Partial<TraceRun> | ((run: TraceRun) => void | Promise<void>),
   ): Promise<TraceRun> {
-    return this.serialize(runId, async () => {
-      const run = await this.store.load(runId);
-      if (!run) {
-        throw new Error(`Trace run "${runId}" does not exist`);
-      }
-
+    return this.mutateRun(runId, async (run) => {
       if (typeof updater === 'function') {
         await updater(run);
       } else {
@@ -110,8 +101,6 @@ export class TraceService {
         run.modelDurationMs = duration;
       }
       run.updatedAt = new Date().toISOString();
-      await this.store.save(run);
-      return run;
     });
   }
 
@@ -126,15 +115,61 @@ export class TraceService {
     return this.store.list(query);
   }
 
+  private mutateRun(runId: string, mutator: (run: TraceRun) => void | Promise<void>): Promise<TraceRun> {
+    if (typeof this.store.update === 'function') {
+      return this.serialize(runId, async () => {
+        const updated = await this.store.update!(runId, async (run) => {
+          await mutator(run);
+          return run;
+        });
+        if (!updated) {
+          throw new Error(`Trace run "${runId}" does not exist`);
+        }
+        return updated;
+      });
+    }
+
+    return this.runAtomically(runId, async () => {
+      const run = await this.store.load(runId);
+      if (!run) {
+        throw new Error(`Trace run "${runId}" does not exist`);
+      }
+      await mutator(run);
+      await this.store.save(run);
+      return run;
+    });
+  }
+
+  private runAtomically<T>(runId: string, operation: () => Promise<T>): Promise<T> {
+    return this.serialize(runId, () => (
+      typeof this.store.withRunLock === 'function'
+        ? this.store.withRunLock(runId, operation)
+        : operation()
+    ));
+  }
+
+  private getQueueMap(): Map<string, Promise<unknown>> {
+    if (this.store && typeof this.store === 'object') {
+      let queues = STORE_RUN_QUEUES.get(this.store);
+      if (!queues) {
+        queues = new Map();
+        STORE_RUN_QUEUES.set(this.store, queues);
+      }
+      return queues;
+    }
+    return this.fallbackQueues;
+  }
+
   private serialize<T>(runId: string, operation: () => Promise<T>): Promise<T> {
-    const previous = this.queues.get(runId) ?? Promise.resolve();
+    const queues = this.getQueueMap();
+    const previous = queues.get(runId) ?? Promise.resolve();
     const next = previous.then(operation);
     const tracked = next.catch(() => undefined).finally(() => {
-      if (this.queues.get(runId) === tracked) {
-        this.queues.delete(runId);
+      if (queues.get(runId) === tracked) {
+        queues.delete(runId);
       }
     });
-    this.queues.set(runId, tracked);
+    queues.set(runId, tracked);
     return next;
   }
 }

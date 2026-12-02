@@ -698,6 +698,7 @@ function createValidateOutputNode(deps: Partial<AgentGraphDeps>) {
         structuredOutput: check.value,
         finalAnswer: check.serialized,
         outputValidationDone: true,
+        outputValidationError: undefined,
       };
     }
 
@@ -719,6 +720,7 @@ function createValidateOutputNode(deps: Partial<AgentGraphDeps>) {
         structuredOutput: undefined,
         finalAnswer: rawOutput,
         outputValidationDone: true,
+        outputValidationError: error,
         steps: [finalStep],
       };
     }
@@ -744,6 +746,10 @@ function createValidateOutputNode(deps: Partial<AgentGraphDeps>) {
         ...halted,
         structuredOutput: undefined,
         outputValidationDone: true,
+        outputValidationError: {
+          code: 'INVALID_STRUCTURED_OUTPUT',
+          message: `Output failed outputSchema validation before repair could complete: ${check.reason}`,
+        },
         steps: [observeStep, ...haltedSteps],
       };
     }

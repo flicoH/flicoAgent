@@ -16,7 +16,6 @@ import type {
   LlmChatResult,
   LlmFallbackEvent,
   LlmMessage,
-  LlmProvider,
   TokenUsage,
 } from '../../contracts';
 import {
@@ -79,6 +78,8 @@ export interface ResilientChatOptions extends LlmGenerationOptions {
   tools?: unknown[];
   signal?: AbortSignal;
   onFallback?: (event: LlmFallbackEvent) => void | Promise<void>;
+  /** 回调通知本次实际命中的模型注册名与切备轨迹，供上层按真实模型计价与可观测记录 */
+  onResolvedModel?: (modelKey: string, fallbacks: LlmFallbackEvent[]) => void;
 }
 
 export interface ResilientChatStreamOptions extends ResilientChatOptions {
@@ -317,7 +318,7 @@ export class LangChainPlannerService {
     messages: LlmMessage[],
     options: ResilientChatOptions = {},
   ): Promise<LlmChatResult> {
-    const { value } = await this.executeWithResilience(
+    const { value, modelKey, fallbacks } = await this.executeWithResilience(
       options,
       async (resolved, attemptSignal) => {
         if (resolved.kind === 'custom') {
@@ -363,6 +364,7 @@ export class LangChainPlannerService {
       },
     );
 
+    options.onResolvedModel?.(modelKey, fallbacks);
     return value;
   }
 
@@ -373,7 +375,7 @@ export class LangChainPlannerService {
     messages: LlmMessage[],
     options: ResilientChatStreamOptions = {},
   ): Promise<LlmChatResult> {
-    const { value } = await this.executeWithResilience(
+    const { value, modelKey, fallbacks } = await this.executeWithResilience(
       options,
       async (resolved, attemptSignal, callbacks) => {
         let output = '';
@@ -411,9 +413,16 @@ export class LangChainPlannerService {
 
         const callConfig = attemptSignal ? { signal: attemptSignal } : undefined;
         const stream = await resolved.model.stream(toLangChainMessages(messages), callConfig);
+        let aggregated: AIMessageChunk | undefined;
+        let lastUsageMetadata: AIMessageChunk['usage_metadata'] | undefined;
         for await (const chunk of stream) {
           if (attemptSignal?.aborted) {
             throw createAbortError('Chat stream aborted');
+          }
+          if (chunk && typeof (chunk as { concat?: unknown }).concat === 'function') {
+            aggregated = aggregated ? aggregated.concat(chunk) : chunk;
+          } else if (chunk && typeof chunk === 'object' && (chunk as { usage_metadata?: AIMessageChunk['usage_metadata'] }).usage_metadata) {
+            lastUsageMetadata = (chunk as { usage_metadata?: AIMessageChunk['usage_metadata'] }).usage_metadata;
           }
           const text = this.extractDeltaChunkText(chunk.content);
           if (text) {
@@ -424,10 +433,21 @@ export class LangChainPlannerService {
             }
           }
         }
-        return { output };
+        const metadata = aggregated?.usage_metadata ?? lastUsageMetadata;
+        const usage = metadata ? {
+          inputTokens: metadata.input_tokens,
+          outputTokens: metadata.output_tokens,
+          totalTokens: metadata.total_tokens,
+        } : undefined;
+        return {
+          output,
+          message: { role: 'assistant' as const, content: output },
+          ...(usage ? { usage } : {}),
+        };
       },
     );
 
+    options.onResolvedModel?.(modelKey, fallbacks);
     return value;
   }
 

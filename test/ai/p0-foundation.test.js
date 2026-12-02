@@ -71,11 +71,15 @@ function createFakeRedis() {
     async set(key, value, ...args) {
       let ttlMs;
       let nx = false;
+      let xx = false;
       for (let i = 0; i < args.length; i++) {
         if (args[i] === 'PX') ttlMs = Number(args[++i]);
         if (args[i] === 'NX') nx = true;
+        if (args[i] === 'XX') xx = true;
       }
-      if (nx && getEntry(key)) return null;
+      const existing = getEntry(key);
+      if (nx && existing) return null;
+      if (xx && !existing) return null;
       kv.set(key, { value, expiresAt: ttlMs ? Date.now() + ttlMs : undefined });
       return 'OK';
     },
@@ -84,12 +88,23 @@ function createFakeRedis() {
       for (const k of keys) if (kv.delete(k)) removed++;
       return removed;
     },
-    async eval(_script, _numKeys, key, token) {
-      if (getEntry(key)?.value === token) {
-        kv.delete(key);
+    async pexpire(key, ms) {
+      const entry = getEntry(key);
+      if (!entry) return 0;
+      entry.expiresAt = Date.now() + Number(ms);
+      return 1;
+    },
+    async eval(script, _numKeys, key, token, ttlArg) {
+      const entry = getEntry(key);
+      if (!entry || entry.value !== token) {
+        return 0;
+      }
+      if (String(script).includes('pexpire')) {
+        entry.expiresAt = Date.now() + Number(ttlArg);
         return 1;
       }
-      return 0;
+      kv.delete(key);
+      return 1;
     },
     async zadd(key, score, member) {
       const set = zsets.get(key) ?? new Map();
@@ -410,6 +425,48 @@ describe('P0 生产底座加固（E01–E03）', () => {
     assert.throws(() => resolveListenPort(70000, undefined, undefined), /Invalid server port/);
   });
 
+  it('E01 修复回归：docs/openapi.json 全量覆盖所有 AI Controller 路由且对齐 Skill 直调 404/408 响应', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { PATH_METADATA, METHOD_METADATA } = require('@nestjs/common/constants');
+    const { RequestMethod } = require('@nestjs/common');
+    const methodNames = Object.fromEntries(Object.entries(RequestMethod).map(([k, v]) => [v, k.toLowerCase()]));
+    const controllers = [
+      require('../../dist/ai/ai.controller').AiController,
+      require('../../dist/ai/rag/rag.controller').RagController,
+      require('../../dist/ai/access/access.controller').AccessController,
+      require('../../dist/ai/mcp/mcp.controller').McpController,
+      require('../../dist/ai/observability/observability.controller').ObservabilityController,
+      require('../../dist/ai/trigger/trigger.controller').TriggerController,
+      require('../../dist/ai/memory/long-term-memory.controller').LongTermMemoryController,
+    ];
+    const spec = JSON.parse(fs.readFileSync(path.join(__dirname, '../../docs/openapi.json'), 'utf8'));
+    const missing = [];
+    for (const ctrl of controllers) {
+      const prefix = Reflect.getMetadata(PATH_METADATA, ctrl) || '';
+      for (const prop of Object.getOwnPropertyNames(ctrl.prototype)) {
+        if (prop === 'constructor') continue;
+        const fn = ctrl.prototype[prop];
+        const route = Reflect.getMetadata(PATH_METADATA, fn);
+        const methodCode = Reflect.getMetadata(METHOD_METADATA, fn);
+        if (route === undefined || methodCode === undefined) continue;
+        const raw = ('/' + prefix + '/' + route).replace(/\/+/g, '/').replace(/\/$/, '') || '/';
+        const oaPath = raw.replace(/:([a-zA-Z0-9_]+)/g, '{$1}');
+        const verb = methodNames[methodCode];
+        if (!spec.paths[oaPath] || !spec.paths[oaPath][verb]) {
+          missing.push(`${verb.toUpperCase()} ${oaPath}`);
+        }
+      }
+    }
+    assert.deepEqual(missing, [], `OpenAPI missing routes: ${missing.join(', ')}`);
+
+    const skillResponses = spec.paths['/api/ai/skill/{name}/invoke'].post.responses;
+    assert.ok(skillResponses['404'], 'Skill invoke OpenAPI must document 404');
+    assert.ok(skillResponses['408'], 'Skill invoke OpenAPI must document 408');
+    assert.ok(spec.paths['/api/ai/agent/runs'].post.responses['400']);
+    assert.ok(spec.paths['/api/ai/agent/runs/{runId}/approval'].post.responses['400']);
+  });
+
   it('E03: MySQL 与 Redis Trace/Memory/Nonce 存储支持命名空间隔离、跨实例锁与防重放', async () => {
     // 1. InMemoryNonceStore
     const memNonce = new InMemoryNonceStore();
@@ -448,6 +505,30 @@ describe('P0 生产底座加固（E01–E03）', () => {
       }),
     ]);
     assert.deepEqual(order, ['start-1', 'end-1', 'start-2', 'end-2']);
+
+    // 长轮次超租期自动续租：lockTtlMs = 80ms，任务持续 220ms，同线程并发不重叠
+    const rMemShortLease = new RedisMemoryStore(redis, {
+      namespace: 'ns-renew',
+      lockTtlMs: 80,
+      lockRenewIntervalMs: 25,
+      lockTimeoutMs: 2000,
+    });
+    const longOrder = [];
+    await Promise.all([
+      rMemShortLease.runTurn('long-thread', async () => {
+        longOrder.push('long-start-1');
+        await delay(220);
+        longOrder.push('long-end-1');
+      }),
+      (async () => {
+        await delay(100); // 超过初始 80ms TTL，若无续租此处会提前抢锁导致重叠
+        await rMemShortLease.runTurn('long-thread', async () => {
+          longOrder.push('long-start-2');
+          longOrder.push('long-end-2');
+        });
+      })(),
+    ]);
+    assert.deepEqual(longOrder, ['long-start-1', 'long-end-1', 'long-start-2', 'long-end-2']);
 
     const rNonce = new RedisNonceStore(redis, { namespace: 'ns-a' });
     assert.equal(await rNonce.consume('n1', 5000), true);
@@ -632,6 +713,119 @@ describe('P0 生产底座加固（E01–E03）', () => {
     }
   });
 
+  it('E01+E03 跨副本活跃运行不误判孤儿、支持异机取消与异机 SSE 订阅，宕机租期过期才判 interrupted', async () => {
+    const fixture = await mkdtemp(join(tmpdir(), 'p0-multi-pod-lease-'));
+    const sharedRedis = createFakeRedis();
+    const abortedOnPodA = [];
+
+    const createPod = async (podName) => {
+      const app = await NestFactory.create(AppModule.register({
+        agentConfig: { threadEnabled: false },
+        ai: {
+          runtime: {
+            runLeaseTtlMs: 300,
+            remoteSubscribePollMs: 30,
+          },
+          access: {
+            nonceStore: { driver: 'redis', namespace: 'cluster-lease', client: sharedRedis },
+            keys: { ops: { secret: 'lease-secret', scope: 'team-y', approve: true } },
+          },
+          store: {
+            trace: { driver: 'redis', namespace: 'cluster-lease', client: sharedRedis },
+            memory: { driver: 'redis', namespace: 'cluster-lease', client: sharedRedis },
+            vector: { path: join(fixture, `${podName}-vector.json`) },
+          },
+          llm: {
+            default: 'mock',
+            models: {
+              mock: {
+                use: {
+                  async chat(messages, options) {
+                    const last = messages.at(-1);
+                    if (last.content === 'slow-ok') {
+                      await delay(260);
+                      return { output: `slow-done-${podName}` };
+                    }
+                    if (last.content === 'slow-cancel') {
+                      try {
+                        await delay(2000, undefined, { signal: options?.signal });
+                        return { output: 'should-not-finish' };
+                      } catch (err) {
+                        abortedOnPodA.push(podName);
+                        throw err;
+                      }
+                    }
+                    return { output: 'fast' };
+                  },
+                },
+              },
+            },
+          },
+        },
+      }), { logger: false, rawBody: true });
+      await app.init();
+      app.get(AgentScannerService).get = name => (name === 'worker' ? { name: 'worker', skills: [], tools: [] } : undefined);
+      return app;
+    };
+
+    const podA = await createPod('podA');
+    const podB = await createPod('podB');
+    try {
+      const orchA = podA.get(LangGraphOrchestratorService);
+      const orchB = podB.get(LangGraphOrchestratorService);
+      const access = { scope: 'team-y' };
+
+      // 1. Pod A 执行耗时任务期间，Pod B 多次查询和 SSE 订阅都不会误杀为 interrupted，且能收到完成事件
+      const submitted = await orchA.submit('worker', 'slow-ok', undefined, access);
+      const remoteEvents = [];
+      const donePromise = new Promise((resolve) => {
+        void orchB.subscribe(submitted.runId, 0, access, (evt) => {
+          remoteEvents.push(evt.event);
+          if (evt.event === 'done') resolve(evt.data);
+        });
+      });
+
+      await delay(60);
+      const midViewOnB = await orchB.find(submitted.runId, access);
+      assert.ok(midViewOnB.status === 'queued' || midViewOnB.status === 'running',
+        `Expected active status on Pod B, got ${midViewOnB.status}`);
+      assert.equal(midViewOnB.leaseExpiresAt !== undefined || midViewOnB.status === 'running', true);
+
+      const donePayload = await donePromise;
+      assert.equal(donePayload.data.status, 'succeeded');
+      assert.equal(donePayload.data.output, 'slow-done-podA');
+      assert.equal(donePayload.data.leaseExpiresAt, undefined);
+      assert.ok(remoteEvents.includes('start') && remoteEvents.includes('done'));
+
+      // 2. Pod B 取消 Pod A 正在执行的任务，Pod A 收到协作取消并中止，且状态稳定保持 cancelled
+      const cancellable = await orchA.submit('worker', 'slow-cancel', undefined, access);
+      await delay(50);
+      const cancelledSummary = await orchB.cancel(cancellable.runId, access);
+      assert.equal(cancelledSummary.status, 'cancelled');
+      for (let i = 0; i < 40 && abortedOnPodA.length === 0; i++) {
+        await delay(25);
+      }
+      assert.deepEqual(abortedOnPodA, ['podA']);
+      const finalCancelled = await orchA.find(cancellable.runId, access);
+      assert.equal(finalCancelled.status, 'cancelled');
+
+      // 3. 模拟远端副本已宕机且租约过期 -> Pod B 正确判定为 interrupted
+      const traceA = orchA.trace;
+      const crashed = await traceA.createRun('worker', 'dead', 't-dead', { scope: 'team-y' }, {
+        status: 'running',
+        workerId: 'dead-worker',
+        leaseExpiresAt: new Date(Date.now() - 1000).toISOString(),
+      });
+      const reconciled = await orchB.find(crashed.runId, access);
+      assert.equal(reconciled.status, 'interrupted');
+      assert.equal(reconciled.failure.code, 'RUN_INTERRUPTED');
+    } finally {
+      await podA.close();
+      await podB.close();
+      await rm(fixture, { recursive: true, force: true });
+    }
+  });
+
   it('E01 边界场景: 连续审批 SSE 推送、终态 409、队列 429、service-invoke 容器调用与 MCP approvalTools', async () => {
     const fixture = await mkdtemp(join(tmpdir(), 'p0-edge-'));
     const app = await NestFactory.create(AppModule.register({
@@ -794,6 +988,492 @@ describe('P0 生产底座加固（E01–E03）', () => {
       assert.equal(listenedHost, '0.0.0.0');
     } finally {
       NestFactory.create = originalCreate;
+    }
+  });
+
+  it('回归(P1-1): 两个副本共享 TraceStore（含存储延迟）同时审批同一 approvalId，仅 1 次成功、另 1 次 409 且 Skill 仅执行 1 次', async () => {
+    const { TraceService } = require('../../dist/ai/trace/trace.service');
+    const { ThreadService } = require('../../dist/ai/memory/thread.service');
+    const { CheckpointService } = require('../../dist/ai/memory/checkpoint.service');
+    const { ExecutorService } = require('../../dist/ai/tool/executor.service');
+    const { FileTraceStore } = require('../../dist/ai/store/reference/file-trace.store');
+
+    const runConcurrentApprovalScenario = async (label, makeStores) => {
+      const { storeA, storeB, cleanup } = await makeStores();
+      const executed = [];
+      try {
+        const makeOrchestrator = (store) => {
+          const skills = {
+            get: name => (name === 'danger-op' ? {
+              name: 'danger-op',
+              approval: 'required',
+              description: 'danger',
+              inputSchema: { type: 'object' },
+              execute: async () => {
+                await delay(15);
+                executed.push(Date.now());
+                return { ok: true };
+              },
+            } : undefined),
+          };
+          const tools = { get: () => undefined };
+          const agents = { get: name => (name === 'ops' ? { name: 'ops', skills: ['danger-op'], tools: [] } : undefined) };
+          const planner = {
+            async plan(messages) {
+              if (messages.some(m => m.role === 'tool')) {
+                return { planner: 'langchain', finalAnswer: 'approved-once' };
+              }
+              return {
+                planner: 'langchain',
+                toolCalls: [{ id: 'tc-race', name: 'danger-op', args: {} }],
+              };
+            },
+          };
+          const config = { get: key => (key === 'agentConfig.threadEnabled' ? false : undefined) };
+          const trace = new TraceService(store);
+          return new LangGraphOrchestratorService(
+            agents,
+            skills,
+            tools,
+            planner,
+            new ExecutorService(skills, tools, config),
+            trace,
+            new ThreadService(config),
+            new CheckpointService({ async load() { return null; }, async save() {} }),
+            { check: () => ({ safe: true }) },
+            config,
+          );
+        };
+
+        const orchA = makeOrchestrator(storeA);
+        const orchB = makeOrchestrator(storeB);
+        try {
+          const paused = await orchA.run('ops', 'go', undefined, undefined, { scope: 'race-scope' });
+          assert.equal(paused.status, 'waiting_approval', `${label}: expected waiting_approval`);
+          const approvalId = paused.approval.id;
+
+          const [resA, resB] = await Promise.allSettled([
+            orchA.decide(paused.runId, approvalId, true, { scope: 'race-scope', approve: true }),
+            orchB.decide(paused.runId, approvalId, true, { scope: 'race-scope', approve: true }),
+          ]);
+
+          const fulfilled = [resA, resB].filter(r => r.status === 'fulfilled');
+          const rejected = [resA, resB].filter(r => r.status === 'rejected');
+          assert.equal(fulfilled.length, 1, `${label}: expected exactly 1 approval to succeed`);
+          assert.equal(rejected.length, 1, `${label}: expected exactly 1 approval to be rejected`);
+          assert.equal(rejected[0].reason.status, 409, `${label}: duplicate approval must return 409`);
+
+          let finalRun;
+          for (let i = 0; i < 80; i++) {
+            finalRun = await orchA.find(paused.runId, { scope: 'race-scope' });
+            if (finalRun?.status === 'succeeded') break;
+            await delay(15);
+          }
+          assert.equal(finalRun.status, 'succeeded', `${label}: run should succeed`);
+          assert.equal(finalRun.output, 'approved-once');
+          assert.equal(executed.length, 1, `${label}: skill must execute exactly once, got ${executed.length}`);
+          assert.equal(finalRun.steps.filter(s => s.type === 'approval').length, 1);
+          assert.equal(finalRun.steps.filter(s => s.type === 'skill').length, 1);
+        } finally {
+          orchA.onModuleDestroy();
+          orchB.onModuleDestroy();
+        }
+      } finally {
+        await cleanup?.();
+      }
+    };
+
+    await Promise.all([
+      // 1) 共享自定义延迟 TraceStore（仅实现 load/save）
+      runConcurrentApprovalScenario('shared-delayed-memory-store', async () => {
+        const records = new Map();
+        const sharedStore = {
+          async load(id) {
+            await delay(15);
+            return records.has(id) ? structuredClone(records.get(id)) : null;
+          },
+          async save(run) {
+            await delay(15);
+            records.set(run.runId, structuredClone(run));
+          },
+        };
+        return { storeA: sharedStore, storeB: sharedStore };
+      }),
+
+      // 2) 两个独立 RedisTraceStore 共享带延迟的 Redis 客户端
+      runConcurrentApprovalScenario('redis-trace-store', async () => {
+        const rawRedis = createFakeRedis();
+        const delayedRedis = {
+          ...rawRedis,
+          async get(key) { await delay(15); return rawRedis.get(key); },
+          async set(key, value, ...args) { await delay(15); return rawRedis.set(key, value, ...args); },
+        };
+        return {
+          storeA: new RedisTraceStore(delayedRedis, { namespace: 'race-redis' }),
+          storeB: new RedisTraceStore(delayedRedis, { namespace: 'race-redis' }),
+        };
+      }),
+
+      // 3) 两个独立 MysqlTraceStore 共享带延迟的 MySQL 连接
+      runConcurrentApprovalScenario('mysql-trace-store', async () => {
+        const rawMysql = createFakeMysqlKnex();
+        const delayedMysql = (table) => {
+          const b = rawMysql(table);
+          const origFirst = b.first.bind(b);
+          b.first = async (...args) => { await delay(15); return origFirst(...args); };
+          return b;
+        };
+        delayedMysql.client = rawMysql.client;
+        delayedMysql.raw = async (sql, bindings) => {
+          if (String(sql).includes('INSERT INTO')) await delay(15);
+          return rawMysql.raw(sql, bindings);
+        };
+        delayedMysql.transaction = async fn => fn(delayedMysql);
+        return {
+          storeA: new MysqlTraceStore(delayedMysql, 'race-mysql'),
+          storeB: new MysqlTraceStore(delayedMysql, 'race-mysql'),
+        };
+      }),
+
+      // 4) 两个独立 FileTraceStore 指向同一磁盘目录并带读取/写入延迟
+      runConcurrentApprovalScenario('file-trace-store', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'p1-file-race-'));
+        class DelayedFileTraceStore extends FileTraceStore {
+          async load(id) { await delay(15); return super.load(id); }
+          async save(run) { await delay(15); return super.save(run); }
+        }
+        return {
+          storeA: new DelayedFileTraceStore(dir),
+          storeB: new DelayedFileTraceStore(dir),
+          cleanup: () => rm(dir, { recursive: true, force: true }),
+        };
+      }),
+    ]);
+  });
+
+  it('回归(P1-1 MySQL COMMIT 延迟): 真实 Knex mysql2 事务在 COMMIT 延迟 200ms 时必须在提交完成后才 RELEASE_LOCK 且使用 FOR UPDATE，绝不重复领取', async () => {
+    const knex = require('knex');
+    const committedRows = new Map();
+    const advisoryLocks = new Map(); // lockName -> connId
+    const sqlTimeline = [];
+    let nextConnId = 1;
+
+    const createRealKnexWithMvccMysql = (poolMax = 4) => {
+      const db = knex({
+        client: 'mysql2',
+        connection: { host: '127.0.0.1', user: 'test', database: 'test' },
+        pool: { min: 1, max: poolMax },
+      });
+
+      db.client.acquireRawConnection = async () => {
+        const connId = nextConnId++;
+        let inTx = false;
+        let txBuffer = null;
+
+        return {
+          _connId: connId,
+          _fatalError: null,
+          removeAllListeners() {},
+          end(cb) {
+            for (const [name, owner] of [...advisoryLocks.entries()]) {
+              if (owner === connId) advisoryLocks.delete(name);
+            }
+            cb?.(null);
+          },
+          query(queryOptions, bindings = [], cb) {
+            const sql = String(queryOptions.sql || '').trim();
+            void (async () => {
+              try {
+                if (/^BEGIN\b/i.test(sql)) {
+                  inTx = true;
+                  txBuffer = new Map();
+                  sqlTimeline.push({ connId, op: 'BEGIN', sql });
+                  cb(null, [], []);
+                  return;
+                }
+                if (/^COMMIT\b/i.test(sql)) {
+                  sqlTimeline.push({ connId, op: 'COMMIT_START', sql });
+                  // 人为模拟真实 MySQL COMMIT 200ms 延迟：提交完成前其他连接绝对看不到未提交写入
+                  await delay(200);
+                  if (txBuffer) {
+                    for (const [pk, row] of txBuffer.entries()) {
+                      committedRows.set(pk, row);
+                    }
+                  }
+                  inTx = false;
+                  txBuffer = null;
+                  sqlTimeline.push({ connId, op: 'COMMIT_END', sql });
+                  cb(null, [], []);
+                  return;
+                }
+                if (/^ROLLBACK\b/i.test(sql)) {
+                  inTx = false;
+                  txBuffer = null;
+                  sqlTimeline.push({ connId, op: 'ROLLBACK', sql });
+                  cb(null, [], []);
+                  return;
+                }
+                if (/SELECT GET_LOCK/i.test(sql)) {
+                  const lockName = bindings[0];
+                  while (advisoryLocks.has(lockName) && advisoryLocks.get(lockName) !== connId) {
+                    await delay(5);
+                  }
+                  advisoryLocks.set(lockName, connId);
+                  sqlTimeline.push({ connId, op: 'GET_LOCK', lockName });
+                  cb(null, [{ acquired: 1 }], []);
+                  return;
+                }
+                if (/SELECT RELEASE_LOCK/i.test(sql)) {
+                  const lockName = bindings[0];
+                  const released = advisoryLocks.get(lockName) === connId ? 1 : 0;
+                  if (released) advisoryLocks.delete(lockName);
+                  sqlTimeline.push({ connId, op: 'RELEASE_LOCK', lockName, released });
+                  cb(null, [{ released }], []);
+                  return;
+                }
+                if (/^select\b/i.test(sql) && /flico_ai_traces/i.test(sql)) {
+                  const [nsKey, runId] = bindings;
+                  const pk = `${nsKey}:${runId}`;
+                  const row = (inTx && txBuffer?.has(pk)) ? txBuffer.get(pk) : committedRows.get(pk);
+                  sqlTimeline.push({ connId, op: 'SELECT', forUpdate: /\bfor update\b/i.test(sql) });
+                  cb(null, row ? [{ payload: row.payload }] : [], []);
+                  return;
+                }
+                if (/^INSERT INTO\b/i.test(sql) && /flico_ai_traces/i.test(sql)) {
+                  const [namespace_key, run_id, scope_key, agent, status, created_at, updated_at, payload] = bindings;
+                  const pk = `${namespace_key}:${run_id}`;
+                  const row = { namespace_key, run_id, scope_key, agent, status, created_at, updated_at, payload };
+                  if (inTx && txBuffer) {
+                    txBuffer.set(pk, row);
+                  } else {
+                    committedRows.set(pk, row);
+                  }
+                  sqlTimeline.push({ connId, op: 'UPSERT', status });
+                  cb(null, { affectedRows: 1 }, []);
+                  return;
+                }
+                cb(null, [], []);
+              } catch (err) {
+                cb(err);
+              }
+            })();
+          },
+        };
+      };
+
+      return db;
+    };
+
+    const dbA = createRealKnexWithMvccMysql(2);
+    const dbB = createRealKnexWithMvccMysql(2);
+    const dbSinglePool = createRealKnexWithMvccMysql(1);
+    try {
+      const storeA = new MysqlTraceStore(dbA, 'commit-delay-ns');
+      const storeB = new MysqlTraceStore(dbB, 'commit-delay-ns');
+      const runId = 'run-commit-race';
+      await storeA.save({
+        runId,
+        agent: 'ops',
+        input: 'go',
+        output: '',
+        steps: [],
+        threadId: 't-1',
+        status: 'waiting_approval',
+        approval: { id: 'appr-1', kind: 'skill', name: 'danger', input: {} },
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      });
+
+      sqlTimeline.length = 0;
+
+      const tryClaim = async (store, winnerTag) => {
+        try {
+          await store.update(runId, (record) => {
+            if (record.status !== 'waiting_approval' || record.approval?.id !== 'appr-1') {
+              const err = new Error('already claimed');
+              err.status = 409;
+              throw err;
+            }
+            record.status = 'queued';
+            record.workerId = winnerTag;
+            delete record.approval;
+          });
+          return 'claimed';
+        } catch (err) {
+          if (err.status === 409) return 'conflict';
+          throw err;
+        }
+      };
+
+      const outcomes = await Promise.all([
+        tryClaim(storeA, 'worker-A'),
+        tryClaim(storeB, 'worker-B'),
+      ]);
+
+      // 关键断言：即使 COMMIT 延迟 200ms，也绝对只能 1 个成功、1 个冲突（绝不出现 ['claimed', 'claimed']）
+      assert.deepEqual([...outcomes].sort(), ['claimed', 'conflict']);
+
+      // 校验第一条获胜连接的精确顺序：GET_LOCK -> BEGIN -> SELECT FOR UPDATE -> UPSERT -> COMMIT_START -> COMMIT_END -> RELEASE_LOCK
+      const firstGetIdx = sqlTimeline.findIndex(e => e.op === 'GET_LOCK');
+      const firstConn = sqlTimeline[firstGetIdx].connId;
+      const firstConnEvents = sqlTimeline.filter(e => e.connId === firstConn);
+      assert.deepEqual(
+        firstConnEvents.map(e => e.op),
+        ['GET_LOCK', 'BEGIN', 'SELECT', 'UPSERT', 'COMMIT_START', 'COMMIT_END', 'RELEASE_LOCK'],
+      );
+      assert.equal(firstConnEvents.find(e => e.op === 'SELECT').forUpdate, true);
+
+      // 第二条连接只能在第一条连接 COMMIT_END 且 RELEASE_LOCK 之后才能获得 GET_LOCK，且报错后 ROLLBACK 先于 RELEASE_LOCK
+      const firstCommitEndIdx = sqlTimeline.findIndex(e => e.connId === firstConn && e.op === 'COMMIT_END');
+      const firstReleaseIdx = sqlTimeline.findIndex(e => e.connId === firstConn && e.op === 'RELEASE_LOCK');
+      const secondGetIdx = sqlTimeline.findIndex(e => e.connId !== firstConn && e.op === 'GET_LOCK');
+      assert.ok(firstCommitEndIdx < firstReleaseIdx, 'RELEASE_LOCK 必须在 COMMIT_END 之后');
+      assert.ok(firstReleaseIdx < secondGetIdx, '另一副本只能在 RELEASE_LOCK 之后拿到 GET_LOCK');
+
+      const secondConn = sqlTimeline[secondGetIdx].connId;
+      const secondConnEvents = sqlTimeline.filter(e => e.connId === secondConn);
+      assert.deepEqual(
+        secondConnEvents.map(e => e.op),
+        ['GET_LOCK', 'BEGIN', 'SELECT', 'ROLLBACK', 'RELEASE_LOCK'],
+      );
+      assert.equal(advisoryLocks.size, 0, '结束后不应残留任何会话锁');
+
+      // 校验单连接池 (pool.max = 1) 下 update() 复用同一连接不死锁
+      const singleStore = new MysqlTraceStore(dbSinglePool, 'commit-delay-ns');
+      const updated = await singleStore.update(runId, (rec) => {
+        rec.status = 'succeeded';
+      });
+      assert.equal(updated.status, 'succeeded');
+      assert.equal(advisoryLocks.size, 0);
+    } finally {
+      await dbA.destroy();
+      await dbB.destroy();
+      await dbSinglePool.destroy();
+    }
+  });
+
+  it('回归(P1-3): 任务在副本 A 运行时建立 SSE 订阅，暂停审批后由副本 B 恢复或取消，A 的原 SSE 连接均能收到完成事件', async () => {
+    const fixture = await mkdtemp(join(tmpdir(), 'p1-sse-handoff-'));
+    const sharedRedis = createFakeRedis();
+
+    const createPod = async (podName) => {
+      const app = await NestFactory.create(AppModule.register({
+        agentConfig: { threadEnabled: false },
+        ai: {
+          runtime: {
+            runLeaseTtlMs: 500,
+            remoteSubscribePollMs: 25,
+          },
+          store: {
+            trace: { driver: 'redis', namespace: 'sse-handoff', client: sharedRedis },
+            memory: { driver: 'redis', namespace: 'sse-handoff', client: sharedRedis },
+            vector: { path: join(fixture, `${podName}-vector.json`) },
+          },
+          llm: {
+            default: 'mock',
+            models: {
+              mock: {
+                use: {
+                  async chat(messages) {
+                    const last = messages.at(-1);
+                    if (last.role === 'tool') {
+                      return { output: `completed-on-${podName}` };
+                    }
+                    // 留出时间窗口让客户端在运行态（本地活跃）期间完成订阅
+                    await delay(60);
+                    return {
+                      output: '',
+                      message: {
+                        role: 'assistant',
+                        content: null,
+                        tool_calls: [{ id: 'tc-sse', type: 'function', function: { name: 'gate-skill', arguments: '{}' } }],
+                      },
+                    };
+                  },
+                },
+              },
+            },
+          },
+        },
+      }), { logger: false, rawBody: true });
+      await app.init();
+      const gateSkill = {
+        name: 'gate-skill',
+        approval: 'required',
+        description: 'gate',
+        inputSchema: { type: 'object' },
+        execute: async () => ({ executedOn: podName }),
+      };
+      app.get(SkillScannerService).get = name => (name === 'gate-skill' ? gateSkill : undefined);
+      app.get(AgentScannerService).get = name => (name === 'gate-agent' ? { name: 'gate-agent', skills: ['gate-skill'], tools: [] } : undefined);
+      return app;
+    };
+
+    const podA = await createPod('podA');
+    const podB = await createPod('podB');
+    try {
+      const orchA = podA.get(LangGraphOrchestratorService);
+      const orchB = podB.get(LangGraphOrchestratorService);
+      const access = { scope: 'sse-team', approve: true };
+
+      // 场景 1：A 提交并立即在 A 订阅（本地活跃）-> A 进入 waiting_approval -> B 批准完成 -> A 原连接收到 done
+      const submitted = await orchA.submit('gate-agent', 'trigger-approve', undefined, access);
+      const events = [];
+      let resolveWaiting;
+      let resolveDone;
+      const waitingPromise = new Promise(resolve => { resolveWaiting = resolve; });
+      const donePromise = new Promise(resolve => { resolveDone = resolve; });
+
+      const unsub = await orchA.subscribe(submitted.runId, 0, access, (evt) => {
+        events.push(evt);
+        if (evt.event === 'status' && evt.data?.status === 'waiting_approval' && evt.data?.approval?.id) {
+          resolveWaiting(evt.data.approval.id);
+        }
+        if (evt.event === 'done') {
+          resolveDone(evt.data);
+        }
+      });
+
+      const approvalId = await waitingPromise;
+      await orchB.decide(submitted.runId, approvalId, true, access);
+
+      const donePayload = await Promise.race([
+        donePromise,
+        delay(3000).then(() => { throw new Error(`SSE on Pod A timed out waiting for done; received: ${events.map(e => e.event).join(',')}`); }),
+      ]);
+      unsub();
+
+      assert.equal(donePayload.data.status, 'succeeded');
+      assert.equal(donePayload.data.output, 'completed-on-podB');
+      assert.ok(events.some(e => e.event === 'start'));
+      assert.ok(events.some(e => e.event === 'step' && e.data?.step?.type === 'approval'));
+      assert.ok(events.some(e => e.event === 'step' && e.data?.step?.type === 'skill'));
+      assert.ok(events.some(e => e.event === 'status' && e.data?.status === 'waiting_approval'));
+      assert.ok(events.some(e => e.event === 'status' && e.data?.status === 'succeeded'));
+      assert.ok(events.some(e => e.event === 'done'));
+
+      // 场景 2：A 提交并在 A 订阅 -> A 暂停审批 -> B 取消 -> A 原连接同样收到 cancelled 和 done
+      const sub2 = await orchA.submit('gate-agent', 'trigger-cancel', undefined, access);
+      let resolveWait2;
+      let resolveDone2;
+      const wait2 = new Promise(resolve => { resolveWait2 = resolve; });
+      const done2 = new Promise(resolve => { resolveDone2 = resolve; });
+      const unsub2 = await orchA.subscribe(sub2.runId, 0, access, (evt) => {
+        if (evt.event === 'status' && evt.data?.status === 'waiting_approval') resolveWait2();
+        if (evt.event === 'done') resolveDone2(evt.data);
+      });
+      await wait2;
+      await orchB.cancel(sub2.runId, access);
+      const cancelledPayload = await Promise.race([
+        done2,
+        delay(3000).then(() => { throw new Error('SSE on Pod A timed out waiting for cross-replica cancel done'); }),
+      ]);
+      unsub2();
+      assert.equal(cancelledPayload.data.status, 'cancelled');
+    } finally {
+      await podA.close();
+      await podB.close();
+      await rm(fixture, { recursive: true, force: true });
     }
   });
 });

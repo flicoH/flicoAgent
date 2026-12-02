@@ -327,5 +327,342 @@ describe('E14 LLM-as-a-Judge 评测、多模型对比与 Cron/Webhook 触发器'
         await rm(root, { recursive: true, force: true });
       }
     });
+
+    it('G02 + G03 修复回归：禁止跨租户覆盖同名触发器，且 Cron/Webhook 执行完整保留原调用方 ragFilter、keyId、userId 与 quota', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'flico-g02-g03-'));
+      let app;
+      try {
+        const { ToolRegistryService } = require('../../dist/ai/tool/tool-registry.service');
+        const { QuotaService } = require('../../dist/ai/governance/quota.service');
+        const { LangGraphOrchestratorService } = require('../../dist/ai/runtime/langgraph/langgraph-orchestrator.service');
+
+        const observedContexts = [];
+        const observedAccesses = [];
+
+        const mockProvider = {
+          async chat(messages) {
+            const hasTool = messages.some(m => m.role === 'tool');
+            if (!hasTool) {
+              return {
+                output: '',
+                usage: { inputTokens: 15, outputTokens: 10, totalTokens: 25 },
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [{
+                    id: 'call_ctx_1',
+                    type: 'function',
+                    function: { name: 'inspect-ctx', arguments: '{}' },
+                  }],
+                },
+              };
+            }
+            return {
+              output: 'trigger-run-ok',
+              usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+              message: { role: 'assistant', content: 'trigger-run-ok' },
+            };
+          },
+        };
+
+        app = await NestFactory.create(AppModule.register({
+          ai: {
+            llm: { default: 'mock', models: { mock: { use: mockProvider } } },
+            store: {
+              trace: join(root, 'trace'),
+              memory: join(root, 'memory'),
+              vector: join(root, 'vector.json'),
+            },
+            quota: {
+              enabled: true,
+              default: { dailyTokens: 10_000 },
+              keys: {
+                keyA: { dailyTokens: 500 },
+              },
+            },
+            access: {
+              keys: {
+                keyA: {
+                  secret: 'sec-tenant-a',
+                  scope: 'tenant-a',
+                  userId: 'alice-fin',
+                  ingest: true,
+                  agents: ['ops-bot'],
+                  ragFilter: { department: 'finance' },
+                  quota: { dailyTokens: 500 },
+                },
+                keyB: {
+                  secret: 'sec-tenant-b',
+                  scope: 'tenant-b',
+                  userId: 'bob-ops',
+                  ingest: true,
+                  agents: ['ops-bot'],
+                },
+              },
+            },
+            triggers: {
+              enabled: true,
+              tickIntervalMs: 60_000,
+            },
+          },
+        }), { logger: false, rawBody: true });
+        await app.init();
+
+        app.get(ToolRegistryService).register({
+          name: 'inspect-ctx',
+          description: 'capture runtime context',
+          source: 'builtin',
+          inputSchema: { type: 'object', properties: {} },
+          async execute(_args, ctx) {
+            observedContexts.push({
+              scope: ctx?.scope,
+              ragFilter: ctx?.ragFilter,
+            });
+            return { ok: true };
+          },
+        });
+        app.get(AgentScannerService).agents.set('ops-bot', {
+          name: 'ops-bot',
+          skills: [],
+          tools: ['inspect-ctx'],
+        });
+
+        const orchestrator = app.get(LangGraphOrchestratorService);
+        const origRun = orchestrator.run.bind(orchestrator);
+        orchestrator.run = async (agentName, input, emitOrThreadId, threadId, access) => {
+          observedAccesses.push(access ? { ...access } : undefined);
+          return origRun(agentName, input, emitOrThreadId, threadId, access);
+        };
+
+        // 1) A 创建动态 Cron 与 Webhook（同时尝试在 body 中夹带伪造 scope/ragFilter，非管理员应被强制覆盖为自身上下文）
+        const cronBodyA = {
+          id: 'shared-cron-id',
+          agent: 'ops-bot',
+          schedule: '*/5 * * * *',
+          input: 'cron-from-a',
+          async: false,
+          scope: 'tenant-b',
+          ragFilter: { department: 'hr' },
+        };
+        const createCronA = await dispatch(
+          app, 'POST', '/api/ai/triggers/cron',
+          signRequest('keyA', 'sec-tenant-a', 'POST', '/api/ai/triggers/cron', cronBodyA),
+          cronBodyA,
+        );
+        assert.equal(createCronA.status, 201);
+
+        const hookBodyA = {
+          id: 'shared-hook-id',
+          agent: 'ops-bot',
+          secret: 'wh-sec-a',
+          async: false,
+        };
+        const createHookA = await dispatch(
+          app, 'POST', '/api/ai/triggers/webhooks',
+          signRequest('keyA', 'sec-tenant-a', 'POST', '/api/ai/triggers/webhooks', hookBodyA),
+          hookBodyA,
+        );
+        assert.equal(createHookA.status, 201);
+
+        // 2) G02：租户 B 提交相同 ID 覆盖 A 的 Cron / Webhook -> 必须返回 403，且 A 的触发器完好无损
+        const hijackCronB = {
+          id: 'shared-cron-id',
+          agent: 'ops-bot',
+          schedule: '*/10 * * * *',
+          input: 'hijacked-by-b',
+          async: false,
+        };
+        const hijackCronRes = await dispatch(
+          app, 'POST', '/api/ai/triggers/cron',
+          signRequest('keyB', 'sec-tenant-b', 'POST', '/api/ai/triggers/cron', hijackCronB),
+          hijackCronB,
+        );
+        assert.equal(hijackCronRes.status, 403);
+
+        const hijackHookB = {
+          id: 'shared-hook-id',
+          agent: 'ops-bot',
+          secret: 'wh-sec-b',
+          async: false,
+        };
+        const hijackHookRes = await dispatch(
+          app, 'POST', '/api/ai/triggers/webhooks',
+          signRequest('keyB', 'sec-tenant-b', 'POST', '/api/ai/triggers/webhooks', hijackHookB),
+          hijackHookB,
+        );
+        assert.equal(hijackHookRes.status, 403);
+
+        const listA = JSON.parse((await dispatch(
+          app, 'GET', '/api/ai/triggers',
+          signRequest('keyA', 'sec-tenant-a', 'GET', '/api/ai/triggers'),
+        )).body).data;
+        assert.deepEqual(listA.cron.map(c => c.id), ['shared-cron-id']);
+        assert.equal(listA.cron[0].input, 'cron-from-a');
+        assert.deepEqual(listA.webhooks.map(w => w.id), ['shared-hook-id']);
+
+        const listB = JSON.parse((await dispatch(
+          app, 'GET', '/api/ai/triggers',
+          signRequest('keyB', 'sec-tenant-b', 'GET', '/api/ai/triggers'),
+        )).body).data;
+        assert.deepEqual(listB.cron, []);
+        assert.deepEqual(listB.webhooks, []);
+
+        // 3) G03：触发 Cron 与 HMAC Webhook，验证完整保留 ragFilter、keyId、userId、quota 与 scope
+        const fireCronRes = await dispatch(
+          app, 'POST', '/api/ai/triggers/cron/shared-cron-id/fire',
+          signRequest('keyA', 'sec-tenant-a', 'POST', '/api/ai/triggers/cron/shared-cron-id/fire'),
+        );
+        assert.equal(fireCronRes.status, 201);
+        assert.equal(JSON.parse(fireCronRes.body).data.status, 'succeeded');
+
+        const whPayload = { event: 'invoice', amount: 99 };
+        const whSig = 'sha256=' + createHmac('sha256', 'wh-sec-a').update(JSON.stringify(whPayload)).digest('hex');
+        const fireHookRes = await dispatch(
+          app, 'POST', '/api/ai/triggers/webhooks/shared-hook-id',
+          { 'x-webhook-signature': whSig },
+          whPayload,
+        );
+        assert.equal(fireHookRes.status, 202);
+        assert.equal(JSON.parse(fireHookRes.body).data.status, 'succeeded');
+
+        assert.equal(observedAccesses.length, 2);
+        for (const acc of observedAccesses) {
+          assert.equal(acc.scope, 'tenant-a');
+          assert.equal(acc.keyId, 'keyA');
+          assert.equal(acc.userId, 'alice-fin');
+          assert.deepEqual(acc.ragFilter, { department: 'finance' });
+          assert.deepEqual(acc.quota, { dailyTokens: 500 });
+          assert.deepEqual(acc.agents, ['ops-bot']);
+        }
+
+        // 工具执行上下文同样收到部门过滤条件
+        assert.equal(observedContexts.length, 2);
+        for (const ctx of observedContexts) {
+          assert.equal(ctx.scope, 'tenant-a');
+          assert.deepEqual(ctx.ragFilter, [{ department: 'finance' }]);
+        }
+
+        // 计费准确归属到原调用方 key:keyA（两次执行共 40 + 40 = 80 tokens）
+        const quotaSvc = app.get(QuotaService);
+        const keyAUsage = await quotaSvc.getUsageForSubject('key:keyA');
+        assert.equal(keyAUsage.tokens, 80);
+
+        // 同时验证业务会话身份（Mode B）的 department 与 roles 也会在触发器执行中保留
+        const triggerService = app.get(TriggerService);
+        triggerService.upsertCronTrigger(
+          { id: 'mode-b-cron', agent: 'ops-bot', schedule: '*/5 * * * *', input: 'mode-b', async: false },
+          {
+            scope: 'tenant-a',
+            userId: 'biz-user-1',
+            department: 'finance',
+            roles: ['auditor'],
+            ragFilter: { department: 'finance' },
+            ingest: true,
+            agents: ['ops-bot'],
+          },
+        );
+        await triggerService.fireCronTrigger('mode-b-cron', { scope: 'tenant-a', ingest: true });
+        const modeBAccess = observedAccesses.at(-1);
+        assert.equal(modeBAccess.userId, 'biz-user-1');
+        assert.equal(modeBAccess.department, 'finance');
+        assert.deepEqual(modeBAccess.roles, ['auditor']);
+        assert.deepEqual(modeBAccess.ragFilter, { department: 'finance' });
+      } finally {
+        await app?.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it('H07 修复回归：异步 Cron 在后台任务完成前持续计入 activeRuns 并严格执行 maxConcurrentRuns 限制', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'flico-h07-cron-'));
+      let app;
+      let releaseFirstRun;
+      let resolveFirstStarted;
+      const firstRunStarted = new Promise((resolve) => {
+        resolveFirstStarted = resolve;
+      });
+      let modelCalls = 0;
+
+      try {
+        const mockProvider = {
+          async chat() {
+            modelCalls++;
+            if (modelCalls === 1) {
+              resolveFirstStarted();
+              await new Promise((resolve) => {
+                releaseFirstRun = resolve;
+              });
+            }
+            return { output: `cron-done-${modelCalls}` };
+          },
+        };
+
+        app = await NestFactory.create(AppModule.register({
+          ai: {
+            llm: { default: 'mock', models: { mock: { use: mockProvider } } },
+            store: {
+              trace: join(root, 'trace'),
+              memory: join(root, 'memory'),
+              vector: join(root, 'vector.json'),
+            },
+            triggers: {
+              enabled: false,
+              cron: [
+                {
+                  id: 'async-single',
+                  agent: 'ops-bot',
+                  schedule: '* * * * *',
+                  input: 'run async job',
+                  async: true,
+                  maxConcurrentRuns: 1,
+                },
+              ],
+            },
+          },
+        }), { logger: false, rawBody: true });
+        await app.init();
+
+        app.get(AgentScannerService).agents.set('ops-bot', { name: 'ops-bot', skills: [], tools: [] });
+        const triggerService = app.get(TriggerService);
+
+        // 1) 首次触发：提交后台任务后，activeRuns 保持为 1
+        const first = await triggerService.fireCronTrigger('async-single');
+        assert.equal(first.status, 'submitted');
+        assert.ok(first.runId);
+        assert.equal(triggerService.listTriggers().cron[0].activeRuns, 1);
+
+        // 2) 后台任务进入模型执行且尚未结束前再次触发：严格命中 maxConcurrentRuns=1 被跳过
+        await firstRunStarted;
+        const second = await triggerService.fireCronTrigger('async-single');
+        assert.equal(second.status, 'skipped');
+        assert.match(second.reason, /activeRuns \(1\).*maxConcurrentRuns \(1\)/);
+        assert.equal(triggerService.listTriggers().cron[0].activeRuns, 1);
+        assert.equal(modelCalls, 1);
+
+        // 3) 释放首个后台任务并等待完成 -> activeRuns 自动归零，允许下一次提交
+        releaseFirstRun();
+        for (let i = 0; i < 60; i++) {
+          if (triggerService.listTriggers().cron[0].activeRuns === 0) break;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(triggerService.listTriggers().cron[0].activeRuns, 0);
+
+        const third = await triggerService.fireCronTrigger('async-single');
+        assert.equal(third.status, 'submitted');
+        assert.notEqual(third.runId, first.runId);
+
+        for (let i = 0; i < 60; i++) {
+          if (triggerService.listTriggers().cron[0].activeRuns === 0) break;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(triggerService.listTriggers().cron[0].activeRuns, 0);
+        assert.equal(modelCalls, 2);
+      } finally {
+        releaseFirstRun?.();
+        await new Promise(resolve => setTimeout(resolve, 30));
+        await app?.close();
+        await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+      }
+    });
   });
 });

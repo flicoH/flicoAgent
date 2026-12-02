@@ -23,6 +23,7 @@ export interface RedisLikeClient {
   zrevrange?(key: string, start: number, stop: number): Promise<string[]>;
   zrem?(key: string, ...members: string[]): Promise<unknown>;
   expire?(key: string, seconds: number): Promise<unknown>;
+  pexpire?(key: string, milliseconds: number): Promise<unknown>;
 }
 
 export interface RedisStoreCommonOptions {
@@ -34,6 +35,14 @@ export interface RedisStoreCommonOptions {
 const RELEASE_LOCK_LUA = `
 if redis.call("get", KEYS[1]) == ARGV[1] then
   return redis.call("del", KEYS[1])
+else
+  return 0
+end
+`;
+
+const RENEW_LOCK_LUA = `
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("pexpire", KEYS[1], ARGV[2])
 else
   return 0
 end
@@ -54,15 +63,29 @@ function sleep(ms: number): Promise<void> {
 export class RedisTraceStore implements TraceStore {
   private readonly keyPrefix: string;
   private readonly ttlMs?: number;
+  private readonly lockTtlMs: number;
+  private readonly lockTimeoutMs: number;
+  private readonly lockRenewIntervalMs: number;
 
   constructor(
     private readonly client: RedisLikeClient,
-    options: RedisStoreCommonOptions = {},
+    options: RedisStoreCommonOptions & {
+      lockTtlMs?: number;
+      lockTimeoutMs?: number;
+      lockRenewIntervalMs?: number;
+    } = {},
   ) {
     const base = options.prefix ?? 'flico';
     const ns = options.namespace ?? 'default';
     this.keyPrefix = `${base}:trace:${ns}`;
     this.ttlMs = typeof options.ttlMs === 'number' && options.ttlMs > 0 ? Math.floor(options.ttlMs) : undefined;
+    this.lockTtlMs = Math.max(50, Math.floor(options.lockTtlMs ?? 30_000));
+    this.lockTimeoutMs = Math.max(100, Math.floor(options.lockTimeoutMs ?? 15_000));
+    const defaultRenew = Math.max(20, Math.floor(this.lockTtlMs / 3));
+    const configuredRenew = typeof options.lockRenewIntervalMs === 'number' && options.lockRenewIntervalMs > 0
+      ? Math.floor(options.lockRenewIntervalMs)
+      : defaultRenew;
+    this.lockRenewIntervalMs = Math.min(configuredRenew, Math.max(20, Math.floor(this.lockTtlMs / 2)));
   }
 
   async save(run: TraceRun): Promise<void> {
@@ -85,10 +108,97 @@ export class RedisTraceStore implements TraceStore {
   }
 
   async load(runId: string): Promise<TraceRun | null> {
-    const cleanId = typeof runId === 'string' ? decodeURIComponent(runId).replace(/^\{|\}$/g, '').trim() : '';
+    const cleanId = this.normalizeRunId(runId);
     if (!cleanId) return null;
     const raw = await this.client.get(`${this.keyPrefix}:run:${cleanId}`);
     return raw ? (JSON.parse(raw) as TraceRun) : null;
+  }
+
+  async withRunLock<T>(runId: string, task: () => Promise<T>): Promise<T> {
+    const cleanId = this.normalizeRunId(runId);
+    if (!cleanId) {
+      throw new Error('Invalid trace runId');
+    }
+    const lockKey = `${this.keyPrefix}:lock:${sha256(cleanId)}`;
+    const token = randomUUID();
+    const deadline = Date.now() + this.lockTimeoutMs;
+
+    let acquired = false;
+    while (Date.now() <= deadline) {
+      const res = await this.client.set(lockKey, token, 'PX', this.lockTtlMs, 'NX');
+      if (res === 'OK' || res === true) {
+        acquired = true;
+        break;
+      }
+      await sleep(10);
+    }
+    if (!acquired) {
+      throw new Error(`Timed out waiting for Redis trace lock "${cleanId}"`);
+    }
+
+    let stopped = false;
+    let inFlightRenew: Promise<void> | undefined;
+    const renewLock = async (): Promise<void> => {
+      if (stopped) return;
+      try {
+        if (typeof this.client.eval === 'function') {
+          await this.client.eval(RENEW_LOCK_LUA, 1, lockKey, token, String(this.lockTtlMs));
+        } else {
+          const current = await this.client.get(lockKey);
+          if (current !== token) {
+            return;
+          }
+          if (typeof this.client.pexpire === 'function') {
+            await this.client.pexpire(lockKey, this.lockTtlMs);
+          } else {
+            await this.client.set(lockKey, token, 'PX', this.lockTtlMs, 'XX');
+          }
+        }
+      } catch {
+        // 单次续租网络抖动不主动中断，下个周期继续尝试续期
+      }
+    };
+
+    const renewTimer = setInterval(() => {
+      if (stopped || inFlightRenew) return;
+      inFlightRenew = renewLock().finally(() => {
+        inFlightRenew = undefined;
+      });
+    }, this.lockRenewIntervalMs);
+    renewTimer.unref?.();
+
+    try {
+      return await task();
+    } finally {
+      stopped = true;
+      clearInterval(renewTimer);
+      if (inFlightRenew) {
+        await inFlightRenew.catch(() => undefined);
+      }
+      if (typeof this.client.eval === 'function') {
+        await this.client.eval(RELEASE_LOCK_LUA, 1, lockKey, token).catch(() => undefined);
+      } else {
+        const current = await this.client.get(lockKey).catch(() => null);
+        if (current === token) {
+          await this.client.del(lockKey).catch(() => undefined);
+        }
+      }
+    }
+  }
+
+  async update(
+    runId: string,
+    updater: (run: TraceRun) => TraceRun | void | Promise<TraceRun | void>,
+  ): Promise<TraceRun | null> {
+    return this.withRunLock(runId, async () => {
+      const run = await this.load(runId);
+      if (!run) {
+        return null;
+      }
+      const next = (await updater(run)) ?? run;
+      await this.save(next);
+      return next;
+    });
   }
 
   async list(query: TraceListQuery): Promise<TraceRun[]> {
@@ -115,6 +225,10 @@ export class RedisTraceStore implements TraceStore {
     }
     return matched.slice(offset, offset + limit);
   }
+
+  private normalizeRunId(runId: string): string {
+    return typeof runId === 'string' ? decodeURIComponent(runId).replace(/^\{|\}$/g, '').trim() : '';
+  }
 }
 
 export class RedisMemoryStore implements MemoryStore {
@@ -122,17 +236,27 @@ export class RedisMemoryStore implements MemoryStore {
   private readonly ttlMs?: number;
   private readonly lockTtlMs: number;
   private readonly lockTimeoutMs: number;
+  private readonly lockRenewIntervalMs: number;
 
   constructor(
     private readonly client: RedisLikeClient,
-    options: RedisStoreCommonOptions & { lockTtlMs?: number; lockTimeoutMs?: number } = {},
+    options: RedisStoreCommonOptions & {
+      lockTtlMs?: number;
+      lockTimeoutMs?: number;
+      lockRenewIntervalMs?: number;
+    } = {},
   ) {
     const base = options.prefix ?? 'flico';
     const ns = options.namespace ?? 'default';
     this.keyPrefix = `${base}:memory:${ns}`;
     this.ttlMs = typeof options.ttlMs === 'number' && options.ttlMs > 0 ? Math.floor(options.ttlMs) : undefined;
-    this.lockTtlMs = Math.max(1000, Math.floor(options.lockTtlMs ?? 60_000));
+    this.lockTtlMs = Math.max(50, Math.floor(options.lockTtlMs ?? 60_000));
     this.lockTimeoutMs = Math.max(100, Math.floor(options.lockTimeoutMs ?? 30_000));
+    const defaultRenew = Math.max(20, Math.floor(this.lockTtlMs / 3));
+    const configuredRenew = typeof options.lockRenewIntervalMs === 'number' && options.lockRenewIntervalMs > 0
+      ? Math.floor(options.lockRenewIntervalMs)
+      : defaultRenew;
+    this.lockRenewIntervalMs = Math.min(configuredRenew, Math.max(20, Math.floor(this.lockTtlMs / 2)));
   }
 
   async save(checkpoint: ThreadCheckpoint): Promise<void> {
@@ -191,6 +315,7 @@ export class RedisMemoryStore implements MemoryStore {
         if (checkpoint.scope !== query.scope) continue;
         if (query.agent !== undefined && checkpoint.agent !== query.agent) continue;
         if (query.agents && checkpoint.agent && !query.agents.includes(checkpoint.agent)) continue;
+        if (query.agents && Array.isArray(checkpoint.agents) && checkpoint.agents.some(name => !query.agents!.includes(name))) continue;
         matched.push(checkpoint);
         if (matched.length >= targetCount) break;
       }
@@ -234,9 +359,45 @@ export class RedisMemoryStore implements MemoryStore {
       throw new Error(`Timed out waiting for Redis thread lock "${threadId}"`);
     }
 
+    let stopped = false;
+    let inFlightRenew: Promise<void> | undefined;
+    const renewLock = async (): Promise<void> => {
+      if (stopped) return;
+      try {
+        if (typeof this.client.eval === 'function') {
+          await this.client.eval(RENEW_LOCK_LUA, 1, lockKey, token, String(this.lockTtlMs));
+        } else {
+          const current = await this.client.get(lockKey);
+          if (current !== token) {
+            return;
+          }
+          if (typeof this.client.pexpire === 'function') {
+            await this.client.pexpire(lockKey, this.lockTtlMs);
+          } else {
+            await this.client.set(lockKey, token, 'PX', this.lockTtlMs, 'XX');
+          }
+        }
+      } catch {
+        // 单次续租网络抖动不主动中断任务，下个周期继续尝试续期
+      }
+    };
+
+    const renewTimer = setInterval(() => {
+      if (stopped || inFlightRenew) return;
+      inFlightRenew = renewLock().finally(() => {
+        inFlightRenew = undefined;
+      });
+    }, this.lockRenewIntervalMs);
+    renewTimer.unref?.();
+
     try {
       return await task();
     } finally {
+      stopped = true;
+      clearInterval(renewTimer);
+      if (inFlightRenew) {
+        await inFlightRenew.catch(() => undefined);
+      }
       if (typeof this.client.eval === 'function') {
         await this.client.eval(RELEASE_LOCK_LUA, 1, lockKey, token).catch(() => undefined);
       } else {

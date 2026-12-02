@@ -224,15 +224,167 @@ export function redactText(
   };
 }
 
+export interface RedactGraphOptions {
+  maxDepth?: number;
+  redactKeys?: boolean;
+  redactNumbers?: boolean;
+}
+
 /**
- * 递归脱敏任意 JSON 兼容值（字符串、数组、普通对象），带循环引用与最大深度保护。
+ * 循环引用安全序列化（用于超深兜底脱敏与 block 规则全量检测）
+ */
+export function safeStringifyCycleAware(value: unknown): string {
+  if (typeof value === 'string') return value;
+  const seen = new WeakSet<object>();
+  try {
+    return JSON.stringify(value, (_key, current) => {
+      if (typeof current === 'bigint') {
+        return current.toString();
+      }
+      if (current !== null && typeof current === 'object') {
+        if (seen.has(current)) {
+          return '[Circular]';
+        }
+        seen.add(current);
+        if (current instanceof Map) {
+          return Object.fromEntries(current.entries());
+        }
+        if (current instanceof Set) {
+          return [...current.values()];
+        }
+      }
+      return current;
+    }) ?? '';
+  } catch {
+    return String(value ?? '');
+  }
+}
+
+/**
+ * 迭代式安全遍历并脱敏任意对象图（支持共享引用 DAG、循环引用、深层嵌套及显式 maxDepth fail-closed 兜底）。
+ */
+export function redactValueGraph<T>(
+  value: T,
+  redactScalar: (text: string) => { value: string; changed: boolean },
+  options: RedactGraphOptions = {},
+): { value: T; redacted: boolean } {
+  const limit = typeof options.maxDepth === 'number' && Number.isFinite(options.maxDepth)
+    ? Math.max(0, Math.floor(options.maxDepth))
+    : Number.POSITIVE_INFINITY;
+  const redactKeys = options.redactKeys === true;
+  const redactNumbers = options.redactNumbers === true;
+
+  let redacted = false;
+  const visited = new WeakMap<object, unknown>();
+  const stack: Array<{ source: object; target: unknown; depth: number }> = [];
+
+  const processNode = (node: unknown, depth: number): unknown => {
+    if (typeof node === 'string') {
+      const res = redactScalar(node);
+      if (res.changed) redacted = true;
+      return res.value;
+    }
+    if (typeof node === 'number' && redactNumbers) {
+      const res = redactScalar(String(node));
+      if (res.changed) {
+        redacted = true;
+        return res.value;
+      }
+      return node;
+    }
+    if (node === null || typeof node !== 'object') {
+      return node;
+    }
+    if (node instanceof Date || node instanceof RegExp || Buffer.isBuffer(node) || ArrayBuffer.isView(node)) {
+      return node;
+    }
+    // 共享分支（DAG）与循环引用均复用已创建/脱敏的目标对象，避免后续引用泄漏原值
+    if (visited.has(node)) {
+      return visited.get(node);
+    }
+    // 若显式设置了有限深度且超限，采用 fail-closed：序列化并强制脱敏，绝不原样放行
+    if (depth >= limit) {
+      const serialized = safeStringifyCycleAware(node);
+      const res = redactScalar(serialized);
+      redacted = true;
+      return res.changed ? res.value : '[REDACTED_MAX_DEPTH]';
+    }
+
+    let target: unknown;
+    if (Array.isArray(node)) {
+      target = new Array(node.length);
+    } else if (node instanceof Map) {
+      target = new Map<unknown, unknown>();
+    } else if (node instanceof Set) {
+      target = new Set<unknown>();
+    } else {
+      target = {};
+    }
+    visited.set(node, target);
+    stack.push({ source: node, target, depth });
+    return target;
+  };
+
+  const root = processNode(value, 0);
+
+  while (stack.length > 0) {
+    const { source, target, depth } = stack.pop()!;
+    if (Array.isArray(source)) {
+      const arr = target as unknown[];
+      for (let i = 0; i < source.length; i++) {
+        arr[i] = processNode(source[i], depth + 1);
+      }
+    } else if (source instanceof Map) {
+      const map = target as Map<unknown, unknown>;
+      for (const [k, v] of source.entries()) {
+        const nextKey = redactKeys ? processNode(k, depth + 1) : k;
+        const nextVal = processNode(v, depth + 1);
+        map.set(nextKey, nextVal);
+      }
+    } else if (source instanceof Set) {
+      const set = target as Set<unknown>;
+      for (const item of source.values()) {
+        set.add(processNode(item, depth + 1));
+      }
+    } else {
+      const obj = target as Record<string, unknown>;
+      for (const [k, v] of Object.entries(source as Record<string, unknown>)) {
+        let nextKey = k;
+        if (redactKeys) {
+          const keyRes = redactScalar(k);
+          if (keyRes.changed) {
+            redacted = true;
+            nextKey = keyRes.value;
+          }
+        }
+        const nextVal = processNode(v, depth + 1);
+        Object.defineProperty(obj, nextKey, {
+          value: nextVal,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+  }
+
+  return {
+    value: (redacted ? root : value) as T,
+    redacted,
+  };
+}
+
+/**
+ * 递归脱敏任意 JSON 兼容值（字符串、数组、普通对象），采用迭代遍历，完整处理共享引用、循环引用与任意深层嵌套。
  */
 export function redactValue<T>(
   value: T,
-  options: ResolvedPiiRedactionOptions | PiiRedactionOptions,
-  maxDepth = 12,
+  options: ResolvedPiiRedactionOptions | PiiRedactionOptions = { enabled: true },
+  maxDepth?: number,
 ): PiiRedactionResult<T> {
-  const resolved = 'types' in options && Array.isArray(options.types) && 'scopes' in options && Array.isArray(options.scopes)
+  const resolved = options && typeof options === 'object'
+    && 'types' in options && Array.isArray(options.types)
+    && 'scopes' in options && Array.isArray(options.scopes)
     ? (options as ResolvedPiiRedactionOptions)
     : normalizePiiOptions(options);
 
@@ -242,50 +394,23 @@ export function redactValue<T>(
 
   const matchedTypes = new Set<string>();
   let totalCount = 0;
-  const seen = new WeakSet<object>();
 
-  const walk = (node: unknown, depth: number): unknown => {
-    if (typeof node === 'string') {
-      const res = redactText(node, resolved);
+  const { value: result, redacted } = redactValueGraph(
+    value,
+    (text) => {
+      const res = redactText(text, resolved);
       if (res.redacted) {
         totalCount += res.count;
         for (const t of res.matchedTypes) matchedTypes.add(t);
       }
-      return res.value;
-    }
-    if (node === null || typeof node !== 'object' || depth >= maxDepth) {
-      return node;
-    }
-    if (seen.has(node)) {
-      return node;
-    }
-    seen.add(node);
+      return { value: res.value, changed: res.redacted };
+    },
+    { maxDepth, redactKeys: true },
+  );
 
-    if (Array.isArray(node)) {
-      let changed = false;
-      const next = node.map((item) => {
-        const processed = walk(item, depth + 1);
-        if (processed !== item) changed = true;
-        return processed;
-      });
-      return changed ? next : node;
-    }
-
-    let changed = false;
-    const entries = Object.entries(node as Record<string, unknown>);
-    const nextObj: Record<string, unknown> = {};
-    for (const [k, v] of entries) {
-      const processed = walk(v, depth + 1);
-      if (processed !== v) changed = true;
-      nextObj[k] = processed;
-    }
-    return changed ? nextObj : node;
-  };
-
-  const result = walk(value, 0) as T;
   return {
     value: result,
-    redacted: totalCount > 0,
+    redacted: redacted || totalCount > 0,
     matchedTypes: [...matchedTypes],
     count: totalCount,
   };

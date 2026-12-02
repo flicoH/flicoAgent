@@ -10,12 +10,18 @@ import {
   resolveThreadEnabled,
 } from './internal/load-memory-config';
 import {
+  MESSAGE_OVERHEAD_TOKENS,
   buildSummarizationMessages,
   buildSummarySystemMessage,
   deriveThreadTitle,
   estimateMessageTokens,
   estimateMessagesTokens,
+  extractConstraintsFromMessages,
+  extractConstraintsFromSummary,
+  fitSummarySystemMessageToTokenBudget,
+  fitTextToTokenBudget,
   trimMessagesToTokenBudget,
+  truncateSummaryPreservingConstraints,
 } from './internal/token-budget';
 
 export type MemorySummarizer = (
@@ -71,9 +77,10 @@ export class ThreadService {
 
   /**
    * 从 ThreadCheckpoint 中提取模型上下文 (LlmMessage[])
-   * - 若存在历史摘要 checkpoint.summary，前置注入为系统摘要消息；
+   * - 若存在历史摘要 checkpoint.summary 或常驻硬性约束 pinnedConstraints，前置注入为系统摘要消息；
    * - 仅取 user 与 assistant 的 turns，剔除任何中间状态；
-   * - 若配置了 maxContextTokens，按预算裁剪近期对话消息（先扣除摘要所占 Token）。
+   * - 若配置了 maxContextTokens，严格保证最终上下文总估算 Token（含系统摘要/固定约束 + 近期消息）不超过 maxContextTokens，
+   *   并在预算紧张时按“硬性约束 > 近期消息 > 非约束摘要背景”的优先级收敛。
    */
   buildContextMessages(
     checkpoint: ThreadCheckpoint | null | undefined,
@@ -84,30 +91,126 @@ export class ThreadService {
     }
 
     const summaryText = typeof checkpoint.summary === 'string' ? checkpoint.summary.trim() : '';
-    const summaryMessage = summaryText ? buildSummarySystemMessage(summaryText) : undefined;
-
+    const pinnedConstraints = Array.isArray(checkpoint.pinnedConstraints)
+      ? checkpoint.pinnedConstraints.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+      : [];
     const rawMessages: MemoryEntry[] = Array.isArray(checkpoint.messages)
       ? checkpoint.messages
         .filter(msg => msg && (msg.role === 'user' || msg.role === 'assistant') && typeof msg.content === 'string')
         .map(msg => ({ role: msg.role, content: msg.content }))
       : [];
 
-    if (!summaryMessage && rawMessages.length === 0) {
+    if (!summaryText && pinnedConstraints.length === 0 && rawMessages.length === 0) {
       return [];
     }
 
     const maxContextTokens = options?.maxContextTokens ?? resolveMemoryMaxContextTokens(this.config);
-    let selectedMessages = rawMessages;
-
-    if (maxContextTokens !== undefined && rawMessages.length > 0) {
-      const summaryTokens = summaryMessage ? estimateMessageTokens(summaryMessage) : 0;
-      const remainingBudget = Math.max(1, maxContextTokens - summaryTokens);
-      selectedMessages = trimMessagesToTokenBudget(rawMessages, remainingBudget).kept;
+    if (maxContextTokens === undefined) {
+      const result: LlmMessage[] = [];
+      if (summaryText || pinnedConstraints.length > 0) {
+        result.push(buildSummarySystemMessage(summaryText, pinnedConstraints));
+      }
+      for (const msg of rawMessages) {
+        result.push({
+          role: msg.role,
+          content: msg.content,
+        });
+      }
+      return result;
     }
 
+    const budget = Math.max(1, Math.floor(maxContextTokens));
+    if (budget <= MESSAGE_OVERHEAD_TOKENS) {
+      return [];
+    }
+
+    const hasSummarySource = Boolean(summaryText || pinnedConstraints.length > 0);
+    if (hasSummarySource) {
+      const fullSummary = buildSummarySystemMessage(summaryText, pinnedConstraints);
+      const fullSummaryTokens = estimateMessageTokens(fullSummary);
+      if (fullSummaryTokens <= budget) {
+        const remaining = budget - fullSummaryTokens;
+        const trimmed = remaining > MESSAGE_OVERHEAD_TOKENS && rawMessages.length > 0
+          ? trimMessagesToTokenBudget(rawMessages, remaining, { minRecentMessages: 0 })
+          : { kept: [] as MemoryEntry[], dropped: rawMessages, estimatedTokens: 0 };
+        const augmentedPinned = trimmed.dropped.length > 0
+          ? extractConstraintsFromMessages(trimmed.dropped, pinnedConstraints)
+          : pinnedConstraints;
+        const hasNewDroppedConstraints = augmentedPinned.length > pinnedConstraints.length;
+        if (!hasNewDroppedConstraints && (trimmed.kept.length > 0 || rawMessages.length === 0)) {
+          return [
+            fullSummary,
+            ...trimmed.kept.map(msg => ({ role: msg.role, content: msg.content })),
+          ];
+        }
+      }
+    } else {
+      const trimmed = trimMessagesToTokenBudget(rawMessages, budget, { minRecentMessages: 0 });
+      const droppedConstraints = trimmed.dropped.length > 0
+        ? extractConstraintsFromMessages(trimmed.dropped)
+        : [];
+      if (droppedConstraints.length === 0) {
+        if (trimmed.kept.length > 0) {
+          return trimmed.kept.map(msg => ({ role: msg.role, content: msg.content }));
+        }
+        const newest = rawMessages[rawMessages.length - 1];
+        if (!newest) {
+          return [];
+        }
+        const fitted = fitTextToTokenBudget(newest.content, budget - MESSAGE_OVERHEAD_TOKENS);
+        return fitted ? [{ role: newest.role, content: fitted }] : [];
+      }
+    }
+
+    const summaryConstraints = extractConstraintsFromSummary(summaryText);
+    const mergeMandatory = (pinned: readonly string[]): string[] => {
+      const merged = [...pinned];
+      const seen = new Set(pinned.map(c => c.toLowerCase()));
+      for (const sc of summaryConstraints) {
+        const lower = sc.toLowerCase();
+        if (seen.has(lower)) continue;
+        if (merged.some(existing => existing.toLowerCase().includes(lower) || lower.includes(existing.toLowerCase()))) {
+          continue;
+        }
+        seen.add(lower);
+        merged.push(sc);
+      }
+      return merged;
+    };
+
+    let effectivePinned = [...pinnedConstraints];
+    let selectedMessages: MemoryEntry[] = [];
+
+    for (let pass = 0; pass < 2; pass++) {
+      const mandatoryConstraints = mergeMandatory(effectivePinned);
+      const constraintsFloor = mandatoryConstraints.length > 0
+        ? fitSummarySystemMessageToTokenBudget('', mandatoryConstraints, budget)
+        : undefined;
+      const constraintsTokens = constraintsFloor ? estimateMessageTokens(constraintsFloor) : 0;
+      const remainingForMessages = budget - constraintsTokens;
+      const trimmed = remainingForMessages > MESSAGE_OVERHEAD_TOKENS && rawMessages.length > 0
+        ? trimMessagesToTokenBudget(rawMessages, remainingForMessages, { minRecentMessages: 0 })
+        : { kept: [] as MemoryEntry[], dropped: rawMessages, estimatedTokens: 0 };
+
+      selectedMessages = trimmed.kept;
+      const nextPinned = trimmed.dropped.length > 0
+        ? extractConstraintsFromMessages(trimmed.dropped, effectivePinned)
+        : effectivePinned;
+      if (nextPinned.length === effectivePinned.length) {
+        break;
+      }
+      effectivePinned = nextPinned;
+    }
+
+    const selectedTokens = estimateMessagesTokens(selectedMessages);
+    const summaryBudget = budget - selectedTokens;
+    const fittedSummary = (summaryText || effectivePinned.length > 0)
+      ? fitSummarySystemMessageToTokenBudget(summaryText, effectivePinned, summaryBudget)
+      : undefined;
+
     const result: LlmMessage[] = [];
-    if (summaryMessage) {
-      result.push(summaryMessage);
+    if (fittedSummary) {
+      result.push(fittedSummary);
     }
     for (const msg of selectedMessages) {
       result.push({
@@ -115,6 +218,15 @@ export class ThreadService {
         content: msg.content,
       });
     }
+
+    if (result.length === 0 && rawMessages.length > 0) {
+      const newest = rawMessages[rawMessages.length - 1];
+      const fitted = fitTextToTokenBudget(newest.content, budget - MESSAGE_OVERHEAD_TOKENS);
+      if (fitted) {
+        result.push({ role: newest.role, content: fitted });
+      }
+    }
+
     return result;
   }
 
@@ -160,6 +272,11 @@ export class ThreadService {
     const publicThreadId = checkpoint?.publicThreadId ?? metadata?.publicThreadId;
     const scope = checkpoint?.scope ?? metadata?.scope;
     const agent = metadata?.agent ?? checkpoint?.agent;
+    const mergedAgents = Array.from(new Set([
+      ...(Array.isArray(checkpoint?.agents) ? checkpoint.agents : []),
+      ...(checkpoint?.agent ? [checkpoint.agent] : []),
+      ...(agent ? [agent] : []),
+    ].filter((name): name is string => typeof name === 'string' && name.trim().length > 0)));
     const title = checkpoint?.title ?? metadata?.title ?? (metadata ? deriveThreadTitle(user) : undefined);
     const createdAt = checkpoint?.createdAt ?? (metadata ? now : undefined);
 
@@ -169,8 +286,10 @@ export class ThreadService {
       ...(scope !== undefined ? { scope } : {}),
       ...(title !== undefined ? { title } : {}),
       ...(agent !== undefined ? { agent } : {}),
+      ...(mergedAgents.length > 1 ? { agents: mergedAgents } : {}),
       messages: newMessages,
       ...(checkpoint?.summary !== undefined ? { summary: checkpoint.summary } : {}),
+      ...(checkpoint?.pinnedConstraints?.length ? { pinnedConstraints: [...checkpoint.pinnedConstraints] } : {}),
       ...(checkpoint?.summarizedCount !== undefined ? { summarizedCount: checkpoint.summarizedCount } : {}),
       ...(createdAt !== undefined ? { createdAt } : {}),
       updatedAt: now,
@@ -192,8 +311,11 @@ export class ThreadService {
     const summarization = resolveMemorySummarizationOptions(this.config);
     const messages = Array.isArray(checkpoint.messages) ? [...checkpoint.messages] : [];
 
+    const existingPinned = Array.isArray(checkpoint.pinnedConstraints) ? checkpoint.pinnedConstraints : [];
     const estimatedTokens = estimateMessagesTokens(messages)
-      + (checkpoint.summary ? estimateMessageTokens(buildSummarySystemMessage(checkpoint.summary)) : 0);
+      + ((checkpoint.summary || existingPinned.length > 0)
+        ? estimateMessageTokens(buildSummarySystemMessage(checkpoint.summary, existingPinned))
+        : 0);
 
     const shouldSummarize = summarization.enabled
       && typeof summarizer === 'function'
@@ -201,9 +323,17 @@ export class ThreadService {
       && (messages.length > maxTurns || estimatedTokens > summarization.triggerTokens);
 
     if (!shouldSummarize) {
+      const truncated = this.truncate(messages, maxTurns);
+      const dropped = messages.length > truncated.length
+        ? messages.slice(0, messages.length - truncated.length)
+        : [];
+      const nextPinned = dropped.length > 0
+        ? extractConstraintsFromMessages(dropped, existingPinned)
+        : existingPinned;
       return {
         ...checkpoint,
-        messages: this.truncate(messages, maxTurns),
+        messages: truncated,
+        ...(nextPinned.length > 0 ? { pinnedConstraints: nextPinned } : {}),
       };
     }
 
@@ -214,46 +344,70 @@ export class ThreadService {
     }
     const toCompress = messages.slice(0, splitAt);
     const keptRecent = messages.slice(splitAt);
+    const pinnedAfterCompress = extractConstraintsFromMessages(toCompress, existingPinned);
+
+    const fallbackWithPreservedConstraints = (): ThreadCheckpoint => {
+      const truncated = this.truncate(messages, maxTurns);
+      const dropped = messages.length > truncated.length
+        ? messages.slice(0, messages.length - truncated.length)
+        : [];
+      const fallbackPinned = extractConstraintsFromMessages(dropped, existingPinned);
+      return {
+        ...checkpoint,
+        messages: truncated,
+        ...(fallbackPinned.length > 0 ? { pinnedConstraints: fallbackPinned } : {}),
+      };
+    };
 
     try {
       const promptMessages = buildSummarizationMessages(
         checkpoint.summary,
         toCompress,
         summarization.maxSummaryChars,
+        pinnedAfterCompress,
       );
-      const rawSummary = await summarizer(promptMessages, { model: summarization.model });
-      const cleaned = typeof rawSummary === 'string' ? rawSummary.trim() : '';
-      if (!cleaned) {
-        return {
-          ...checkpoint,
-          messages: this.truncate(messages, maxTurns),
-        };
+      let cleaned = '';
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const rawSummary = await summarizer(promptMessages, { model: summarization.model });
+        cleaned = typeof rawSummary === 'string' ? rawSummary.trim() : '';
+        if (cleaned) break;
       }
+      if (!cleaned) {
+        return fallbackWithPreservedConstraints();
+      }
+
       const boundedSummary = cleaned.length > summarization.maxSummaryChars
-        ? cleaned.slice(0, summarization.maxSummaryChars)
+        ? truncateSummaryPreservingConstraints(cleaned, summarization.maxSummaryChars)
         : cleaned;
+
+      const truncatedRecent = this.truncate(keptRecent, maxTurns);
+      const droppedRecent = keptRecent.length > truncatedRecent.length
+        ? keptRecent.slice(0, keptRecent.length - truncatedRecent.length)
+        : [];
+      const finalPinned = droppedRecent.length > 0
+        ? extractConstraintsFromMessages(droppedRecent, pinnedAfterCompress)
+        : pinnedAfterCompress;
 
       return {
         ...checkpoint,
-        messages: this.truncate(keptRecent, maxTurns),
+        messages: truncatedRecent,
         summary: boundedSummary,
+        ...(finalPinned.length > 0 ? { pinnedConstraints: finalPinned } : {}),
         summarizedCount: (checkpoint.summarizedCount ?? 0) + toCompress.length,
       };
     } catch {
-      // 摘要模型调用失败时优雅降级，避免中断已完成的 Agent 主运行
-      return {
-        ...checkpoint,
-        messages: this.truncate(messages, maxTurns),
-      };
+      // 摘要模型调用失败时优雅降级：保留旧摘要并把滑出窗口的硬性约束写入 pinnedConstraints，避免约束丢失
+      return fallbackWithPreservedConstraints();
     }
   }
 
   /**
-   * 估算检查点当前上下文（摘要 + 近期消息）的 Token 消耗
+   * 估算检查点当前上下文（摘要 + 常驻约束 + 近期消息）的 Token 消耗
    */
   estimateCheckpointTokens(checkpoint: ThreadCheckpoint): number {
-    const summaryTokens = checkpoint.summary
-      ? estimateMessageTokens(buildSummarySystemMessage(checkpoint.summary))
+    const pinned = Array.isArray(checkpoint.pinnedConstraints) ? checkpoint.pinnedConstraints : [];
+    const summaryTokens = (checkpoint.summary || pinned.length > 0)
+      ? estimateMessageTokens(buildSummarySystemMessage(checkpoint.summary, pinned))
       : 0;
     const msgTokens = Array.isArray(checkpoint.messages)
       ? estimateMessagesTokens(checkpoint.messages)

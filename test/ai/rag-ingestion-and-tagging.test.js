@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
+const { mkdir, mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
 const { IncomingMessage, ServerResponse } = require('node:http');
 const { Duplex } = require('node:stream');
 const { tmpdir } = require('node:os');
@@ -28,7 +28,7 @@ const {
 } = require('../../dist/ai/rag/internal/tagger');
 const { resolveRagOptions } = require('../../dist/ai/rag/internal/load-rag-config');
 const { RetrieverService } = require('../../dist/ai/rag/retriever.service');
-const { directoryRagSource } = require('../../dist/ai/rag/rag-source');
+const { directoryRagSource, resolveRagSource } = require('../../dist/ai/rag/rag-source');
 const { FileVectorStore } = require('../../dist/ai/store/reference/file-vector.store');
 const { MysqlVectorStore } = require('../../dist/ai/store/reference/mysql-vector.store');
 const { QdrantVectorStore } = require('../../dist/ai/store/reference/qdrant-vector.store');
@@ -955,10 +955,10 @@ describe('E11 RAG 多格式解析、增量入库、异步重建与智能打标�
         assert.equal(jobsRes.status, 200);
         assert.ok(jobsRes.body.data.some(j => j.jobId === jobId));
 
-        // 2) GET /api/ai/rag/documents 默认保持精确 2 字段向后兼容！
-        const plainDocsRes = await reqAs('adminA', secretAdmin, 'GET', '/api/ai/rag/documents');
-        assert.equal(plainDocsRes.status, 200);
-        assert.deepEqual(Object.keys(plainDocsRes.body.data[0]).sort(), ['chunks', 'docId']);
+        // 2) 开启 enforceScope 时，未标注租户的静态文档对 tenant-a 不可见（ACL 严格隔离）
+        const unscopedPlainDocsRes = await reqAs('adminA', secretAdmin, 'GET', '/api/ai/rag/documents');
+        assert.equal(unscopedPlainDocsRes.status, 200);
+        assert.deepEqual(unscopedPlainDocsRes.body.data, []);
 
         // 3) POST /api/ai/rag/documents：只读权限被 403 拒绝；跨 scope 伪造被 403 拒绝
         const forbiddenUpload = await reqAs('readerA', secretReader, 'POST', '/api/ai/rag/documents', {
@@ -1002,7 +1002,17 @@ describe('E11 RAG 多格式解析、增量入库、异步重建与智能打标�
         const persistedBuf = await readFile(join(fixturesDir, 'policies/refund.docx'));
         assert.equal(persistedBuf.length, Buffer.from(docxBase64, 'base64').length);
 
-        // 5) GET /api/ai/rag/documents?includeMeta=true 按 ACL 仅返回 tenant-a 可见文档且带 tags/format
+        // 5) GET /api/ai/rag/documents 默认保持精确 2 字段向后兼容且严格按租户隔离；?includeMeta=true 同步隔离
+        const plainDocsA = await reqAs('readerA', secretReader, 'GET', '/api/ai/rag/documents');
+        assert.equal(plainDocsA.status, 200);
+        assert.equal(plainDocsA.body.data.length, 1);
+        assert.deepEqual(Object.keys(plainDocsA.body.data[0]).sort(), ['chunks', 'docId']);
+        assert.equal(plainDocsA.body.data[0].docId, 'policies/refund.docx');
+
+        const plainDocsB = await reqAs('adminB', secretTenantB, 'GET', '/api/ai/rag/documents');
+        assert.equal(plainDocsB.status, 200);
+        assert.deepEqual(plainDocsB.body.data, []);
+
         const metaDocsA = await reqAs('readerA', secretReader, 'GET', '/api/ai/rag/documents?includeMeta=true');
         assert.equal(metaDocsA.status, 200);
         const refundDoc = metaDocsA.body.data.find(d => d.docId === 'policies/refund.docx');
@@ -1135,6 +1145,794 @@ describe('E11 RAG 多格式解析、增量入库、异步重建与智能打标�
       ];
       for (const name of expectedMethods) {
         assert.equal(typeof aiApi[name], 'function', `aiApi.${name} should be a function`);
+      }
+    });
+
+    it('E11 修复回归：MySQL 原文源无损保存并重建二进制 DOCX/XLSX（兼容 body_blob 列与无 blob 列旧表）', async () => {
+      const docxBuf = createSampleDocx();
+      const xlsxBuf = createSampleXlsx();
+
+      const makeFakeMysqlRagDb = (hasBlobCol) => {
+        const rows = new Map();
+        const db = (table) => {
+          assert.equal(table, 'flico_rag_documents');
+          let cond = {};
+          const builder = {
+            where(a, b) {
+              if (typeof a === 'string') cond[a] = b;
+              else Object.assign(cond, a);
+              return builder;
+            },
+            select() {
+              return builder;
+            },
+            orderBy() {
+              return Promise.resolve(
+                [...rows.values()]
+                  .filter(r => (!cond.collection || r.collection === cond.collection))
+                  .sort((x, y) => x.doc_id.localeCompare(y.doc_id))
+                  .map(r => (hasBlobCol ? { ...r } : { collection: r.collection, doc_id: r.doc_id, body: r.body })),
+              );
+            },
+            async first() {
+              const key = `${cond.collection}:${cond.doc_id}`;
+              return rows.get(key) ?? undefined;
+            },
+            async insert(row) {
+              rows.set(`${row.collection}:${row.doc_id}`, { ...row });
+            },
+            async update(patch) {
+              const key = `${cond.collection}:${cond.doc_id}`;
+              const prev = rows.get(key);
+              if (prev) rows.set(key, { ...prev, ...patch });
+            },
+          };
+          return builder;
+        };
+        db.client = { dialect: 'mysql2' };
+        db.schema = {
+          async hasColumn(table, col) {
+            return table === 'flico_rag_documents' && col === 'body_blob' && hasBlobCol;
+          },
+        };
+        return db;
+      };
+
+      for (const hasBlobCol of [true, false]) {
+        const fakeDb = makeFakeMysqlRagDb(hasBlobCol);
+        const cfg = makeConfig({ ai: { rag: { source: { driver: 'mysql', collection: 'office-col' } } } });
+        const source = resolveRagSource(cfg, fakeDb);
+
+        await source.saveDocument('handbook.docx', docxBuf);
+        await source.saveDocument('pricing.xlsx', xlsxBuf);
+        await source.saveDocument('plain.md', '# Hello Plain\nBody text');
+
+        const docs = await source.documents();
+        assert.equal(docs.length, 3);
+
+        const docxDoc = docs.find(d => d.docId === 'handbook.docx');
+        const parsedDocx = await docxDoc.readParsed();
+        assert.equal(parsedDocx.format, 'docx');
+        assert.ok(parsedDocx.text.includes('Refund Policy & SLA'));
+        assert.ok(parsedDocx.text.includes('3 business days'));
+        assert.ok((await docxDoc.read()).includes('Refund Policy & SLA'));
+
+        const xlsxDoc = docs.find(d => d.docId === 'pricing.xlsx');
+        const parsedXlsx = await xlsxDoc.readParsed();
+        assert.equal(parsedXlsx.format, 'xlsx');
+        assert.ok(parsedXlsx.text.includes('Pricing'));
+
+        const mdDoc = docs.find(d => d.docId === 'plain.md');
+        assert.equal(await mdDoc.read(), '# Hello Plain\nBody text');
+      }
+    });
+
+    it('G01 + G06 修复回归：RAG 列表/删除/同名覆盖严格租户隔离，persistSource 持久化元数据与手动标签且重建后不丢失', async () => {
+      const workDir = await mkdtemp(join(tmpdir(), 'flico-g01-g06-'));
+      const fixturesDir = join(workDir, 'fixtures');
+      const vectorFile = join(workDir, 'vector.json');
+      const traceDir = join(workDir, 'trace');
+      const { mkdir } = require('node:fs/promises');
+      await mkdir(fixturesDir, { recursive: true });
+
+      const secretA = 'g01-secret-tenant-a-123';
+      const secretB = 'g01-secret-tenant-b-456';
+
+      const app = await NestFactory.create(
+        AppModule.register({
+          ai: {
+            embedding: {
+              default: 'det',
+              models: { det: { use: deterministicEmbedder() } },
+            },
+            store: {
+              trace: traceDir,
+              vector: vectorFile,
+            },
+            rag: {
+              fixtures: { path: fixturesDir },
+              chunk: { strategy: 'markdown', size: 600, overlap: 50 },
+              acl: { enforceScope: true },
+            },
+            access: {
+              keys: {
+                tenantA: { secret: secretA, scope: 'tenant-a', ragRead: true, ingest: true },
+                tenantB: { secret: secretB, scope: 'tenant-b', ragRead: true, ingest: true },
+              },
+            },
+          },
+        }),
+        { rawBody: true, logger: false },
+      );
+      app.useGlobalPipes(new RequestValidationPipe());
+      await app.init();
+
+      const reqAs = (keyId, secret, method, path, bodyObj) => {
+        const body = bodyObj === undefined ? '' : JSON.stringify(bodyObj);
+        return dispatch(app, method, path, signedHeaders(keyId, secret, method, path, body), body);
+      };
+
+      try {
+        // 1) A 与 B 各自上传文档（带部门元数据、手动标签并持久化源文件）
+        const upA = await reqAs('tenantA', secretA, 'POST', '/api/ai/rag/documents', {
+          docId: 'policy/shared.md',
+          content: '# Tenant A Refund Policy\nTenant A refund SLA is 3 days.',
+          metadata: { department: 'finance', owner: 'team-a' },
+          tags: ['manual-a', 'billing'],
+          persistSource: true,
+        });
+        assert.equal(upA.status, 201);
+        assert.equal(upA.body.data.persistedSource, true);
+
+        const upB = await reqAs('tenantB', secretB, 'POST', '/api/ai/rag/documents', {
+          docId: 'policy/secret-b.md',
+          content: '# Tenant B Secret Policy\nTenant B security handbook.',
+          metadata: { department: 'legal', owner: 'team-b' },
+          tags: ['manual-b'],
+          persistSource: true,
+        });
+        assert.equal(upB.status, 201);
+
+        // 2) G01：A 无法列出 B 的文档名（即使不带 includeMeta）
+        const listA = await reqAs('tenantA', secretA, 'GET', '/api/ai/rag/documents');
+        assert.equal(listA.status, 200);
+        assert.deepEqual(listA.body.data.map(d => d.docId), ['policy/shared.md']);
+
+        const listB = await reqAs('tenantB', secretB, 'GET', '/api/ai/rag/documents');
+        assert.equal(listB.status, 200);
+        assert.deepEqual(listB.body.data.map(d => d.docId), ['policy/secret-b.md']);
+
+        // 3) G01：A 无法删除 B 的文档
+        const crossDelete = await reqAs('tenantA', secretA, 'DELETE', '/api/ai/rag/documents', {
+          docId: 'policy/secret-b.md',
+        });
+        assert.equal(crossDelete.status, 404);
+        const listBAfterCrossDel = await reqAs('tenantB', secretB, 'GET', '/api/ai/rag/documents');
+        assert.deepEqual(listBAfterCrossDel.body.data.map(d => d.docId), ['policy/secret-b.md']);
+
+        // 4) G01：A 无法使用相同 docId 覆盖 B 的索引或原文，B 也无法覆盖 A 的索引
+        const crossOverwriteByA = await reqAs('tenantA', secretA, 'POST', '/api/ai/rag/documents', {
+          docId: 'policy/secret-b.md',
+          content: 'hijacked by A',
+          persistSource: true,
+        });
+        assert.equal(crossOverwriteByA.status, 403);
+
+        const crossOverwriteByB = await reqAs('tenantB', secretB, 'POST', '/api/ai/rag/documents', {
+          docId: 'policy/shared.md',
+          content: 'hijacked by B',
+        });
+        assert.equal(crossOverwriteByB.status, 403);
+
+        // 确认 B 的原文与索引毫发无损
+        const previewB = await reqAs('tenantB', secretB, 'POST', '/api/ai/rag/preview', {
+          query: 'Tenant B security handbook',
+          topK: 3,
+        });
+        assert.equal(previewB.status, 201);
+        assert.equal(previewB.body.data.hits.length, 1);
+        assert.match(previewB.body.data.hits[0].text, /Tenant B security handbook/);
+
+        // 5) G06 + K03：重建索引后，上传时的租户 scope、部门元数据与手动标签必须完整保留；
+        //    且租户 A 触发同步重建时，响应中仅暴露本租户可见文档，绝不泄漏租户 B 的私有文件名
+        const rebuildRes = await reqAs('tenantA', secretA, 'POST', '/api/ai/rag/rebuild');
+        assert.equal(rebuildRes.status, 201);
+        assert.deepEqual(rebuildRes.body.data.succeeded, ['policy/shared.md']);
+        assert.ok(!JSON.stringify(rebuildRes.body).includes('policy/secret-b.md'));
+
+        const listAAfterRebuild = await reqAs('tenantA', secretA, 'GET', '/api/ai/rag/documents?includeMeta=true');
+        assert.equal(listAAfterRebuild.status, 200);
+        assert.equal(listAAfterRebuild.body.data.length, 1);
+        assert.equal(listAAfterRebuild.body.data[0].docId, 'policy/shared.md');
+        assert.equal(listAAfterRebuild.body.data[0].meta.scope, 'tenant-a');
+        assert.equal(listAAfterRebuild.body.data[0].meta.department, 'finance');
+        assert.ok(listAAfterRebuild.body.data[0].tags.includes('manual-a'));
+        assert.equal(listAAfterRebuild.body.data[0].tagSources['manual-a'], 'manual');
+
+        const previewAAfterRebuild = await reqAs('tenantA', secretA, 'POST', '/api/ai/rag/preview', {
+          query: 'Tenant A refund SLA',
+          topK: 3,
+          filter: { department: 'finance', tags: ['manual-a'] },
+        });
+        assert.equal(previewAAfterRebuild.status, 201);
+        assert.equal(previewAAfterRebuild.body.data.hits.length, 1);
+        assert.equal(previewAAfterRebuild.body.data.hits[0].docId, 'policy/shared.md');
+
+        const listBAfterRebuild = await reqAs('tenantB', secretB, 'GET', '/api/ai/rag/documents?includeMeta=true');
+        assert.equal(listBAfterRebuild.status, 200);
+        assert.equal(listBAfterRebuild.body.data.length, 1);
+        assert.equal(listBAfterRebuild.body.data[0].docId, 'policy/secret-b.md');
+        assert.equal(listBAfterRebuild.body.data[0].meta.department, 'legal');
+        assert.ok(listBAfterRebuild.body.data[0].tags.includes('manual-b'));
+
+        // 6) G06 MySQL 源回归：有 meta_json 列与无 meta_json 旧表均完整保留上传元数据与手动标签
+        for (const hasMetaCol of [true, false]) {
+          const rows = new Map();
+          const fakeDb = (table) => {
+            assert.equal(table, 'flico_rag_documents');
+            const cond = {};
+            const builder = {
+              where(a, b) {
+                if (typeof a === 'string') cond[a] = b;
+                else Object.assign(cond, a);
+                return builder;
+              },
+              select() { return builder; },
+              orderBy() {
+                return Promise.resolve(
+                  [...rows.values()]
+                    .filter(r => (!cond.collection || r.collection === cond.collection))
+                    .sort((x, y) => x.doc_id.localeCompare(y.doc_id))
+                    .map(r => (hasMetaCol ? { ...r } : { collection: r.collection, doc_id: r.doc_id, body: r.body, body_blob: r.body_blob })),
+                );
+              },
+              async first() {
+                return rows.get(`${cond.collection}:${cond.doc_id}`);
+              },
+              async insert(row) {
+                rows.set(`${row.collection}:${row.doc_id}`, { ...row });
+              },
+              async update(patch) {
+                const key = `${cond.collection}:${cond.doc_id}`;
+                const prev = rows.get(key);
+                if (prev) rows.set(key, { ...prev, ...patch });
+              },
+            };
+            return builder;
+          };
+          fakeDb.client = { dialect: 'mysql2' };
+          fakeDb.schema = {
+            async hasColumn(table, col) {
+              if (table !== 'flico_rag_documents') return false;
+              if (col === 'body_blob') return true;
+              if (col === 'meta_json') return hasMetaCol;
+              return false;
+            },
+          };
+
+          const mysqlSource = resolveRagSource(
+            makeConfig({ ai: { rag: { source: { driver: 'mysql', collection: 'meta-col' } } } }),
+            fakeDb,
+          );
+          await mysqlSource.saveDocument('dept/doc.md', '# Policy\nBody', {
+            metadata: { scope: 'tenant-a', department: 'finance' },
+            tags: ['manual-mysql'],
+          });
+          await mysqlSource.saveDocument('dept/file.docx', createSampleDocx(), {
+            metadata: { scope: 'tenant-a', department: 'finance' },
+            tags: ['docx-manual'],
+          });
+
+          const mysqlDocs = await mysqlSource.documents();
+          assert.equal(mysqlDocs.length, 2);
+          const md = mysqlDocs.find(d => d.docId === 'dept/doc.md');
+          assert.equal(await md.read(), '# Policy\nBody');
+          assert.deepEqual(await md.readMetadata(), {
+            metadata: { scope: 'tenant-a', department: 'finance' },
+            tags: ['manual-mysql'],
+          });
+          const docx = mysqlDocs.find(d => d.docId === 'dept/file.docx');
+          assert.ok((await docx.readParsed()).text.includes('Refund Policy & SLA'));
+          assert.deepEqual(await docx.readMetadata(), {
+            metadata: { scope: 'tenant-a', department: 'finance' },
+            tags: ['docx-manual'],
+          });
+        }
+      } finally {
+        await app.close();
+        await rm(workDir, { recursive: true, force: true });
+      }
+    });
+
+    it('H02 修复回归：RAG 原文保存失败时不发布新索引，且索引写入失败时自动回滚原文', async () => {
+      const workDir = await mkdtemp(join(tmpdir(), 'flico-h02-rag-'));
+      const docsDir = join(workDir, 'docs');
+      const vectorPath = join(workDir, 'vector.json');
+      await mkdir(docsDir, { recursive: true });
+
+      const app = await NestFactory.create(AppModule.register({
+        ai: {
+          embedding: {
+            default: 'det',
+            models: { det: { use: deterministicEmbedder() } },
+          },
+          store: {
+            trace: join(workDir, 'trace'),
+            memory: join(workDir, 'memory'),
+            vector: vectorPath,
+          },
+          rag: {
+            fixtures: { path: docsDir },
+            acl: { enforceScope: true },
+          },
+        },
+      }), { logger: false, rawBody: true, abortOnError: false });
+
+      try {
+        await app.init();
+        const retriever = app.get(RetrieverService);
+
+        // 1) 上传初始版本 v1
+        await retriever.upsertDocument(
+          {
+            docId: 'policy/refund.md',
+            content: 'Version1 original refund window is 7 days.',
+            persistSource: true,
+            metadata: { department: 'finance' },
+            tags: ['v1-tag'],
+          },
+          { scope: 'tenant-a' },
+        );
+        const initialRes = await retriever.preview(undefined, 'refund window', 3, { scope: 'tenant-a' });
+        assert.equal(initialRes.hits.length, 1);
+        assert.ok(initialRes.hits[0].text.includes('Version1 original'));
+
+        // 2) 注入原文存储保存失败 -> 调用抛错，但已发布的索引与原文均须保持 v1
+        const origSaveDocument = retriever.source.saveDocument.bind(retriever.source);
+        retriever.source.saveDocument = async () => {
+          throw new Error('simulated source disk full');
+        };
+        await assert.rejects(
+          () => retriever.upsertDocument(
+            {
+              docId: 'policy/refund.md',
+              content: 'Version2 unpublished refund window is 30 days.',
+              persistSource: true,
+              metadata: { department: 'finance' },
+              tags: ['v2-tag'],
+            },
+            { scope: 'tenant-a' },
+          ),
+          /simulated source disk full/,
+        );
+        retriever.source.saveDocument = origSaveDocument;
+
+        const resAfterSourceFailure = await retriever.preview(undefined, 'refund window', 3, { scope: 'tenant-a' });
+        assert.equal(resAfterSourceFailure.hits.length, 1);
+        assert.ok(resAfterSourceFailure.hits[0].text.includes('Version1 original'), '原文保存失败后不得发布新索引');
+        assert.ok(!resAfterSourceFailure.hits[0].text.includes('Version2 unpublished'));
+        const sourceAfterFailure = await readFile(join(docsDir, 'policy/refund.md'), 'utf8');
+        assert.ok(sourceAfterFailure.includes('Version1 original'));
+
+        // 3) 注入向量索引替换失败 -> 调用抛错，且已写入的原文与元数据回滚回 v1
+        const origReplace = retriever.vectorStore.replaceDocument.bind(retriever.vectorStore);
+        retriever.vectorStore.replaceDocument = async () => {
+          throw new Error('simulated vector store write failure');
+        };
+        await assert.rejects(
+          () => retriever.upsertDocument(
+            {
+              docId: 'policy/refund.md',
+              content: 'Version3 rolled back content',
+              persistSource: true,
+              metadata: { department: 'legal' },
+              tags: ['v3-tag'],
+            },
+            { scope: 'tenant-a' },
+          ),
+          /simulated vector store write failure/,
+        );
+        const sourceAfterVectorFailure = await readFile(join(docsDir, 'policy/refund.md'), 'utf8');
+        assert.ok(sourceAfterVectorFailure.includes('Version1 original'), '索引写入失败时原有文档必须回滚到旧版本');
+        const metaAfterVectorFailure = await retriever.source.readDocumentMetadata('policy/refund.md');
+        assert.equal(metaAfterVectorFailure.metadata.department, 'finance');
+        assert.deepEqual(metaAfterVectorFailure.tags, ['v1-tag']);
+
+        // 新建文档在向量写入失败时也应回滚删除残留原文
+        await assert.rejects(
+          () => retriever.upsertDocument(
+            {
+              docId: 'policy/brand-new.md',
+              content: 'New doc that fails indexing',
+              persistSource: true,
+            },
+            { scope: 'tenant-a' },
+          ),
+          /simulated vector store write failure/,
+        );
+        const orphanSnapshot = await retriever.source.readDocumentSnapshot('policy/brand-new.md');
+        assert.equal(orphanSnapshot, null, '新建文档索引失败时必须清理未发布原文');
+        retriever.vectorStore.replaceDocument = origReplace;
+      } finally {
+        await app.close();
+        await rm(workDir, { recursive: true, force: true });
+      }
+    });
+
+    it('J03 修复回归：多检索实例共享向量存储或文件索引并发上传同名新 docId 时严格互斥，禁止后写入租户覆盖先写入租户', async () => {
+      const workDir = await mkdtemp(join(tmpdir(), 'flico-j03-rag-'));
+      try {
+        const docsDir1 = join(workDir, 'docs-shared-store');
+        const vectorFile1 = join(workDir, 'vector-shared.json');
+        await mkdir(docsDir1, { recursive: true });
+
+        const delayedEmbedder = {
+          async embed(texts) {
+            await delay(25);
+            return deterministicEmbedder().embed(texts);
+          },
+        };
+        const cfg1 = makeConfig({
+          ai: {
+            embedding: { default: 'det', models: { det: { use: delayedEmbedder } } },
+            rag: {
+              fixtures: { path: docsDir1 },
+              acl: { enforceScope: true },
+            },
+          },
+        });
+
+        // 1) 两个独立 RetrieverService 共享同一个 FileVectorStore，并发上传同一新 docId
+        const sharedStore = new FileVectorStore(vectorFile1);
+        const sharedSource = directoryRagSource(docsDir1);
+        const retrieverA = new RetrieverService(sharedStore, cfg1, sharedSource);
+        const retrieverB = new RetrieverService(sharedStore, cfg1, sharedSource);
+
+        const [resA, resB] = await Promise.allSettled([
+          retrieverA.upsertDocument(
+            { docId: 'race/shared.md', content: 'Tenant A confidential policy', persistSource: true },
+            { scope: 'tenant-a' },
+          ),
+          retrieverB.upsertDocument(
+            { docId: 'race/shared.md', content: 'Tenant B competing policy', persistSource: true },
+            { scope: 'tenant-b' },
+          ),
+        ]);
+
+        const fulfilled1 = [resA, resB].filter(r => r.status === 'fulfilled');
+        const rejected1 = [resA, resB].filter(r => r.status === 'rejected');
+        assert.equal(fulfilled1.length, 1, '同名新文档并发上传仅允许先获取锁的租户成功');
+        assert.equal(rejected1.length, 1, '后进入的跨租户上传必须被拒绝');
+        assert.match(rejected1[0].reason.message, /cannot be overwritten outside caller access scope/);
+
+        const winnerScope = resA.status === 'fulfilled' ? 'tenant-a' : 'tenant-b';
+        const loserScope = winnerScope === 'tenant-a' ? 'tenant-b' : 'tenant-a';
+        const winnerDocs = await retrieverA.listDocuments(undefined, { scope: winnerScope });
+        const loserDocs = await retrieverB.listDocuments(undefined, { scope: loserScope });
+        assert.deepEqual(winnerDocs.map(d => d.docId), ['race/shared.md']);
+        assert.deepEqual(loserDocs, []);
+
+        // 2) 两个完全独立的 FileVectorStore 实例共享同一磁盘 vector.json，同样保持跨实例互斥与最新状态可见
+        const docsDir2 = join(workDir, 'docs-two-stores');
+        const vectorFile2 = join(workDir, 'vector-two-instances.json');
+        await mkdir(docsDir2, { recursive: true });
+        const cfg2 = makeConfig({
+          ai: {
+            embedding: { default: 'det', models: { det: { use: delayedEmbedder } } },
+            rag: {
+              fixtures: { path: docsDir2 },
+              acl: { enforceScope: true },
+            },
+          },
+        });
+        const independentStoreA = new FileVectorStore(vectorFile2);
+        const independentStoreB = new FileVectorStore(vectorFile2);
+        const indRetA = new RetrieverService(independentStoreA, cfg2, directoryRagSource(docsDir2));
+        const indRetB = new RetrieverService(independentStoreB, cfg2, directoryRagSource(docsDir2));
+
+        const [indResA, indResB] = await Promise.allSettled([
+          indRetA.upsertDocument(
+            { docId: 'race/two-instances.md', content: 'Instance A doc' },
+            { scope: 'tenant-a' },
+          ),
+          indRetB.upsertDocument(
+            { docId: 'race/two-instances.md', content: 'Instance B doc' },
+            { scope: 'tenant-b' },
+          ),
+        ]);
+        assert.equal([indResA, indResB].filter(r => r.status === 'fulfilled').length, 1);
+        assert.equal([indResA, indResB].filter(r => r.status === 'rejected').length, 1);
+
+        // 3) 未实现 withDocumentLock 的自定义共享 VectorStore：通过共享存储兜底锁同样防止并发覆盖
+        const customRecords = new Map();
+        const customStore = {
+          async upsert(records) {
+            for (const r of records) customRecords.set(r.id, r);
+          },
+          async replaceDocument(root, docId, records) {
+            await delay(20);
+            for (const [id, rec] of customRecords) {
+              if (rec.root === root && rec.docId === docId) customRecords.delete(id);
+            }
+            for (const r of records) customRecords.set(r.id, { ...r, root });
+          },
+          async listChunks(root, opts = {}) {
+            return [...customRecords.values()]
+              .filter(r => r.root === root && (!opts.docId || r.docId === opts.docId))
+              .map(({ id, docId, text, meta }) => ({ id, docId, text, meta }));
+          },
+          async query() {
+            return [];
+          },
+        };
+        const customRetA = new RetrieverService(customStore, cfg2, directoryRagSource(docsDir2));
+        const customRetB = new RetrieverService(customStore, cfg2, directoryRagSource(docsDir2));
+        const [cResA, cResB] = await Promise.allSettled([
+          customRetA.upsertDocument({ docId: 'race/custom.md', content: 'Custom A' }, { scope: 'tenant-a' }),
+          customRetB.upsertDocument({ docId: 'race/custom.md', content: 'Custom B' }, { scope: 'tenant-b' }),
+        ]);
+        assert.equal([cResA, cResB].filter(r => r.status === 'fulfilled').length, 1);
+        assert.equal([cResA, cResB].filter(r => r.status === 'rejected').length, 1);
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    });
+
+    it('K02 修复回归：QdrantVectorStore 文档锁在独立多进程及跨主机 Qdrant 服务端均严格互斥（峰值并发 = 1）', async () => {
+      const { spawn } = require('node:child_process');
+      const workDir = await mkdtemp(join(tmpdir(), 'flico-k02-qdrant-'));
+
+      try {
+        // 1) 两个独立 Node 子进程对相同 Qdrant URL、命名空间、文档并发加锁 -> 临界区峰值严格为 1
+        const logFile = join(workDir, 'events.log');
+        const localLockDir = join(workDir, 'local-locks');
+        const workerScript = join(workDir, 'qdrant-lock-worker.cjs');
+        const storeModulePath = join(__dirname, '../../dist/ai/store/reference/qdrant-vector.store.js');
+        await writeFile(workerScript, [
+          "const { appendFileSync } = require('node:fs');",
+          `const { QdrantVectorStore } = require(${JSON.stringify(storeModulePath)});`,
+          'const workerId = process.argv[2];',
+          'const logFile = process.argv[3];',
+          'const localLockDir = process.argv[4];',
+          'const url = process.argv[5];',
+          '(async () => {',
+          "  const store = new QdrantVectorStore(url, 'k02-ns', 4, undefined, { localLockDir });",
+          "  await store.withDocumentLock('root-k02', 'shared-doc.md', async () => {",
+          '    appendFileSync(logFile, `enter:${workerId}\\n`);',
+          '    await new Promise(r => setTimeout(r, 80));',
+          '    appendFileSync(logFile, `exit:${workerId}\\n`);',
+          '  });',
+          '})().catch((err) => { console.error(err); process.exit(1); });',
+        ].join('\n'), 'utf8');
+
+        const runWorker = (id, url, lockDir) => new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [workerScript, id, logFile, lockDir, url], { stdio: 'pipe' });
+          let stderr = '';
+          child.stderr.on('data', d => { stderr += d.toString(); });
+          child.on('exit', code => {
+            if (code === 0) resolve();
+            else reject(new Error(`Worker ${id} exited ${code}: ${stderr}`));
+          });
+        });
+
+        await Promise.all([
+          runWorker('p1', 'http://127.0.0.1:19999', localLockDir),
+          runWorker('p2', 'http://127.0.0.1:19999', localLockDir),
+        ]);
+
+        const lines = (await readFile(logFile, 'utf8')).trim().split('\n').filter(Boolean);
+        assert.equal(lines.length, 4);
+        let active = 0;
+        let peak = 0;
+        for (const line of lines) {
+          if (line.startsWith('enter:')) active++;
+          else if (line.startsWith('exit:')) active--;
+          if (active > peak) peak = active;
+        }
+        assert.equal(peak, 1, `Two separate Node processes must never overlap in critical section (events=${lines.join(',')})`);
+
+        // 2) 模拟跨主机（不同 localLockDir）通过 Qdrant 服务端锁集合（PUT 200 / 409 + 租约过期回收）互斥
+        const lockCollections = new Map();
+        let conflictCount = 0;
+        const mockUrl = 'http://qdrant-dist.local:6333';
+
+        await withMockFetch(async ({ method, url, body }) => {
+          const urlObj = new URL(url);
+          const m = /^\/collections\/([^/]+)(?:\/(.*))?$/.exec(urlObj.pathname);
+          if (!m) return { status: 404, body: { result: null } };
+          const colName = m[1];
+          const sub = m[2] || '';
+          if (method === 'PUT' && !sub) {
+            if (lockCollections.has(colName)) {
+              conflictCount++;
+              return { status: 409, body: { status: { error: 'Collection already exists' } } };
+            }
+            lockCollections.set(colName, new Map());
+            return { status: 200, body: { result: true } };
+          }
+          if (method === 'DELETE' && !sub) {
+            const existed = lockCollections.delete(colName);
+            return { status: existed ? 200 : 404, body: { result: existed } };
+          }
+          if (method === 'PUT' && sub === 'points') {
+            const col = lockCollections.get(colName);
+            if (!col) return { status: 404, body: { result: null } };
+            for (const pt of body?.points || []) col.set(pt.id, pt);
+            return { status: 200, body: { result: { status: 'completed' } } };
+          }
+          if (method === 'GET' && sub.startsWith('points/')) {
+            const col = lockCollections.get(colName);
+            const pt = col?.get(sub.slice('points/'.length));
+            if (!pt) return { status: 404, body: { result: null } };
+            return { status: 200, body: { result: pt } };
+          }
+          return { status: 404, body: { result: null } };
+        }, async () => {
+          const host1Store = new QdrantVectorStore(mockUrl, 'k02-dist', 4, undefined, {
+            localLockDir: join(workDir, 'host-1-locks'),
+            lockTtlMs: 2_000,
+            lockTimeoutMs: 5_000,
+          });
+          const host2Store = new QdrantVectorStore(mockUrl, 'k02-dist', 4, undefined, {
+            localLockDir: join(workDir, 'host-2-locks'),
+            lockTtlMs: 2_000,
+            lockTimeoutMs: 5_000,
+          });
+
+          let remoteActive = 0;
+          let remotePeak = 0;
+          await Promise.all([
+            host1Store.withDocumentLock('root-dist', 'shared.md', async () => {
+              remoteActive++;
+              remotePeak = Math.max(remotePeak, remoteActive);
+              await delay(70);
+              remoteActive--;
+            }),
+            host2Store.withDocumentLock('root-dist', 'shared.md', async () => {
+              remoteActive++;
+              remotePeak = Math.max(remotePeak, remoteActive);
+              await delay(70);
+              remoteActive--;
+            }),
+          ]);
+          assert.equal(remotePeak, 1, 'Cross-host Qdrant distributed lock must prevent concurrent entry');
+          assert.ok(conflictCount >= 1, 'Second host should observe Qdrant 409 conflict and wait');
+          assert.equal(lockCollections.size, 0, 'Lock collection must be cleaned up after release');
+
+          // 3) 僵尸过期锁自动回收验证
+          const expiredHash = createHash('sha256')
+            .update(`${mockUrl}\0${host1Store.alias('root-dist')}\0stale.md`)
+            .digest('hex')
+            .slice(0, 32);
+          const expiredCol = `flico-rag-lock-${expiredHash}`;
+          lockCollections.set(expiredCol, new Map([
+            ['00000000-0000-0000-0000-000000000001', {
+              id: '00000000-0000-0000-0000-000000000001',
+              payload: { owner: 'crashed-host', expiresAt: Date.now() - 1000 },
+            }],
+          ]));
+          let ranAfterReclaim = false;
+          await host2Store.withDocumentLock('root-dist', 'stale.md', async () => {
+            ranAfterReclaim = true;
+          });
+          assert.equal(ranAfterReclaim, true);
+          assert.equal(lockCollections.size, 0);
+        });
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    });
+
+    it('K03 修复回归：RAG 重建任务列表、单任务查询与同步重建均严格按租户隔离，A 不得看到 B 的任务或私有文件名', async () => {
+      const workDir = await mkdtemp(join(tmpdir(), 'flico-k03-rag-'));
+      const fixturesDir = join(workDir, 'fixtures');
+      const vectorFile = join(workDir, 'vector.json');
+      const traceDir = join(workDir, 'trace');
+      await mkdir(fixturesDir, { recursive: true });
+
+      const secretA = 'k03-secret-a';
+      const secretB = 'k03-secret-b';
+      const secretAdmin = 'k03-secret-admin';
+
+      const app = await NestFactory.create(
+        AppModule.register({
+          ai: {
+            embedding: { default: 'det', models: { det: { use: deterministicEmbedder() } } },
+            store: { trace: traceDir, vector: vectorFile },
+            rag: {
+              fixtures: { path: fixturesDir },
+              acl: { enforceScope: true },
+            },
+            access: {
+              keys: {
+                tenantA: { secret: secretA, scope: 'tenant-a', ragRead: true, ingest: true },
+                tenantB: { secret: secretB, scope: 'tenant-b', ragRead: true, ingest: true },
+                adminKey: { secret: secretAdmin, scope: 'admin', admin: true, ragRead: true, ingest: true },
+              },
+            },
+          },
+        }),
+        { rawBody: true, logger: false },
+      );
+      app.useGlobalPipes(new RequestValidationPipe());
+      await app.init();
+
+      const reqAs = (keyId, secret, method, path, bodyObj) => {
+        const body = bodyObj === undefined ? '' : JSON.stringify(bodyObj);
+        return dispatch(app, method, path, signedHeaders(keyId, secret, method, path, body), body);
+      };
+
+      try {
+        // 1) 租户 B 上传私有文档并触发异步重建
+        const upB = await reqAs('tenantB', secretB, 'POST', '/api/ai/rag/documents', {
+          docId: 'private-b/salary-plan.md',
+          content: 'Confidential tenant B compensation plan.',
+          persistSource: true,
+        });
+        assert.equal(upB.status, 201);
+
+        const jobBStart = await reqAs('tenantB', secretB, 'POST', '/api/ai/rag/rebuild/async');
+        assert.equal(jobBStart.status, 202);
+        const jobBId = jobBStart.body.data.jobId;
+
+        let jobBFinal;
+        for (let i = 0; i < 60; i++) {
+          const poll = await reqAs('tenantB', secretB, 'GET', `/api/ai/rag/rebuild/jobs/${jobBId}`);
+          assert.equal(poll.status, 200);
+          jobBFinal = poll.body.data;
+          if (jobBFinal.status === 'succeeded' || jobBFinal.status === 'failed') break;
+          await delay(15);
+        }
+        assert.equal(jobBFinal.status, 'succeeded');
+        assert.deepEqual(jobBFinal.result.succeeded, ['private-b/salary-plan.md']);
+
+        // 2) 租户 A 文档列表为空，且查询重建任务列表与单任务接口均不得看到 B 的任务与文件名
+        const docsA = await reqAs('tenantA', secretA, 'GET', '/api/ai/rag/documents');
+        assert.equal(docsA.status, 200);
+        assert.deepEqual(docsA.body.data, []);
+
+        const jobsA = await reqAs('tenantA', secretA, 'GET', '/api/ai/rag/rebuild/jobs');
+        assert.equal(jobsA.status, 200);
+        assert.deepEqual(jobsA.body.data, [], '租户 A 不得看到租户 B 的重建任务');
+        assert.ok(!JSON.stringify(jobsA.body).includes('salary-plan.md'));
+
+        const crossJobA = await reqAs('tenantA', secretA, 'GET', `/api/ai/rag/rebuild/jobs/${jobBId}`);
+        assert.equal(crossJobA.status, 404, '租户 A 查询租户 B 的重建任务 ID 必须返回 404');
+
+        // 3) 即使租户 A 自己触发异步重建或同步重建，结果中也不得泄露 B 的私有文件名
+        const jobAStart = await reqAs('tenantA', secretA, 'POST', '/api/ai/rag/rebuild/async');
+        assert.equal(jobAStart.status, 202);
+        const jobAId = jobAStart.body.data.jobId;
+
+        let jobAFinal;
+        for (let i = 0; i < 60; i++) {
+          const poll = await reqAs('tenantA', secretA, 'GET', `/api/ai/rag/rebuild/jobs/${jobAId}`);
+          assert.equal(poll.status, 200);
+          jobAFinal = poll.body.data;
+          assert.ok(!JSON.stringify(jobAFinal).includes('salary-plan.md'));
+          if (jobAFinal.status === 'succeeded' || jobAFinal.status === 'failed') break;
+          await delay(15);
+        }
+        assert.equal(jobAFinal.status, 'succeeded');
+        assert.deepEqual(jobAFinal.result.succeeded, []);
+
+        const syncRebuildA = await reqAs('tenantA', secretA, 'POST', '/api/ai/rag/rebuild');
+        assert.equal(syncRebuildA.status, 201);
+        assert.deepEqual(syncRebuildA.body.data.succeeded, []);
+        assert.ok(!JSON.stringify(syncRebuildA.body).includes('salary-plan.md'));
+
+        // 确认 B 的索引在重建后依然完好可读
+        const docsB = await reqAs('tenantB', secretB, 'GET', '/api/ai/rag/documents');
+        assert.equal(docsB.status, 200);
+        assert.deepEqual(docsB.body.data.map(d => d.docId), ['private-b/salary-plan.md']);
+
+        // 4) 管理员视角仍可审阅全部重建任务
+        const adminJobs = await reqAs('adminKey', secretAdmin, 'GET', '/api/ai/rag/rebuild/jobs');
+        assert.equal(adminJobs.status, 200);
+        assert.equal(adminJobs.body.data.length, 2);
+      } finally {
+        await app.close();
+        await rm(workDir, { recursive: true, force: true });
       }
     });
   });

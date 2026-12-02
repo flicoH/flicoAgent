@@ -1,8 +1,10 @@
-import { Injectable, Optional } from '@nestjs/common';
+import { HttpException, HttpStatus, Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '../../config/config.service';
 import type { AgentDefinition } from '../agent/agent.interface';
 import { AgentScannerService } from '../agent/agent-scanner.service';
 import type { AgentRunAccess } from '../contracts';
+import { isQuotaAdmitted, markQuotaAdmitted } from '../governance/quota.guard';
+import { QuotaService } from '../governance/quota.service';
 import { RetrieverService } from '../rag/retriever.service';
 import { LangGraphOrchestratorService } from '../runtime/langgraph/langgraph-orchestrator.service';
 import type { SkillDefinition } from '../skill/skill.interface';
@@ -135,6 +137,7 @@ export class McpServerService {
     @Optional() private readonly orchestrator?: LangGraphOrchestratorService,
     @Optional() private readonly retriever?: RetrieverService,
     @Optional() private readonly trace?: TraceService,
+    @Optional() private readonly quotaService?: QuotaService,
   ) {}
 
   getConfig(): ResolvedMcpServerExposeConfig {
@@ -390,6 +393,28 @@ export class McpServerService {
       throw new JsonRpcMethodError(-32602, `Unknown or unauthorized MCP tool "${name}"`);
     }
 
+    let callAccess = access;
+    if (this.quotaService && !isQuotaAdmitted(access)) {
+      const decision = await this.quotaService.checkAndConsumeRequest({
+        scope: access?.scope,
+        keyId: access?.keyId,
+        userId: access?.userId,
+        agent: entry.kind === 'agent' ? entry.agent.name : undefined,
+        accessQuota: access?.quota,
+      });
+      if (!decision.allowed) {
+        throw new JsonRpcMethodError(-32029, `${decision.code}: ${decision.message}`, {
+          code: decision.code,
+          metric: decision.metric,
+          limit: decision.limit,
+          current: decision.current,
+          ...(decision.retryAfterMs !== undefined ? { retryAfterMs: decision.retryAfterMs } : {}),
+          ...(decision.resetAt ? { resetAt: decision.resetAt } : {}),
+        });
+      }
+      callAccess = markQuotaAdmitted({ ...(access ?? {}) });
+    }
+
     if (entry.kind === 'skill') {
       if (!this.executor) {
         return this.toolErrorResult('Skill executor is unavailable');
@@ -434,7 +459,7 @@ export class McpServerService {
         threadId = args.threadId.trim();
       }
       try {
-        const result = await this.orchestrator.run(entry.agent.name, args.input, undefined, threadId, access);
+        const result = await this.orchestrator.run(entry.agent.name, args.input, undefined, threadId, callAccess);
         const structured: Record<string, unknown> = {
           runId: result.runId,
           status: result.status ?? 'succeeded',
@@ -453,6 +478,13 @@ export class McpServerService {
           ...(result.status === 'failed' || result.status === 'cancelled' ? { isError: true } : {}),
         };
       } catch (error) {
+        if (error instanceof HttpException && error.getStatus() === HttpStatus.TOO_MANY_REQUESTS) {
+          const response = error.getResponse();
+          const detail = response && typeof response === 'object' ? (response as Record<string, unknown>) : undefined;
+          const code = typeof detail?.code === 'string' ? detail.code : 'QUOTA_EXCEEDED';
+          const message = typeof detail?.message === 'string' ? detail.message : error.message;
+          throw new JsonRpcMethodError(-32029, `${code}: ${message}`, detail ?? { code, message });
+        }
         return this.toolErrorResult(error instanceof Error ? error.message : String(error));
       }
     }
@@ -668,7 +700,15 @@ export class McpServerService {
       if (!run || run.scope !== access?.scope || (access?.agents && !access.agents.includes(run.agent))) {
         throw new JsonRpcMethodError(-32002, `Resource not found: ${uri}`);
       }
-      const { scope: _s, workerId: _w, continuation: _c, ...publicTrace } = run;
+      const {
+        scope: _s,
+        workerId: _w,
+        leaseExpiresAt: _l,
+        quotaContext: _qc,
+        quotaBilled: _qb,
+        continuation: _c,
+        ...publicTrace
+      } = run;
       return this.jsonResource(uri, publicTrace);
     }
 

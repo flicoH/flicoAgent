@@ -37,11 +37,24 @@ export interface UserProfileSummary {
   updatedAt: number;
 }
 
+export interface LongTermMemoryUpdateResult<T> {
+  /** undefined 表示不修改存储；null 表示删除记录；UserProfileRecord 表示原子写回 */
+  record?: UserProfileRecord | null;
+  result: T;
+}
+
 export interface LongTermMemoryStore {
   load(key: string): Promise<UserProfileRecord | null>;
   save(record: UserProfileRecord): Promise<void>;
   delete(key: string): Promise<void>;
   list?(query?: { scope?: string; offset?: number; limit?: number }): Promise<UserProfileRecord[]>;
+  /** 可选按 profileKey 串行化/加锁的原子读-改-写更新 */
+  update?<T>(
+    key: string,
+    updater: (
+      current: UserProfileRecord | null,
+    ) => Promise<LongTermMemoryUpdateResult<T>> | LongTermMemoryUpdateResult<T>,
+  ): Promise<T>;
 }
 
 export type LongTermMemoryStoreDriver = 'file' | 'memory' | 'mysql' | 'postgres' | 'pgsql' | 'postgresql' | 'redis';

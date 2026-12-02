@@ -10,6 +10,7 @@ import {
   LONG_TERM_MEMORY_STORE,
   type LongTermMemoryConfigSummary,
   type LongTermMemoryStore,
+  type LongTermMemoryUpdateResult,
   type ResolvedLongTermMemoryConfig,
   type UserMemoryCategory,
   type UserMemoryFact,
@@ -211,6 +212,29 @@ function buildExtractionPrompt(
   ];
 }
 
+const STORE_PROFILE_LOCKS = new WeakMap<LongTermMemoryStore, Map<string, Promise<unknown>>>();
+
+function serializeStoreProfile<T>(
+  store: LongTermMemoryStore,
+  key: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  let map = STORE_PROFILE_LOCKS.get(store);
+  if (!map) {
+    map = new Map<string, Promise<unknown>>();
+    STORE_PROFILE_LOCKS.set(store, map);
+  }
+  const prev = map.get(key) ?? Promise.resolve();
+  const next = prev.then(fn);
+  const tracked = next.catch(() => undefined).finally(() => {
+    if (map!.get(key) === tracked) {
+      map!.delete(key);
+    }
+  });
+  map.set(key, tracked);
+  return next;
+}
+
 /**
  * 跨会话长期记忆服务 (LongTermMemoryService · User Profile)
  *
@@ -300,19 +324,29 @@ export class LongTermMemoryService implements OnModuleDestroy {
 
   async deleteFact(scope: string | undefined, userId: string, factId: string): Promise<boolean> {
     const key = computeUserProfileKey(scope, userId);
-    const existing = await this.store.load(key);
-    if (!existing) return false;
-    const before = existing.facts.length;
-    existing.facts = existing.facts.filter(f => f.id !== factId);
-    if (existing.facts.length === before) return false;
-    existing.updatedAt = Date.now();
-    await this.store.save(existing);
-    return true;
+    return this.mutateProfile(key, (existing) => {
+      if (!existing) {
+        return { result: false };
+      }
+      const before = existing.facts.length;
+      const nextFacts = existing.facts.filter(f => f.id !== factId);
+      if (nextFacts.length === before) {
+        return { result: false };
+      }
+      return {
+        record: {
+          ...existing,
+          facts: nextFacts,
+          updatedAt: Date.now(),
+        },
+        result: true,
+      };
+    });
   }
 
   async clearProfile(scope: string | undefined, userId: string): Promise<void> {
     const key = computeUserProfileKey(scope, userId);
-    await this.store.delete(key);
+    await this.mutateProfile(key, () => ({ record: null, result: undefined }));
   }
 
   /**
@@ -327,7 +361,8 @@ export class LongTermMemoryService implements OnModuleDestroy {
     if (!this.resolved.enabled || !userId.trim()) {
       return [];
     }
-    const profile = await this.getProfile(scope, userId);
+    const key = computeUserProfileKey(scope, userId);
+    const profile = await this.store.load(key);
     if (!profile || profile.facts.length === 0) {
       return [];
     }
@@ -349,15 +384,29 @@ export class LongTermMemoryService implements OnModuleDestroy {
     scored.sort((a, b) => b.score - a.score || b.fact.updatedAt - a.fact.updatedAt);
     const selected = scored.slice(0, Math.max(1, topK)).map(item => item.fact);
 
-    // 异步刷新最近命中时间与频次（不阻塞主流程）
+    // 异步在原子锁内刷新最近命中时间与频次（不阻塞主流程，且不覆盖并发新增/删除的事实）
     const selectedIds = new Set(selected.map(f => f.id));
-    for (const fact of profile.facts) {
-      if (selectedIds.has(fact.id)) {
-        fact.lastAccessedAt = now;
-        fact.accessCount = (fact.accessCount ?? 0) + 1;
+    const refreshTask = this.mutateProfile(key, (current) => {
+      if (!current || current.facts.length === 0) {
+        return { result: undefined };
       }
-    }
-    void this.store.save(profile).catch(() => undefined);
+      let touched = false;
+      for (const fact of current.facts) {
+        if (selectedIds.has(fact.id)) {
+          fact.lastAccessedAt = now;
+          fact.accessCount = (fact.accessCount ?? 0) + 1;
+          touched = true;
+        }
+      }
+      return {
+        record: touched ? current : undefined,
+        result: undefined,
+      };
+    }).catch(() => undefined);
+    this.pendingTasks.add(refreshTask);
+    void refreshTask.finally(() => {
+      this.pendingTasks.delete(refreshTask);
+    });
 
     return selected;
   }
@@ -454,6 +503,27 @@ export class LongTermMemoryService implements OnModuleDestroy {
     });
   }
 
+  private mutateProfile<T>(
+    key: string,
+    updater: (
+      current: UserProfileRecord | null,
+    ) => Promise<LongTermMemoryUpdateResult<T>> | LongTermMemoryUpdateResult<T>,
+  ): Promise<T> {
+    if (typeof this.store.update === 'function') {
+      return this.store.update(key, updater);
+    }
+    return serializeStoreProfile(this.store, key, async () => {
+      const current = await this.store.load(key);
+      const { record, result } = await updater(current);
+      if (record === null) {
+        await this.store.delete(key);
+      } else if (record !== undefined) {
+        await this.store.save(record);
+      }
+      return result;
+    });
+  }
+
   private async mergeFacts(
     scope: string | undefined,
     userId: string,
@@ -461,76 +531,81 @@ export class LongTermMemoryService implements OnModuleDestroy {
     source?: { threadId?: string; runId?: string },
   ): Promise<UserMemoryFact[]> {
     const key = computeUserProfileKey(scope, userId);
-    const now = Date.now();
-    const profile: UserProfileRecord = (await this.store.load(key)) ?? {
-      key,
-      ...(scope !== undefined ? { scope } : {}),
-      userId: userId.trim(),
-      facts: [],
-      createdAt: now,
-      updatedAt: now,
-    };
-
     const guardrailCfg = resolveGuardrailConfig(this.config);
-    const savedFacts: UserMemoryFact[] = [];
 
-    for (const candidate of candidates) {
-      let content = normalizeFactContent(candidate.content);
-      if (!content) continue;
+    return this.mutateProfile(key, (existing) => {
+      const now = Date.now();
+      const profile: UserProfileRecord = existing ?? {
+        key,
+        ...(scope !== undefined ? { scope } : {}),
+        userId: userId.trim(),
+        facts: [],
+        createdAt: now,
+        updatedAt: now,
+      };
 
-      if (guardrailCfg.pii.enabled) {
-        content = redactText(content, guardrailCfg.pii).value;
-      } else if (typeof this.guardrail?.inspectInput === 'function') {
-        const inspected = this.guardrail.inspectInput(content);
-        if (!inspected.safe) continue;
-        content = inspected.value;
+      const savedFacts: UserMemoryFact[] = [];
+
+      for (const candidate of candidates) {
+        let content = normalizeFactContent(candidate.content);
+        if (!content) continue;
+
+        if (guardrailCfg.pii.enabled) {
+          content = redactText(content, guardrailCfg.pii).value;
+        } else if (typeof this.guardrail?.inspectInput === 'function') {
+          const inspected = this.guardrail.inspectInput(content);
+          if (!inspected.safe) continue;
+          content = inspected.value;
+        }
+
+        const keywords = extractKeywords(content);
+        const duplicate = profile.facts.find(
+          item => item.category === candidate.category
+            && (item.content.toLowerCase() === content.toLowerCase()
+              || jaccardSimilarity(item.keywords, keywords) >= 0.75),
+        );
+
+        if (duplicate) {
+          duplicate.content = content;
+          duplicate.keywords = keywords;
+          duplicate.confidence = Math.max(duplicate.confidence, candidate.confidence ?? 0.8);
+          duplicate.updatedAt = now;
+          if (source?.threadId) duplicate.sourceThreadId = source.threadId;
+          if (source?.runId) duplicate.sourceRunId = source.runId;
+          savedFacts.push(duplicate);
+        } else {
+          const fact: UserMemoryFact = {
+            id: randomUUID(),
+            category: candidate.category,
+            content,
+            keywords,
+            confidence: candidate.confidence ?? 0.8,
+            ...(source?.threadId ? { sourceThreadId: source.threadId } : {}),
+            ...(source?.runId ? { sourceRunId: source.runId } : {}),
+            createdAt: now,
+            updatedAt: now,
+            accessCount: 0,
+          };
+          profile.facts.push(fact);
+          savedFacts.push(fact);
+        }
       }
 
-      const keywords = extractKeywords(content);
-      const duplicate = profile.facts.find(
-        existing => existing.category === candidate.category
-          && (existing.content.toLowerCase() === content.toLowerCase()
-            || jaccardSimilarity(existing.keywords, keywords) >= 0.75),
-      );
-
-      if (duplicate) {
-        duplicate.content = content;
-        duplicate.keywords = keywords;
-        duplicate.confidence = Math.max(duplicate.confidence, candidate.confidence ?? 0.8);
-        duplicate.updatedAt = now;
-        if (source?.threadId) duplicate.sourceThreadId = source.threadId;
-        if (source?.runId) duplicate.sourceRunId = source.runId;
-        savedFacts.push(duplicate);
-      } else {
-        const fact: UserMemoryFact = {
-          id: randomUUID(),
-          category: candidate.category,
-          content,
-          keywords,
-          confidence: candidate.confidence ?? 0.8,
-          ...(source?.threadId ? { sourceThreadId: source.threadId } : {}),
-          ...(source?.runId ? { sourceRunId: source.runId } : {}),
-          createdAt: now,
-          updatedAt: now,
-          accessCount: 0,
-        };
-        profile.facts.push(fact);
-        savedFacts.push(fact);
+      if (profile.facts.length > this.resolved.maxFactsPerUser) {
+        // 按综合价值（置信度 + 访问频次 + 更新时间）淘汰低价值旧记忆
+        profile.facts.sort((a, b) => {
+          const scoreA = a.confidence * 2 + Math.min(1, (a.accessCount ?? 0) * 0.1) + a.updatedAt / 1e14;
+          const scoreB = b.confidence * 2 + Math.min(1, (b.accessCount ?? 0) * 0.1) + b.updatedAt / 1e14;
+          return scoreB - scoreA;
+        });
+        profile.facts = profile.facts.slice(0, this.resolved.maxFactsPerUser);
       }
-    }
 
-    if (profile.facts.length > this.resolved.maxFactsPerUser) {
-      // 按综合价值（置信度 + 访问频次 + 更新时间）淘汰低价值旧记忆
-      profile.facts.sort((a, b) => {
-        const scoreA = a.confidence * 2 + Math.min(1, (a.accessCount ?? 0) * 0.1) + a.updatedAt / 1e14;
-        const scoreB = b.confidence * 2 + Math.min(1, (b.accessCount ?? 0) * 0.1) + b.updatedAt / 1e14;
-        return scoreB - scoreA;
-      });
-      profile.facts = profile.facts.slice(0, this.resolved.maxFactsPerUser);
-    }
-
-    profile.updatedAt = now;
-    await this.store.save(profile);
-    return savedFacts;
+      profile.updatedAt = now;
+      return {
+        record: profile,
+        result: savedFacts,
+      };
+    });
   }
 }

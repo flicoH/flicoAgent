@@ -172,6 +172,22 @@ export interface RunContinuation {
   checkpointId?: string;
   threadEnabled?: boolean;
   userInputText?: string;
+  /** 经过输入护栏/多模态归一化后的纯文本，供审批恢复后长期记忆提取与遥测复原 */
+  userPlainText?: string;
+  /** 原运行发起方的配额与用户身份上下文，确保审批恢复后计费/预算/长期记忆归属不丢失 */
+  quotaAccess?: {
+    keyId?: string;
+    userId?: string;
+    accessQuota?: QuotaLimits;
+  };
+  /** 审批暂停前已建立的 OTel 追踪与用量基线，确保恢复后沿用同一 traceId 且不重复计数 */
+  otel?: {
+    traceId: string;
+    rootSpanId: string;
+    sampled: boolean;
+    startedAtMs: number;
+    reportedUsage?: TokenUsage;
+  };
   budget?: {
     remainingModelCalls: number;
     maxDepth: number;
@@ -179,7 +195,7 @@ export interface RunContinuation {
     allowedAgents?: string[];
   };
   ancestry?: string[];
-  ragFilter?: RagFilter;
+  ragFilter?: RagFilter | RagFilter[];
 }
 
 /** 模型供应商报告的单轮用量，或同一次运行中已上报用量的合计。 */
@@ -448,6 +464,19 @@ export interface AccessPreviewResult {
 export interface TraceRun extends RunResult {
   scope?: string;
   workerId?: string;
+  /** 内部多副本活跃租约截止时间（ISO 字符串），对外 Trace/Run 详情自动剥离 */
+  leaseExpiresAt?: string;
+  /** 内部发起方配额归属上下文（供等待审批取消或运行中断时准确记账，对外自动剥离） */
+  quotaContext?: {
+    keyId?: string;
+    userId?: string;
+    accessQuota?: QuotaLimits;
+  };
+  /** 内部已计入配额系统的累计用量基线（供暂停/恢复/取消/失败按增量精准记账，对外自动剥离） */
+  quotaBilled?: {
+    tokens: number;
+    cost: number;
+  };
   continuation?: RunContinuation;
   parentRunId?: string;
   rootRunId?: string;
@@ -599,6 +628,10 @@ export type LlmMessage = LlmTextMessage | LlmAssistantMessage | LlmToolMessage;
  * 非流式模型调用的结构化返回结果
  */
 export interface LlmChatResult {
+  /** 本次调用实际命中的模型注册名（主备切备后为最终成功的模型名） */
+  model?: string;
+  /** 若本次调用经历过主备切备或熔断跳过，记录脱敏切备轨迹 */
+  fallbacks?: LlmFallbackEvent[];
   /** 由模型供应商返回的实际 token 用量 */
   usage?: TokenUsage;
   /** 依据模型单价折算的费用明细 */

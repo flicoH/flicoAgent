@@ -739,6 +739,45 @@ describe('E06: 并行工具调用、超时截断护栏与内置通用工具包',
       assert.match(denied.reason, /Access to table "prod\.users_secrets" is denied/);
     });
 
+    it('H08 修复回归：validateReadOnlySql 拦截 MySQL/PG 锁、进程控制、文件、动态 SQL 与变量赋值等副作用函数', () => {
+      const dangerousQueries = [
+        "SELECT GET_LOCK('k', 1)",
+        "SELECT RELEASE_LOCK('k')",
+        'SELECT RELEASE_ALL_LOCKS()',
+        "SELECT `get_lock`('k', 1)",
+        'SELECT pg_terminate_backend(123)',
+        'SELECT pg_catalog.pg_terminate_backend(123)',
+        'SELECT "pg_cancel_backend"(123)',
+        'SELECT pg_advisory_lock(42)',
+        'SELECT pg_try_advisory_xact_lock(42)',
+        "SELECT set_config('log_statement', 'none', false)",
+        "SELECT pg_read_file('/etc/passwd')",
+        "SELECT lo_import('/etc/passwd')",
+        "SELECT dblink_exec('conn', 'DELETE FROM orders')",
+        "SELECT nextval('orders_id_seq')",
+        "SELECT load_file('/etc/passwd')",
+        "SELECT sys.execute_prepared_stmt('DROP TABLE orders')",
+        'SELECT @x := 1',
+        'SELECT * FROM orders FOR NO KEY UPDATE',
+        'SELECT * FROM orders FOR KEY SHARE',
+        "WITH t AS (SELECT GET_LOCK('a', 1)) SELECT * FROM t",
+      ];
+      for (const sql of dangerousQueries) {
+        const res = validateReadOnlySql(sql);
+        assert.equal(res.valid, false, `Expected dangerous SQL to be rejected: ${sql}`);
+      }
+
+      // 合法只读函数与同名列名保持放行
+      assert.equal(
+        validateReadOnlySql("SELECT COUNT(*), LOWER(name), COALESCE(status, 'ok') FROM orders").valid,
+        true,
+      );
+      assert.equal(
+        validateReadOnlySql('SELECT get_lock FROM lock_audit WHERE id = ?').valid,
+        true,
+      );
+    });
+
     it('sql-query 默认关闭，开启后支持参数化查询、knex mysql2 结果解包与 maxRows 截断', async () => {
       const disabledTool = createSqlQueryTool({
         moduleRef: { get: () => makeMockConfig({}) },
@@ -788,6 +827,120 @@ describe('E06: 并行工具调用、超时截断护栏与内置通用工具包',
       assert.equal(res.rowCount, 3);
       assert.equal(res.truncated, true);
       assert.deepEqual(res.rows, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    });
+
+    it('E06 修复回归：默认 Knex SQL 路径下推数据库级超时并在超时/Abort 时触发 KILL QUERY / pg_cancel_backend', async () => {
+      // 1) MySQL 方言：设置 max_execution_time + 超时/Abort 时发送 KILL QUERY + 复位 max_execution_time = 0
+      const mysqlLog = [];
+      let rejectSlowQuery;
+      const mysqlKnex = {
+        client: { dialect: 'mysql2' },
+        async raw(sql, params) {
+          mysqlLog.push({ pool: true, sql, params });
+          if (sql === 'KILL QUERY ?' && rejectSlowQuery) {
+            rejectSlowQuery(new Error('Query execution was interrupted'));
+          }
+          return [[], []];
+        },
+        async transaction(fn) {
+          const trx = {
+            raw(sql, params) {
+              mysqlLog.push({ pool: false, sql, params });
+              if (sql === 'SELECT CONNECTION_ID() AS id') {
+                return Promise.resolve([[{ id: 4242 }], []]);
+              }
+              if (sql.startsWith('SET SESSION max_execution_time')) {
+                return Promise.resolve([[], []]);
+              }
+              let timeoutCfg;
+              const p = new Promise((_resolve, reject) => {
+                rejectSlowQuery = reject;
+              });
+              p.timeout = (ms, opts) => {
+                timeoutCfg = { ms, opts };
+                mysqlLog.push({ timeoutCfg });
+                return p;
+              };
+              return p;
+            },
+          };
+          return fn(trx);
+        },
+      };
+
+      const mysqlTool = createSqlQueryTool({
+        moduleRef: {
+          get(token) {
+            if (token === ConfigService) {
+              return makeMockConfig({
+                'ai.tools': { sql: { enabled: true, timeoutMs: 80 } },
+              });
+            }
+            if (token === DatabaseProvider) return { knex: mysqlKnex };
+            return undefined;
+          },
+        },
+      });
+
+      const executor = new ExecutorService(
+        { get: () => undefined },
+        { get: n => (n === 'sql-query' ? mysqlTool : undefined) },
+        undefined,
+        makeMockConfig({ 'ai.tools': { timeoutMs: 80 } }),
+      );
+      const execResult = await executor.execute('sql-query', { sql: 'SELECT * FROM orders' }, {});
+      assert.equal(execResult.error?.code, 'TOOL_TIMEOUT');
+
+      // 等待异步 KILL QUERY 触发与 finally 复位完成
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.ok(mysqlLog.some(e => e.sql === 'SET SESSION max_execution_time = ?' && e.params?.[0] === 80));
+      assert.ok(mysqlLog.some(e => e.timeoutCfg && e.timeoutCfg.ms === 80 && e.timeoutCfg.opts?.cancel === true));
+      assert.ok(mysqlLog.some(e => e.pool === true && e.sql === 'KILL QUERY ?' && e.params?.[0] === 4242));
+      assert.ok(mysqlLog.some(e => e.sql === 'SET SESSION max_execution_time = 0'));
+
+      // 2) PostgreSQL 方言：设置 SET LOCAL statement_timeout + Abort 时触发 pg_cancel_backend
+      const pgLog = [];
+      let rejectPgSlow;
+      const pgKnex = {
+        client: { dialect: 'postgresql' },
+        async raw(sql, params) {
+          pgLog.push({ pool: true, sql, params });
+          if (sql === 'SELECT pg_cancel_backend(?)' && rejectPgSlow) {
+            rejectPgSlow(new Error('canceling statement due to user request'));
+          }
+          return { rows: [] };
+        },
+        async transaction(fn) {
+          const trx = {
+            raw(sql, params) {
+              pgLog.push({ pool: false, sql, params });
+              if (sql === 'SELECT pg_backend_pid() AS pid') {
+                return Promise.resolve({ rows: [{ pid: 9001 }] });
+              }
+              if (sql.startsWith('SET LOCAL statement_timeout')) {
+                return Promise.resolve({ rows: [] });
+              }
+              return new Promise((_resolve, reject) => { rejectPgSlow = reject; });
+            },
+          };
+          return fn(trx);
+        },
+      };
+
+      const pgTool = createSqlQueryTool({
+        moduleRef: {
+          get(token) {
+            if (token === ConfigService) return makeMockConfig({ 'ai.tools': { sql: { enabled: true, timeoutMs: 100 } } });
+            if (token === DatabaseProvider) return { knex: pgKnex };
+            return undefined;
+          },
+        },
+      });
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(new Error('caller aborted')), 25);
+      await assert.rejects(() => pgTool.execute({ sql: 'SELECT * FROM orders' }, { signal: ac.signal, timeoutMs: 100 }));
+      assert.ok(pgLog.some(e => e.sql === 'SET LOCAL statement_timeout = ?' && e.params?.[0] === 100));
+      assert.ok(pgLog.some(e => e.pool === true && e.sql === 'SELECT pg_cancel_backend(?)' && e.params?.[0] === 9001));
     });
   });
 
@@ -963,6 +1116,107 @@ describe('E06: 并行工具调用、超时截断护栏与内置通用工具包',
         await app.close();
         await rm(fixture, { recursive: true, force: true });
       }
+    });
+
+    it('H05 + H06 修复回归：Skill 直调遵守 maxOutputChars 输出截断，且 inputSchema 异常或 false 时 fail-closed 拒绝执行', async () => {
+      let rejectedSkillCalls = 0;
+      let brokenSchemaSkillCalls = 0;
+      let nonObjectSchemaSkillCalls = 0;
+
+      const longStringSkill = {
+        name: 'long-string-skill',
+        description: 'returns 1000 chars',
+        inputSchema: { type: 'object' },
+        async execute() {
+          return 'A'.repeat(1000);
+        },
+      };
+      const longObjectSkill = {
+        name: 'long-object-skill',
+        description: 'returns large object',
+        inputSchema: { type: 'object' },
+        async execute() {
+          return { data: 'B'.repeat(500) };
+        },
+      };
+      const rejectAllSkill = {
+        name: 'reject-all-skill',
+        description: 'schema false rejects all input',
+        inputSchema: false,
+        async execute() {
+          rejectedSkillCalls++;
+          return { executed: true };
+        },
+      };
+      const brokenSchemaSkill = {
+        name: 'broken-schema-skill',
+        description: 'invalid ajv schema',
+        inputSchema: { type: 'not-a-valid-type' },
+        async execute() {
+          brokenSchemaSkillCalls++;
+          return { executed: true };
+        },
+      };
+      const nonObjectSchemaSkill = {
+        name: 'non-object-schema-skill',
+        description: 'malformed string schema',
+        inputSchema: 'invalid-schema',
+        async execute() {
+          nonObjectSchemaSkillCalls++;
+          return { executed: true };
+        },
+      };
+
+      const skillsMap = new Map([
+        [longStringSkill.name, longStringSkill],
+        [longObjectSkill.name, longObjectSkill],
+        [rejectAllSkill.name, rejectAllSkill],
+        [brokenSchemaSkill.name, brokenSchemaSkill],
+        [nonObjectSchemaSkill.name, nonObjectSchemaSkill],
+      ]);
+
+      const executor = new ExecutorService(
+        { get: name => skillsMap.get(name) },
+        { get: () => undefined },
+        makeMockConfig({ 'ai.tools': { maxOutputChars: 30 } }),
+      );
+
+      // H05：invokeSkill 对字符串与对象输出均按 maxOutputChars=30 截断
+      const truncatedStr = await executor.invokeSkill(longStringSkill, {});
+      assert.equal(typeof truncatedStr, 'string');
+      assert.ok(truncatedStr.startsWith('A'.repeat(30)));
+      assert.ok(truncatedStr.includes('[truncated: 1000 chars total, limit 30]'));
+      assert.ok(truncatedStr.length < 120);
+
+      const truncatedObj = await executor.invokeSkill(longObjectSkill, {});
+      assert.equal(truncatedObj.truncated, true);
+      assert.equal(truncatedObj.maxOutputChars, 30);
+      assert.equal(truncatedObj.preview.length, 30);
+
+      // H06：合法的 false Schema 与非法 Ajv Schema 在直调与 Agent execute 路径均拒绝执行
+      await assert.rejects(
+        async () => executor.invokeSkill(rejectAllSkill, { anything: 1 }),
+        err => err.code === 'INVALID_CAPABILITY_INPUT',
+      );
+      const execReject = await executor.execute('reject-all-skill', { anything: 1 }, {});
+      assert.equal(execReject.error?.code, 'INVALID_CAPABILITY_INPUT');
+      assert.equal(rejectedSkillCalls, 0);
+
+      await assert.rejects(
+        async () => executor.invokeSkill(brokenSchemaSkill, { x: 1 }),
+        err => err.code === 'INVALID_CAPABILITY_INPUT',
+      );
+      const execBroken = await executor.execute('broken-schema-skill', { x: 1 }, {});
+      assert.equal(execBroken.error?.code, 'INVALID_CAPABILITY_INPUT');
+      assert.equal(brokenSchemaSkillCalls, 0);
+
+      await assert.rejects(
+        async () => executor.invokeSkill(nonObjectSchemaSkill, { x: 1 }),
+        err => err.code === 'INVALID_CAPABILITY_INPUT',
+      );
+      const execNonObj = await executor.execute('non-object-schema-skill', { x: 1 }, {});
+      assert.equal(execNonObj.error?.code, 'INVALID_CAPABILITY_INPUT');
+      assert.equal(nonObjectSchemaSkillCalls, 0);
     });
   });
 });

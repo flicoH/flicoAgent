@@ -1,4 +1,6 @@
+import type { QuotaLimits } from '../../config/bootstrap-options';
 import type { AgentRunAccess } from '../contracts';
+import type { RagFilter } from '../rag/rag.interface';
 
 export type TriggerKind = 'cron' | 'webhook';
 
@@ -21,6 +23,20 @@ export interface CronTriggerConfig {
   scope?: string;
   /** 允许的 Agent 白名单覆盖 */
   agents?: string[];
+  /** 允许的 Skill 白名单覆盖 */
+  skills?: string[];
+  /** 归属调用方 keyId（用于配额、限流与计费归属） */
+  keyId?: string;
+  /** 归属调用方 userId（用于配额、长期记忆与追踪归属） */
+  userId?: string;
+  /** 归属调用方角色列表 */
+  roles?: string[];
+  /** 归属调用方部门 */
+  department?: string;
+  /** 强制叠加的 RAG 元数据/ACL 过滤条件 */
+  ragFilter?: RagFilter;
+  /** 归属调用方专属限流与日配额覆盖 */
+  quota?: QuotaLimits;
   /** 是否以异步后台队列（orchestrator.submit）执行，默认 true */
   async?: boolean;
   /** 同触发器最大并发在途执行数，默认 1（防止慢任务重叠堆积） */
@@ -60,6 +76,20 @@ export interface WebhookTriggerConfig {
   scope?: string;
   /** 允许的 Agent 白名单覆盖 */
   agents?: string[];
+  /** 允许的 Skill 白名单覆盖 */
+  skills?: string[];
+  /** 归属调用方 keyId（用于配额、限流与计费归属） */
+  keyId?: string;
+  /** 归属调用方 userId（用于配额、长期记忆与追踪归属） */
+  userId?: string;
+  /** 归属调用方角色列表 */
+  roles?: string[];
+  /** 归属调用方部门 */
+  department?: string;
+  /** 强制叠加的 RAG 元数据/ACL 过滤条件 */
+  ragFilter?: RagFilter;
+  /** 归属调用方专属限流与日配额覆盖 */
+  quota?: QuotaLimits;
   /** 是否以异步后台队列（orchestrator.submit）执行，默认 true */
   async?: boolean;
   /** 可选防重放时间戳窗口（毫秒），配合 x-webhook-timestamp 使用 */
@@ -137,4 +167,4 @@ export interface TriggerConfigSummary {
   webhookCount: number;
 }
 
-export type TriggerRuntimeAccess = Pick<AgentRunAccess, 'scope' | 'agents' | 'admin' | 'ingest' | 'userId'>;
+export type TriggerRuntimeAccess = AgentRunAccess;

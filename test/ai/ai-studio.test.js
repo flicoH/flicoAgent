@@ -251,6 +251,14 @@ describe('AI Studio frontend console (E10)', () => {
       );
       assert.ok(entrySource.includes('/view/ai-studio/triggers'));
       assert.ok(entrySource.includes('./views/triggers-view.vue'));
+
+      // H03：Studio 停止生成按钮同时中止前端流并调用 cancelRun 终止服务端任务
+      const playgroundSource = fs.readFileSync(
+        path.join(ROOT, 'app/pages/ai-studio/views/playground-view.vue'),
+        'utf8',
+      );
+      assert.ok(playgroundSource.includes('activeRunId'), 'playground-view.vue should track activeRunId');
+      assert.ok(playgroundSource.includes('aiApi.cancelRun('), 'abortStream should invoke aiApi.cancelRun');
     });
   });
 });

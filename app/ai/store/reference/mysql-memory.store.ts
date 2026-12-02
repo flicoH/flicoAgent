@@ -87,6 +87,7 @@ export class MysqlMemoryStore implements MemoryStore {
         if (!checkpoint || checkpoint.scope !== query.scope) continue;
         if (query.agent !== undefined && checkpoint.agent !== query.agent) continue;
         if (query.agents && checkpoint.agent && !query.agents.includes(checkpoint.agent)) continue;
+        if (query.agents && Array.isArray(checkpoint.agents) && checkpoint.agents.some(name => !query.agents!.includes(name))) continue;
         matched.push(checkpoint);
         if (matched.length >= offset + limit) break;
       } catch {

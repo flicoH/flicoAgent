@@ -17,6 +17,7 @@ import { detectDocumentFormat, parseDocumentBuffer } from './internal/document-p
 import { extractDocumentFrontmatter } from './internal/frontmatter';
 import { resolveEmbedder } from './internal/load-embedding-config';
 import { resolveRagFixturesPath, resolveRagOptions } from './internal/load-rag-config';
+import type { ResolvedRagAclOptions } from './internal/load-rag-config';
 import {
   ACL_DENY_ALL,
   buildAclFilter,
@@ -40,7 +41,7 @@ import type {
   TagSource,
 } from './rag.interface';
 import { directoryRagSource, RAG_SOURCE, RagDirectoryNotFound } from './rag-source';
-import type { RagSource } from './rag-source';
+import type { PersistedSourceMetadata, RagSource } from './rag-source';
 import { compileWiki, wikiEmbeddingText, wikiPage, wikiPages } from './wiki';
 
 export interface RetrieveResult {
@@ -133,6 +134,19 @@ export interface RagRebuildJob {
   error?: string;
 }
 
+export interface RagRebuildAccessOptions {
+  scope?: string;
+  filter?: RagFilter | readonly (RagFilter | undefined | null)[];
+  admin?: boolean;
+}
+
+interface InternalRebuildJob {
+  job: RagRebuildJob;
+  ownerScope?: string;
+  docMetadata: Map<string, Record<string, unknown>>;
+  docChunkCounts: Map<string, number>;
+}
+
 export interface RagTagSummaryItem {
   tag: string;
   docs: number;
@@ -194,6 +208,29 @@ export interface RagAutoTagResult {
 }
 
 const MAX_REBUILD_JOBS = 20;
+
+const SHARED_VECTOR_STORE_LOCKS = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+function serializeOnSharedVectorStore<T>(
+  store: object,
+  key: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  let map = SHARED_VECTOR_STORE_LOCKS.get(store);
+  if (!map) {
+    map = new Map();
+    SHARED_VECTOR_STORE_LOCKS.set(store, map);
+  }
+  const previous = map.get(key) ?? Promise.resolve();
+  const next = previous.then(task, task);
+  const tracked = next.catch(() => undefined).finally(() => {
+    if (map!.get(key) === tracked) {
+      map!.delete(key);
+    }
+  });
+  map.set(key, tracked);
+  return next;
+}
 
 const FORBIDDEN_CUSTOM_META_KEYS = new Set([
   '__proto__',
@@ -327,7 +364,7 @@ function applyManualTagMutation(
 @Injectable()
 export class RetrieverService {
   private mutations = Promise.resolve();
-  private readonly rebuildJobs = new Map<string, RagRebuildJob>();
+  private readonly rebuildJobs = new Map<string, InternalRebuildJob>();
 
   constructor(
     @Inject(VECTOR_STORE) private readonly vectorStore: VectorStore,
@@ -340,18 +377,30 @@ export class RetrieverService {
     return this.mutate(() => this.indexSource(directoryRagSource(dir, options.parsers), false));
   }
 
-  rebuild(dir?: string): Promise<RagRebuildResult> {
+  rebuild(dir?: string, access?: RagRebuildAccessOptions): Promise<RagRebuildResult> {
     const options = resolveRagOptions(this.configService);
-    return this.mutate(() => this.indexSource(
-      dir === undefined ? this.source : directoryRagSource(dir, options.parsers),
-      true,
-    ));
+    return this.mutate(async () => {
+      const docMetadata = new Map<string, Record<string, unknown>>();
+      const docChunkCounts = new Map<string, number>();
+      const rawResult = await this.indexSource(
+        dir === undefined ? this.source : directoryRagSource(dir, options.parsers),
+        true,
+        undefined,
+        (docId, meta, chunkCount) => {
+          docMetadata.set(docId, meta);
+          if (chunkCount !== undefined) {
+            docChunkCounts.set(docId, chunkCount);
+          }
+        },
+      );
+      return this.projectRebuildResult(rawResult, docMetadata, docChunkCounts, access, options.acl);
+    });
   }
 
   /**
    * 发起异步全量重建任务，立即返回 job 快照，支持轮询进度与阶段。
    */
-  startRebuildJob(dir?: string): RagRebuildJob {
+  startRebuildJob(dir?: string, access?: RagRebuildAccessOptions): RagRebuildJob {
     const now = new Date().toISOString();
     const job: RagRebuildJob = {
       jobId: randomUUID(),
@@ -363,7 +412,13 @@ export class RetrieverService {
       createdAt: now,
       updatedAt: now,
     };
-    this.rebuildJobs.set(job.jobId, job);
+    const entry: InternalRebuildJob = {
+      job,
+      ...(access?.scope !== undefined ? { ownerScope: access.scope } : {}),
+      docMetadata: new Map(),
+      docChunkCounts: new Map(),
+    };
+    this.rebuildJobs.set(job.jobId, entry);
     while (this.rebuildJobs.size > MAX_REBUILD_JOBS) {
       const oldestKey = this.rebuildJobs.keys().next().value;
       if (oldestKey) this.rebuildJobs.delete(oldestKey);
@@ -378,9 +433,19 @@ export class RetrieverService {
       const targetSource = dir === undefined ? this.source : directoryRagSource(dir, options.parsers);
       update({ status: 'running', phase: 'scanning', startedAt: new Date().toISOString(), progress: 5 });
       try {
-        const result = await this.indexSource(targetSource, true, (progress) => {
-          update(progress);
-        });
+        const result = await this.indexSource(
+          targetSource,
+          true,
+          (progress) => {
+            update(progress);
+          },
+          (docId, meta, chunkCount) => {
+            entry.docMetadata.set(docId, meta);
+            if (chunkCount !== undefined) {
+              entry.docChunkCounts.set(docId, chunkCount);
+            }
+          },
+        );
         update({
           status: 'succeeded',
           phase: 'completed',
@@ -403,15 +468,119 @@ export class RetrieverService {
     return cloneJob(job);
   }
 
-  listRebuildJobs(): RagRebuildJob[] {
-    return [...this.rebuildJobs.values()]
-      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
-      .map(cloneJob);
+  listRebuildJobs(access?: RagRebuildAccessOptions): RagRebuildJob[] {
+    const acl = resolveRagOptions(this.configService).acl;
+    const projected: RagRebuildJob[] = [];
+    for (const entry of this.rebuildJobs.values()) {
+      const visible = this.projectRebuildJob(entry, access, acl);
+      if (visible) {
+        projected.push(visible);
+      }
+    }
+    return projected.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   }
 
-  getRebuildJob(jobId: string): RagRebuildJob | null {
-    const job = this.rebuildJobs.get(jobId);
-    return job ? cloneJob(job) : null;
+  getRebuildJob(jobId: string, access?: RagRebuildAccessOptions): RagRebuildJob | null {
+    const entry = this.rebuildJobs.get(jobId);
+    if (!entry) return null;
+    const acl = resolveRagOptions(this.configService).acl;
+    return this.projectRebuildJob(entry, access, acl);
+  }
+
+  private isRebuildDocVisible(
+    docId: string,
+    docMeta: Record<string, unknown> | undefined,
+    access: RagRebuildAccessOptions | undefined,
+    acl: ResolvedRagAclOptions,
+  ): boolean {
+    if (!access || access.admin === true) {
+      return true;
+    }
+    if (access.scope !== undefined) {
+      const docScope = docMeta?.[acl.scopeField];
+      if (
+        docScope !== undefined
+        && docScope !== access.scope
+        && (!acl.publicScopeValue || docScope !== acl.publicScopeValue)
+      ) {
+        return false;
+      }
+    }
+    const extraFilters = normalizeRagFilters(access.filter);
+    if (extraFilters.length > 0) {
+      const synthetic: IndexedChunk = {
+        id: docId,
+        docId,
+        text: '',
+        meta: docMeta,
+      };
+      if (!matchesRagFilters(synthetic, extraFilters)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private projectRebuildResult(
+    result: RagRebuildResult,
+    docMetadata: Map<string, Record<string, unknown>>,
+    docChunkCounts: Map<string, number>,
+    access: RagRebuildAccessOptions | undefined,
+    acl: ResolvedRagAclOptions,
+  ): RagRebuildResult {
+    if (!access || access.admin === true) {
+      return {
+        ...result,
+        succeeded: [...result.succeeded],
+        skipped: [...result.skipped],
+        failed: result.failed.map(item => ({ ...item })),
+        ...(result.wiki ? { wiki: { ...result.wiki } } : {}),
+      };
+    }
+
+    const succeeded = result.succeeded.filter(
+      docId => this.isRebuildDocVisible(docId, docMetadata.get(docId), access, acl),
+    );
+    const skipped = result.skipped.filter(
+      docId => this.isRebuildDocVisible(docId, docMetadata.get(docId), access, acl),
+    );
+    const failed = result.failed
+      .filter(item => this.isRebuildDocVisible(item.docId, docMetadata.get(item.docId), access, acl))
+      .map(item => ({ ...item }));
+
+    return {
+      ...result,
+      succeeded,
+      skipped,
+      failed,
+      ...(result.wiki ? { wiki: { ...result.wiki } } : {}),
+    };
+  }
+
+  private projectRebuildJob(
+    entry: InternalRebuildJob,
+    access: RagRebuildAccessOptions | undefined,
+    acl: ResolvedRagAclOptions,
+  ): RagRebuildJob | null {
+    if (access && access.admin !== true && access.scope !== undefined) {
+      if (entry.ownerScope !== access.scope) {
+        return null;
+      }
+    }
+    const cloned = cloneJob(entry.job);
+    if (!access || access.admin === true) {
+      return cloned;
+    }
+    if (
+      cloned.currentDocId !== undefined
+      && !this.isRebuildDocVisible(cloned.currentDocId, entry.docMetadata.get(cloned.currentDocId), access, acl)
+    ) {
+      delete cloned.currentDocId;
+    }
+    if (cloned.result) {
+      cloned.result = this.projectRebuildResult(cloned.result, entry.docMetadata, entry.docChunkCounts, access, acl);
+    }
+    return cloned;
   }
 
   /**
@@ -457,8 +626,8 @@ export class RetrieverService {
       };
 
       // 强制 ACL scope 校验：开启 enforceScope 时，调用方不可伪造其他租户 scope
+      const scopeField = ragOptions.acl.scopeField;
       if (ragOptions.acl.enforceScope && options?.enforceAcl !== false) {
-        const scopeField = ragOptions.acl.scopeField;
         const callerScope = options?.scope;
         if (!callerScope && ragOptions.acl.denyUnscoped) {
           throw new ForbiddenException('Caller scope is required when RAG ACL scope enforcement is enabled');
@@ -477,6 +646,14 @@ export class RetrieverService {
           }
         }
       }
+
+      // 租户/ACL 覆盖保护：预检一次以便明显越权时快速失败，避免无意义的向量化/打标开销；
+      // 真正写入前还会在跨实例共享文档锁内复验，彻底消除多实例并发上传覆盖竞争窗口。
+      const effectiveFilters = this.resolveEffectiveFilters(options);
+      if (effectiveFilters === ACL_DENY_ALL) {
+        throw new ForbiddenException('Caller scope is required when RAG ACL scope enforcement is enabled');
+      }
+      await this.assertDocumentOverwriteAllowed(root, docId, dir, effectiveFilters, ragOptions.acl, options);
 
       const sourceMeta = { ...this.source.meta, docId };
       const chunker = resolveChunker(ragOptions);
@@ -552,20 +729,66 @@ export class RetrieverService {
         };
       });
 
-      if (this.vectorStore.replaceDocument) {
-        await this.vectorStore.replaceDocument(root, docId, documentRecords);
-      } else {
-        if (this.vectorStore.removeDocument) {
-          await this.vectorStore.removeDocument(root, docId);
-        }
-        await this.vectorStore.upsert(documentRecords);
-      }
+      const shouldPersistSource = input.persistSource === true && dir === undefined && Boolean(this.source.saveDocument);
 
-      let persistedSource = false;
-      if (input.persistSource === true && dir === undefined && this.source.saveDocument) {
-        await this.source.saveDocument(docId, input.content !== undefined ? input.content : rawBuffer);
-        persistedSource = true;
-      }
+      // J03 + H02：在共享文档互斥锁内原子执行“归属复验 -> 原文持久化 -> 向量索引替换（失败回滚原文）”，
+      // 防止多个检索实例并发上传同一新 docId 时绕过租户隔离互相覆盖。
+      const persistedSource = await this.withDocumentLock(root, docId, async () => {
+        await this.assertDocumentOverwriteAllowed(root, docId, dir, effectiveFilters, ragOptions.acl, options);
+
+        let didPersistSource = false;
+        let previousSourceSnapshot: Awaited<ReturnType<NonNullable<RagSource['readDocumentSnapshot']>>> | null = null;
+
+        if (shouldPersistSource && this.source.saveDocument) {
+          if (this.source.readDocumentSnapshot) {
+            previousSourceSnapshot = await this.source.readDocumentSnapshot(docId).catch(() => null);
+          }
+          const { tags: _ignoredTags, ...persistedCustomMeta } = customMeta;
+          const persistedMetadataRecord: Record<string, unknown> = {
+            ...persistedCustomMeta,
+            ...(docMetadata[scopeField] !== undefined ? { [scopeField]: docMetadata[scopeField] } : {}),
+          };
+          const persistedMeta: PersistedSourceMetadata = {
+            ...(Object.keys(persistedMetadataRecord).length > 0 ? { metadata: persistedMetadataRecord } : {}),
+            ...(manualTags.length > 0 ? { tags: manualTags } : {}),
+          };
+          await this.source.saveDocument(
+            docId,
+            input.content !== undefined ? input.content : rawBuffer,
+            persistedMeta,
+          );
+          didPersistSource = true;
+        }
+
+        try {
+          if (this.vectorStore.replaceDocument) {
+            await this.vectorStore.replaceDocument(root, docId, documentRecords);
+          } else {
+            if (this.vectorStore.removeDocument) {
+              await this.vectorStore.removeDocument(root, docId);
+            }
+            await this.vectorStore.upsert(documentRecords);
+          }
+        } catch (indexError) {
+          if (didPersistSource && this.source.saveDocument) {
+            if (previousSourceSnapshot) {
+              const restoreContent = previousSourceSnapshot.isBinary
+                ? previousSourceSnapshot.content
+                : previousSourceSnapshot.content.toString('utf8');
+              await this.source.saveDocument(
+                docId,
+                restoreContent,
+                previousSourceSnapshot.metadata ?? {},
+              ).catch(() => undefined);
+            } else if (this.source.deleteDocument) {
+              await this.source.deleteDocument(docId).catch(() => undefined);
+            }
+          }
+          throw indexError;
+        }
+
+        return didPersistSource;
+      });
 
       const allDocAndChunkTags = normalizeTags(
         [...tagResult.docTags, ...tagResult.chunkTags.flat()],
@@ -586,9 +809,28 @@ export class RetrieverService {
     });
   }
 
-  listDocuments(dir?: string): Promise<IndexedDocument[]> {
+  async listDocuments(dir?: string, options?: RetrieveOptions): Promise<IndexedDocument[]> {
+    const root = this.sourceKey(dir);
+    const resolved = this.resolveEffectiveFilters(options);
+    if (resolved === ACL_DENY_ALL) return [];
+
+    if (resolved.length > 0) {
+      if (!this.vectorStore.listChunks) {
+        return [];
+      }
+      const chunks = await this.vectorStore.listChunks(root, {
+        kind: 'rag',
+        filter: resolved,
+      });
+      const counts = new Map<string, number>();
+      for (const chunk of chunks) {
+        counts.set(chunk.docId, (counts.get(chunk.docId) ?? 0) + 1);
+      }
+      return [...counts.keys()].sort().map(docId => ({ docId, chunks: counts.get(docId)! }));
+    }
+
     if (!this.vectorStore.documents) throw new Error('VectorStore does not support listing documents');
-    return this.vectorStore.documents(this.sourceKey(dir));
+    return this.vectorStore.documents(root);
   }
 
   /**
@@ -600,7 +842,8 @@ export class RetrieverService {
     if (resolved === ACL_DENY_ALL) return [];
 
     if (!this.vectorStore.listChunks) {
-      const base = await this.listDocuments(dir);
+      if (resolved.length > 0) return [];
+      const base = await this.listDocuments(dir, options);
       return base.map(doc => ({
         ...doc,
         format: detectDocumentFormat({ docId: doc.docId }),
@@ -795,69 +1038,81 @@ export class RetrieverService {
         return { docId, updatedChunks: 0, tags: [], tagSources: {} };
       }
 
-      const chunks = await this.vectorStore.listChunks(root, {
-        docId,
-        kind: 'rag',
-        ...(resolved.length > 0 ? { filter: resolved } : {}),
+      return this.withDocumentLock(root, docId, async () => {
+        const chunks = await this.vectorStore.listChunks!(root, {
+          docId,
+          kind: 'rag',
+          ...(resolved.length > 0 ? { filter: resolved } : {}),
+        });
+        if (!chunks.length) {
+          return { docId, updatedChunks: 0, tags: [], tagSources: {} };
+        }
+
+        const lowercase = ragOptions.tagging.lowercase;
+        const maxDoc = ragOptions.tagging.maxTagsPerDoc;
+        const maxChunk = ragOptions.tagging.maxTagsPerChunk;
+
+        // 计算新的文档级标签
+        const firstMeta = chunks[0].meta ?? {};
+        const currentDocTags = Array.isArray(firstMeta.docTags)
+          ? normalizeTags(firstMeta.docTags, { lowercase, limit: maxDoc })
+          : extractTagsFromMeta(firstMeta, lowercase);
+        const currentDocSources = extractTagSourcesFromMeta(firstMeta);
+        const nextDoc = applyManualTagMutation(currentDocTags, currentDocSources, mode, tags, lowercase, maxDoc);
+        const removeSet = mode === 'remove'
+          ? new Set(normalizeTags(tags, { lowercase }).map(t => t.toLowerCase()))
+          : new Set<string>();
+
+        const updates: Array<{ id: string; meta: Record<string, unknown> }> = [];
+        for (const chunk of chunks) {
+          const meta = { ...(chunk.meta ?? {}) };
+          const existingOwn = Array.isArray(meta.chunkTags)
+            ? normalizeTags(meta.chunkTags, { lowercase, limit: maxChunk })
+            : [];
+          const filteredOwn = mode === 'remove'
+            ? existingOwn.filter(t => !removeSet.has(t.toLowerCase()))
+            : existingOwn;
+          const existingSources = extractTagSourcesFromMeta(meta);
+
+          const mergedTags: string[] = [...nextDoc.tags];
+          const mergedSources: Record<string, TagSource> = { ...nextDoc.tagSources };
+          const seenLower = new Set(mergedTags.map(t => t.toLowerCase()));
+          for (const ownTag of filteredOwn) {
+            if (seenLower.has(ownTag.toLowerCase()) || mergedTags.length >= maxChunk) continue;
+            mergedTags.push(ownTag);
+            seenLower.add(ownTag.toLowerCase());
+            mergedSources[ownTag] = existingSources[ownTag] ?? 'manual';
+          }
+
+          meta.tags = mergedTags;
+          meta.docTags = nextDoc.tags;
+          if (filteredOwn.length > 0) {
+            meta.chunkTags = filteredOwn;
+          } else {
+            delete meta.chunkTags;
+          }
+          meta.tagSources = mergedSources;
+          updates.push({ id: chunk.id, meta });
+        }
+
+        const updatedChunks = await this.vectorStore.updateChunksMeta!(root, updates);
+        if (updatedChunks > 0 && dir === undefined && this.source.readDocumentMetadata && this.source.saveDocumentMetadata) {
+          const existingSourceMeta = await this.source.readDocumentMetadata(docId);
+          if (existingSourceMeta) {
+            const manualDocTags = nextDoc.tags.filter(t => nextDoc.tagSources[t] === 'manual');
+            await this.source.saveDocumentMetadata(docId, {
+              ...(existingSourceMeta.metadata ? { metadata: existingSourceMeta.metadata } : {}),
+              ...(manualDocTags.length > 0 ? { tags: manualDocTags } : {}),
+            });
+          }
+        }
+        return {
+          docId,
+          updatedChunks,
+          tags: nextDoc.tags,
+          tagSources: nextDoc.tagSources,
+        };
       });
-      if (!chunks.length) {
-        return { docId, updatedChunks: 0, tags: [], tagSources: {} };
-      }
-
-      const lowercase = ragOptions.tagging.lowercase;
-      const maxDoc = ragOptions.tagging.maxTagsPerDoc;
-      const maxChunk = ragOptions.tagging.maxTagsPerChunk;
-
-      // 计算新的文档级标签
-      const firstMeta = chunks[0].meta ?? {};
-      const currentDocTags = Array.isArray(firstMeta.docTags)
-        ? normalizeTags(firstMeta.docTags, { lowercase, limit: maxDoc })
-        : extractTagsFromMeta(firstMeta, lowercase);
-      const currentDocSources = extractTagSourcesFromMeta(firstMeta);
-      const nextDoc = applyManualTagMutation(currentDocTags, currentDocSources, mode, tags, lowercase, maxDoc);
-      const removeSet = mode === 'remove'
-        ? new Set(normalizeTags(tags, { lowercase }).map(t => t.toLowerCase()))
-        : new Set<string>();
-
-      const updates: Array<{ id: string; meta: Record<string, unknown> }> = [];
-      for (const chunk of chunks) {
-        const meta = { ...(chunk.meta ?? {}) };
-        const existingOwn = Array.isArray(meta.chunkTags)
-          ? normalizeTags(meta.chunkTags, { lowercase, limit: maxChunk })
-          : [];
-        const filteredOwn = mode === 'remove'
-          ? existingOwn.filter(t => !removeSet.has(t.toLowerCase()))
-          : existingOwn;
-        const existingSources = extractTagSourcesFromMeta(meta);
-
-        const mergedTags: string[] = [...nextDoc.tags];
-        const mergedSources: Record<string, TagSource> = { ...nextDoc.tagSources };
-        const seenLower = new Set(mergedTags.map(t => t.toLowerCase()));
-        for (const ownTag of filteredOwn) {
-          if (seenLower.has(ownTag.toLowerCase()) || mergedTags.length >= maxChunk) continue;
-          mergedTags.push(ownTag);
-          seenLower.add(ownTag.toLowerCase());
-          mergedSources[ownTag] = existingSources[ownTag] ?? 'manual';
-        }
-
-        meta.tags = mergedTags;
-        meta.docTags = nextDoc.tags;
-        if (filteredOwn.length > 0) {
-          meta.chunkTags = filteredOwn;
-        } else {
-          delete meta.chunkTags;
-        }
-        meta.tagSources = mergedSources;
-        updates.push({ id: chunk.id, meta });
-      }
-
-      const updatedChunks = await this.vectorStore.updateChunksMeta(root, updates);
-      return {
-        docId,
-        updatedChunks,
-        tags: nextDoc.tags,
-        tagSources: nextDoc.tagSources,
-      };
     });
   }
 
@@ -1133,11 +1388,72 @@ export class RetrieverService {
     return request.dryRun ? execute() : this.mutate(execute);
   }
 
-  deleteDocument(dir: string | undefined, docId: string): Promise<number> {
+  deleteDocument(dir: string | undefined, docId: string, options?: RetrieveOptions): Promise<number> {
     return this.mutate(async () => {
       if (!this.vectorStore.removeDocument) throw new Error('VectorStore does not support removing documents');
-      return this.vectorStore.removeDocument(this.sourceKey(dir), docId);
+      const root = this.sourceKey(dir);
+      const ragOptions = resolveRagOptions(this.configService);
+      const effectiveFilters = this.resolveEffectiveFilters(options);
+      if (effectiveFilters === ACL_DENY_ALL) {
+        return 0;
+      }
+      return this.withDocumentLock(root, docId, async () => {
+        if (effectiveFilters.length > 0 || (options?.scope && options?.enforceAcl !== false)) {
+          if (!this.vectorStore.listChunks) {
+            if (effectiveFilters.length > 0) return 0;
+          } else {
+            const existingChunks = await this.vectorStore.listChunks(root, { docId, kind: 'rag' });
+            if (existingChunks.length === 0) {
+              return 0;
+            }
+            if (!this.canMutateExistingChunks(existingChunks, effectiveFilters, ragOptions.acl, options)) {
+              return 0;
+            }
+          }
+        }
+        return this.vectorStore.removeDocument!(root, docId);
+      });
     });
+  }
+
+  private withDocumentLock<T>(root: string, docId: string, task: () => Promise<T>): Promise<T> {
+    if (typeof this.vectorStore.withDocumentLock === 'function') {
+      return this.vectorStore.withDocumentLock(root, docId, task);
+    }
+    return serializeOnSharedVectorStore(this.vectorStore as unknown as object, `${root}\0${docId}`, task);
+  }
+
+  private async assertDocumentOverwriteAllowed(
+    root: string,
+    docId: string,
+    dir: string | undefined,
+    effectiveFilters: RagFilter[],
+    acl: ResolvedRagAclOptions,
+    options?: RetrieveOptions,
+  ): Promise<void> {
+    if (this.vectorStore.listChunks) {
+      const existingChunks = await this.vectorStore.listChunks(root, { docId, kind: 'rag' });
+      if (existingChunks.length > 0 && !this.canMutateExistingChunks(existingChunks, effectiveFilters, acl, options)) {
+        throw new ForbiddenException(`Document "${docId}" cannot be overwritten outside caller access scope`);
+      }
+    }
+    if (dir === undefined && this.source.readDocumentMetadata) {
+      const existingSourceMeta = await this.source.readDocumentMetadata(docId);
+      if (existingSourceMeta?.metadata) {
+        const syntheticChunk: IndexedChunk = {
+          id: docId,
+          docId,
+          text: '',
+          meta: {
+            ...existingSourceMeta.metadata,
+            ...(existingSourceMeta.tags?.length ? { tags: existingSourceMeta.tags } : {}),
+          },
+        };
+        if (!this.canMutateExistingChunks([syntheticChunk], effectiveFilters, acl, options)) {
+          throw new ForbiddenException(`Document "${docId}" cannot be overwritten outside caller access scope`);
+        }
+      }
+    }
   }
 
   async loadChunk(dir: string | undefined, id: string, options?: RetrieveOptions): Promise<IndexedChunk | null> {
@@ -1236,6 +1552,33 @@ export class RetrieverService {
     return { hits: candidates.slice(0, limit) };
   }
 
+  private canMutateExistingChunks(
+    chunks: readonly IndexedChunk[],
+    effectiveFilters: RagFilter[],
+    acl: ResolvedRagAclOptions,
+    options?: RetrieveOptions,
+  ): boolean {
+    if (effectiveFilters.length > 0 && chunks.some(chunk => !matchesRagFilters(chunk, effectiveFilters))) {
+      return false;
+    }
+    if (options?.enforceAcl !== false && typeof options?.scope === 'string' && options.scope.trim()) {
+      const callerScope = options.scope.trim();
+      const scopeField = acl.scopeField || 'scope';
+      for (const chunk of chunks) {
+        const existingScope = chunk.meta?.[scopeField];
+        if (
+          typeof existingScope === 'string'
+          && existingScope.trim()
+          && existingScope.trim() !== callerScope
+          && existingScope.trim() !== acl.publicScopeValue
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   private resolveEffectiveFilters(options?: RetrieveOptions): RagFilter[] | typeof ACL_DENY_ALL {
     const ragOptions = resolveRagOptions(this.configService);
     const filters: RagFilter[] = [];
@@ -1268,6 +1611,7 @@ export class RetrieverService {
     source: RagSource,
     rebuild: boolean,
     onProgress?: (patch: Partial<RagRebuildJob>) => void,
+    onDocumentMetadata?: (docId: string, meta: Record<string, unknown>, chunkCount?: number) => void,
   ): Promise<RagRebuildResult> {
     if (rebuild && !this.vectorStore.syncDirectory) throw new Error('VectorStore does not support rebuilding the index');
     const root = source.key;
@@ -1304,7 +1648,26 @@ export class RetrieverService {
 
     for (let docIdx = 0; docIdx < documents.length; docIdx++) {
       const doc = documents[docIdx];
-      const { docId, filePath, read, readParsed } = doc;
+      const { docId, filePath, read, readParsed, readMetadata } = doc;
+      let persistedMeta: Record<string, unknown> = {};
+      let persistedTags: string[] = [];
+      if (readMetadata) {
+        try {
+          const stored = await readMetadata();
+          if (stored?.metadata) {
+            persistedMeta = sanitizeCustomMetadata(stored.metadata);
+          }
+          if (stored?.tags?.length) {
+            persistedTags = stored.tags;
+          }
+        } catch {
+          // 忽略单文档 sidecar 读取错误，交由后续解析路径处理
+        }
+      }
+      onDocumentMetadata?.(docId, {
+        ...persistedMeta,
+        ...(persistedTags.length ? { tags: persistedTags } : {}),
+      });
       onProgress?.({
         currentDocId: docId,
         processedDocuments: docIdx,
@@ -1333,7 +1696,11 @@ export class RetrieverService {
             frontmatterMeta = parsed.metadata;
           }
         }
-        docMetadata = { ...parserMeta, ...frontmatterMeta };
+        docMetadata = { ...parserMeta, ...frontmatterMeta, ...persistedMeta };
+        onDocumentMetadata?.(docId, {
+          ...docMetadata,
+          ...(persistedTags.length ? { tags: persistedTags } : {}),
+        });
         chunks = chunker.chunk(text, { ...docMetadata, ...sourceMeta });
       } catch {
         result.failed.push({ docId, stage: 'read' });
@@ -1347,6 +1714,10 @@ export class RetrieverService {
       try {
         const frontmatterTags = normalizeTags(frontmatterMeta.tags, { lowercase: options.tagging.lowercase });
         const parserKeywords = normalizeTags(parserMeta.keywords, { lowercase: options.tagging.lowercase });
+        const manualTags = normalizeTags(
+          persistedTags.length > 0 ? persistedTags : persistedMeta.tags,
+          { lowercase: options.tagging.lowercase },
+        );
         const tagResult = await runTaggingPipeline(
           this.configService,
           options.tagging,
@@ -1360,6 +1731,7 @@ export class RetrieverService {
           {
             frontmatterTags,
             parserKeywords,
+            ...(manualTags.length > 0 ? { manualTags } : {}),
           },
         );
 
@@ -1388,11 +1760,12 @@ export class RetrieverService {
               ...docMetadata,
               ...meta,
               ...sourceMeta,
+              format: docFormat,
               relativePath: docId,
               version,
               ...location,
+              ...(tagResult.applied || chunkTags.length > 0 ? { tags: chunkTags } : {}),
               ...(tagResult.applied ? {
-                tags: chunkTags,
                 docTags: tagResult.docTags,
                 ...(chunkOwnTags.length ? { chunkTags: chunkOwnTags } : {}),
                 tagSources: chunkTagSources,
@@ -1401,6 +1774,14 @@ export class RetrieverService {
           };
         });
         for (const record of documentRecords) records.push(record);
+        onDocumentMetadata?.(
+          docId,
+          {
+            ...docMetadata,
+            ...(tagResult.docTags.length > 0 ? { tags: tagResult.docTags } : {}),
+          },
+          documentRecords.length,
+        );
         dimensions = expectedDimensions;
         result.succeeded.push(docId);
       } catch {

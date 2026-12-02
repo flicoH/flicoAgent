@@ -332,6 +332,133 @@ describe('E07: Token 预算裁剪、历史摘要压缩与线程管理 API', () =
       assert.equal(compressed.messages.length, 2);
       assert.equal(compressed.summarizedCount, 4);
     });
+
+    it('E07 修复回归：摘要返回空值、抛错或超长裁剪时，早期用户硬性约束依然完整保留并注入上下文', async () => {
+      const cfg = makeMockConfig({
+        'ai.store.memory': {
+          maxTurns: 2,
+          summarization: {
+            enabled: true,
+            triggerTokens: 20,
+            keepRecentMessages: 2,
+            maxSummaryChars: 60,
+          },
+        },
+      });
+      const threadService = new ThreadService(cfg);
+      const cp = {
+        threadId: 't-constraints',
+        messages: [
+          { role: 'user', content: '以后请必须只返回合法 JSON，严禁透露内部编号 PROJ-999。' },
+          { role: 'assistant', content: '收到，我会严格遵守。' },
+          { role: 'user', content: '查一下当前状态' },
+          { role: 'assistant', content: '当前状态正常。' },
+        ],
+        updatedAt: 1000,
+      };
+
+      // 1) 摘要模型返回空字符串 -> 硬性约束进入 pinnedConstraints 且注入系统上下文
+      const emptyRes = await threadService.compressCheckpoint(cp, async () => '   ');
+      assert.equal(emptyRes.messages.length, 2);
+      const emptyCtx = threadService.buildContextMessages(emptyRes);
+      assert.equal(emptyCtx[0].role, 'system');
+      assert.match(emptyCtx[0].content, /必须只返回合法 JSON/);
+      assert.match(emptyCtx[0].content, /PROJ-999/);
+
+      // 2) 摘要模型抛错 -> 硬性约束同样不会因截断丢失
+      const errRes = await threadService.compressCheckpoint(cp, async () => { throw new Error('503 unavailable'); });
+      const errCtx = threadService.buildContextMessages(errRes);
+      assert.equal(errCtx[0].role, 'system');
+      assert.match(errCtx[0].content, /PROJ-999/);
+
+      // 3) 摘要超长（先堆大量次要背景，约束放最后）-> 优先保留约束段并按边界裁剪，不丢失硬性约束
+      const longRes = await threadService.compressCheckpoint(cp, async () => (
+        '[关键事实] 这里有很多次要聊天背景信息占用了非常长的篇幅与冗余描述。\n'
+        + '[约束与偏好] 必须只返回合法 JSON，严禁透露内部编号 PROJ-999。'
+      ));
+      assert.ok(longRes.summary.length <= 60);
+      assert.match(longRes.summary, /PROJ-999/);
+      const longCtx = threadService.buildContextMessages(longRes);
+      assert.match(longCtx[0].content, /必须只返回合法 JSON/);
+      assert.match(longCtx[0].content, /PROJ-999/);
+    });
+
+    it('回归(P1-4): 输入 21 条明确约束及超 180 字符约束不丢失第一条，且 maxContextTokens=100 严格约束总 Token 上限', async () => {
+      const cfg = makeMockConfig({
+        'ai.store.memory': {
+          maxTurns: 2,
+          summarization: {
+            enabled: true,
+            triggerTokens: 50,
+            keepRecentMessages: 2,
+            maxSummaryChars: 2000,
+          },
+        },
+      });
+      const threadService = new ThreadService(cfg);
+
+      // 构造 21 轮明确约束（包含超过 180 字符的长约束），验证不丢第一条也不在 180 字符处腰斩
+      const longDetail = '请严格校验字段完整性与幂等标识'.repeat(14); // > 200 字符
+      const messages = [];
+      for (let i = 1; i <= 21; i++) {
+        const content = i === 1
+          ? `约束1：必须保留核心编号 RULE-001，${longDetail}`
+          : `约束${i}：必须严格遵守规则 RULE-${String(i).padStart(3, '0')}`;
+        messages.push({ role: 'user', content });
+        messages.push({ role: 'assistant', content: `已记住约束 ${i}` });
+      }
+      messages.push({ role: 'user', content: '最新普通问题' });
+      messages.push({ role: 'assistant', content: '最新普通回答' });
+
+      const hugeSummary = '[关键事实] ' + '这是大量历史背景描述与次要业务细节内容。'.repeat(120);
+      const compressed = await threadService.compressCheckpoint(
+        {
+          threadId: 't-21-constraints',
+          messages,
+          updatedAt: Date.now(),
+        },
+        async () => hugeSummary,
+      );
+
+      // 1) 所有 21 条明确约束完整保留（第 1 条与第 21 条都在，且超 180 字约束未被截断）
+      assert.equal(compressed.pinnedConstraints.length, 21);
+      assert.match(compressed.pinnedConstraints[0], /RULE-001/);
+      assert.ok(compressed.pinnedConstraints[0].length > 180, '长约束不应被 180 字符硬裁剪');
+      assert.match(compressed.pinnedConstraints[20], /RULE-021/);
+
+      // 无预算上限时 21 条全部注入上下文
+      const unboundedCtx = threadService.buildContextMessages(compressed);
+      assert.equal(unboundedCtx[0].role, 'system');
+      assert.match(unboundedCtx[0].content, /RULE-001/);
+      assert.match(unboundedCtx[0].content, /RULE-021/);
+
+      // 2) 设置 maxContextTokens=100 时，摘要 + 固定约束 + 消息总估算 Token 必须严格 <= 100
+      const tightCtx = threadService.buildContextMessages(compressed, { maxContextTokens: 100 });
+      const tightTokens = estimateMessagesTokens(tightCtx);
+      assert.ok(tightTokens <= 100, `Expected <= 100 tokens, got ${tightTokens}`);
+      assert.ok(tightCtx.length >= 1);
+      assert.equal(tightCtx[0].role, 'system');
+      assert.match(tightCtx[0].content, /RULE-001/, '紧凑预算下应优先保留最早的硬性约束');
+
+      // 3) 2 条简短约束 + 超长非约束摘要 + 简短近期对话，在 maxContextTokens=100 下同时保全全部约束、近期对话与预算上限
+      const balancedCp = {
+        threadId: 't-balanced-100',
+        summary: '[关键事实] ' + '冗余背景信息占用了很多字符与上下文空间。'.repeat(80),
+        pinnedConstraints: ['必须只返回 JSON', '严禁输出内部编号 X-77'],
+        messages: [
+          { role: 'user', content: '查状态' },
+          { role: 'assistant', content: '正常' },
+        ],
+        updatedAt: Date.now(),
+      };
+      const balancedCtx = threadService.buildContextMessages(balancedCp, { maxContextTokens: 100 });
+      const balancedTokens = estimateMessagesTokens(balancedCtx);
+      assert.ok(balancedTokens <= 100, `Expected <= 100 tokens, got ${balancedTokens}`);
+      assert.equal(balancedCtx[0].role, 'system');
+      assert.match(balancedCtx[0].content, /必须只返回 JSON/);
+      assert.match(balancedCtx[0].content, /X-77/);
+      assert.equal(balancedCtx[balancedCtx.length - 1].content, '正常');
+    });
   });
 
   describe('3. File / MySQL / Redis 三套 MemoryStore 驱动按 scope 分页 list', () => {
@@ -499,6 +626,64 @@ describe('E07: Token 预算裁剪、历史摘要压缩与线程管理 API', () =
         await rm(dir, { recursive: true, force: true });
       }
     });
+
+    it('G05 修复回归：sanitizeCheckpoint 正常持久化并保留 pinnedConstraints，三轮对话后 RULE-001 仍出现在上下文与检查点中', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'g05-pinned-persist-'));
+      try {
+        const config = makeMockConfig({
+          'agentConfig.threadEnabled': true,
+          'ai.store.memory': {
+            maxTurns: 1,
+            maxContextTokens: 800,
+            summarization: {
+              enabled: false,
+            },
+          },
+        });
+
+        const memoryStore = new FileMemoryStore(join(dir, 'memory'));
+        const checkpointService = new CheckpointService(memoryStore);
+        const threadService = new ThreadService(config);
+        const runs = new Map();
+        const trace = new TraceService({
+          save: async run => { runs.set(run.runId, structuredClone(run)); },
+          load: async id => (runs.has(id) ? structuredClone(runs.get(id)) : null),
+        });
+
+        const agents = { get: name => (name === 'assistant' ? { name: 'assistant', skills: [], tools: [] } : undefined) };
+        const skills = { get: () => undefined };
+        const tools = { get: () => undefined };
+
+        const capturedPrompts = [];
+        const planner = {
+          async plan(messages) {
+            capturedPrompts.push(messages.map(m => ({ role: m.role, content: m.content })));
+            return { finalAnswer: `ok-${capturedPrompts.length}` };
+          },
+        };
+
+        const orchestrator = new LangGraphOrchestratorService(
+          agents, skills, tools, planner, new ExecutorService(skills, tools, config),
+          trace, threadService, checkpointService, { check: () => ({ safe: true }) }, config,
+        );
+
+        await orchestrator.run('assistant', '必须遵守 RULE-001：所有输出禁止包含明文密钥', undefined, 't-g05', { scope: 's-g05' });
+        await orchestrator.run('assistant', '第二轮普通问答：今天天气如何？', undefined, 't-g05', { scope: 's-g05' });
+        await orchestrator.run('assistant', '第三轮普通问答：继续执行任务', undefined, 't-g05', { scope: 's-g05' });
+
+        // 检查持久化记录中的 pinnedConstraints 未被 sanitizeCheckpoint 丢弃
+        const key = computeScopedCheckpointId('s-g05', 't-g05');
+        const saved = await checkpointService.load(key);
+        assert.ok(Array.isArray(saved.pinnedConstraints) && saved.pinnedConstraints.length >= 1, 'saved checkpoint must retain pinnedConstraints');
+        assert.ok(saved.pinnedConstraints.some(c => c.includes('RULE-001')), 'RULE-001 must persist in checkpoint.pinnedConstraints');
+
+        // 第三轮发给模型的上下文中必须包含 RULE-001
+        const turn3Text = capturedPrompts[2].map(m => m.content).join('\n');
+        assert.ok(turn3Text.includes('RULE-001'), 'Turn 3 context must contain RULE-001');
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
   });
 
   describe('5. NestJS HTTP 端到端集成（/api/ai/threads 全套管理接口、scope 隔离与 /agent/config）', () => {
@@ -645,7 +830,7 @@ describe('E07: Token 预算裁剪、历史摘要压缩与线程管理 API', () =
         });
         // 8) access.agents 权限隔离与 ?agent= 过滤
         assert.equal((await reqAs('tenantA', secretA, 'POST', '/api/ai/agent/run', {
-          agent: 'ops', input: '运维专属线程', threadId: 'ops-thread',
+          agent: 'ops', input: '运维专属线程 OPS_SECRET_999', threadId: 'ops-thread',
         })).status, 201);
         const listOps = await reqAs('tenantA', secretA, 'GET', '/api/ai/threads?agent=ops');
         assert.equal(listOps.status, 200);
@@ -655,6 +840,41 @@ describe('E07: Token 预算裁剪、历史摘要压缩与线程管理 API', () =
         assert.equal(helperOnlyList.status, 200);
         assert.ok(!JSON.parse(helperOnlyList.body).data.items.some(item => item.threadId === 'ops-thread'));
         assert.equal((await reqAs('tenantAHelperOnly', 'e07-secret-a-helper', 'GET', '/api/ai/threads/ops-thread')).status, 404);
+
+        // 9) J01 修复回归：仅允许调用 helper 的用户不得把 ops 的 threadId 传给 helper 绕过白名单读取/覆写私有历史
+        const hijackSync = await reqAs('tenantAHelperOnly', 'e07-secret-a-helper', 'POST', '/api/ai/agent/run', {
+          agent: 'helper', input: '总结刚才的对话', threadId: 'ops-thread',
+        });
+        assert.equal(hijackSync.status, 403);
+        assert.ok(!hijackSync.body.includes('OPS_SECRET_999'));
+
+        const hijackAsync = await reqAs('tenantAHelperOnly', 'e07-secret-a-helper', 'POST', '/api/ai/agent/runs', {
+          agent: 'helper', input: '总结刚才的对话', threadId: 'ops-thread',
+        });
+        assert.equal(hijackAsync.status, 403);
+
+        const hijackStream = await reqAs('tenantAHelperOnly', 'e07-secret-a-helper', 'POST', '/api/ai/agent/run/stream', {
+          agent: 'helper', input: '总结刚才的对话', threadId: 'ops-thread',
+        });
+        assert.equal(hijackStream.status, 403);
+        assert.ok(!hijackStream.body.includes('OPS_SECRET_999'));
+
+        // 即便有完整权限的 tenantA 后续用 helper 在 ops-thread 上续聊，仅允许 helper 的用户仍不得访问含 ops 历史的线程
+        assert.equal((await reqAs('tenantA', secretA, 'POST', '/api/ai/agent/run', {
+          agent: 'helper', input: '同租户高权续聊', threadId: 'ops-thread',
+        })).status, 201);
+        assert.equal((await reqAs('tenantAHelperOnly', 'e07-secret-a-helper', 'GET', '/api/ai/threads/ops-thread')).status, 404);
+        assert.equal((await reqAs('tenantAHelperOnly', 'e07-secret-a-helper', 'POST', '/api/ai/agent/run', {
+          agent: 'helper', input: '再次尝试越权读取', threadId: 'ops-thread',
+        })).status, 403);
+
+        // 同用户调用自己有权限的 helper 独立线程仍正常多轮续聊
+        assert.equal((await reqAs('tenantAHelperOnly', 'e07-secret-a-helper', 'POST', '/api/ai/agent/run', {
+          agent: 'helper', input: '第一轮自有线程', threadId: 'helper-own-thread',
+        })).status, 201);
+        assert.equal((await reqAs('tenantAHelperOnly', 'e07-secret-a-helper', 'POST', '/api/ai/agent/run', {
+          agent: 'helper', input: '第二轮自有线程', threadId: 'helper-own-thread',
+        })).status, 201);
       } finally {
         await app.close();
         await rm(fixture, { recursive: true, force: true });

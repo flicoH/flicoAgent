@@ -76,15 +76,16 @@ export class RagController {
   @Get('documents')
   async documents(@Req() request: Request, @Query('includeMeta') includeMeta?: unknown) {
     checkAccess(request);
+    const access = request.agentRunAccess;
+    const options = {
+      scope: access?.scope,
+      ...(access?.ragFilter ? { filter: access.ragFilter } : {}),
+    };
     if (includeMeta === 'true' || includeMeta === '1') {
-      const access = request.agentRunAccess;
-      const data = await this.retriever.listDocumentsWithMeta(undefined, {
-        scope: access?.scope,
-        ...(access?.ragFilter ? { filter: access.ragFilter } : {}),
-      });
+      const data = await this.retriever.listDocumentsWithMeta(undefined, options);
       return { success: true as const, data };
     }
-    const data = await this.retriever.listDocuments();
+    const data = await this.retriever.listDocuments(undefined, options);
     return { success: true as const, data };
   }
 
@@ -179,7 +180,11 @@ export class RagController {
   async deleteDocument(@Req() request: Request, @Body() body?: { docId?: unknown }) {
     checkAccess(request, true);
     const docId = requiredText(body?.docId, 'docId', 1024);
-    const removed = await this.retriever.deleteDocument(undefined, docId);
+    const access = request.agentRunAccess;
+    const removed = await this.retriever.deleteDocument(undefined, docId, {
+      scope: access?.scope,
+      ...(access?.ragFilter ? { filter: access.ragFilter } : {}),
+    });
     if (!removed) throw new NotFoundException('Indexed document not found');
     return { success: true as const, data: { docId, removed } };
   }
@@ -207,8 +212,13 @@ export class RagController {
   @Post('rebuild')
   async rebuild(@Req() request: Request) {
     checkAccess(request, true);
+    const access = request.agentRunAccess;
     try {
-      const data = await this.retriever.rebuild();
+      const data = await this.retriever.rebuild(undefined, {
+        scope: access?.scope,
+        ...(access?.ragFilter ? { filter: access.ragFilter } : {}),
+        ...(access?.admin === true ? { admin: true } : {}),
+      });
       return { success: true as const, data };
     } catch (error) {
       if (error instanceof RagDirectoryNotFound) throw new NotFoundException(error.message);
@@ -220,20 +230,38 @@ export class RagController {
   @HttpCode(HttpStatus.ACCEPTED)
   async rebuildAsync(@Req() request: Request) {
     checkAccess(request, true);
-    const data = this.retriever.startRebuildJob();
+    const access = request.agentRunAccess;
+    const data = this.retriever.startRebuildJob(undefined, {
+      scope: access?.scope,
+      ...(access?.ragFilter ? { filter: access.ragFilter } : {}),
+      ...(access?.admin === true ? { admin: true } : {}),
+    });
     return { success: true as const, data };
   }
 
   @Get('rebuild/jobs')
   async listRebuildJobs(@Req() request: Request) {
     checkAccess(request);
-    return { success: true as const, data: this.retriever.listRebuildJobs() };
+    const access = request.agentRunAccess;
+    return {
+      success: true as const,
+      data: this.retriever.listRebuildJobs({
+        scope: access?.scope,
+        ...(access?.ragFilter ? { filter: access.ragFilter } : {}),
+        ...(access?.admin === true ? { admin: true } : {}),
+      }),
+    };
   }
 
   @Get('rebuild/jobs/:jobId')
   async getRebuildJob(@Req() request: Request, @Param('jobId') jobId: string) {
     checkAccess(request);
-    const job = this.retriever.getRebuildJob(requiredText(jobId, 'jobId', 128));
+    const access = request.agentRunAccess;
+    const job = this.retriever.getRebuildJob(requiredText(jobId, 'jobId', 128), {
+      scope: access?.scope,
+      ...(access?.ragFilter ? { filter: access.ragFilter } : {}),
+      ...(access?.admin === true ? { admin: true } : {}),
+    });
     if (!job) throw new NotFoundException('Rebuild job not found');
     return { success: true as const, data: job };
   }

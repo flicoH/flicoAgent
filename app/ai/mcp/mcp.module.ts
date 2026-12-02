@@ -1,5 +1,6 @@
 import { Module, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { AgentModule } from '../agent/agent.module';
+import { QuotaModule } from '../governance/quota.module';
 import { RagModule } from '../rag/rag.module';
 import { RuntimeModule } from '../runtime/runtime.module';
 import { SkillModule } from '../skill/skill.module';
@@ -24,6 +25,7 @@ import { McpServerService } from './mcp-server.service';
     ToolModule,
     SkillModule,
     AgentModule,
+    QuotaModule,
     RuntimeModule,
     RagModule,
     StoreModule,

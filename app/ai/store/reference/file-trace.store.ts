@@ -1,9 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TraceRun } from '../../contracts';
 import type { TraceListQuery, TraceStore } from '../store.interface';
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+export interface FileTraceStoreOptions {
+  lockTtlMs?: number;
+  lockTimeoutMs?: number;
+  lockRenewIntervalMs?: number;
+}
 
 /**
  * 文件型 Trace 存储实现 (FileTraceStore)
@@ -11,17 +21,30 @@ import type { TraceListQuery, TraceStore } from '../store.interface';
  * 【无状态框架的持久化参考实现】
  * 每个 runId 单独对应存储目录下的一份 `<runId>.json` 记录：
  * 1. 原子写入：采用“先写临时文件 (.tmp) + rename 原子替换”的双阶段写入机制，避免断电或进程中断产生半损坏的残破 JSON；
- * 2. 安全防卫：严格校验 runId 格式，仅允许字母、数字和连字符，杜绝路径穿越 (Path Traversal) 风险；
- * 3. 容错读取：文件不存在 (ENOENT) 时作为正常未命中返回 null，其他 I/O 错误正常向上抛出；
- * 4. 占位符兼容：去除 ID 外层花括号；查询 `latest` 或 `runId` 时先尝试 runId.json，再回退到最新文件。
+ * 2. 跨实例互斥：提供基于 POSIX 独占锁文件 (`O_CREAT | O_EXCL`) 的 withRunLock / update，避免并发审批领取与状态覆盖；
+ * 3. 安全防卫：严格校验 runId 格式，仅允许字母、数字和连字符，杜绝路径穿越 (Path Traversal) 风险；
+ * 4. 容错读取：文件不存在 (ENOENT) 时作为正常未命中返回 null，其他 I/O 错误正常向上抛出；
+ * 5. 占位符兼容：去除 ID 外层花括号；查询 `latest` 或 `runId` 时先尝试 runId.json，再回退到最新文件。
  *    回退路径读取失败会返回 null；具体 ID 的非 ENOENT 错误会向上抛出。
  */
 export class FileTraceStore implements TraceStore {
+  private readonly lockTtlMs: number;
+  private readonly lockTimeoutMs: number;
+  private readonly lockRenewIntervalMs: number;
+
   /**
    * 构造函数
    * @param rootDir 保存 Trace 文件的根目录绝对路径
+   * @param options 可选文件锁参数
    */
-  constructor(private readonly rootDir: string) {
+  constructor(private readonly rootDir: string, options: FileTraceStoreOptions = {}) {
+    this.lockTtlMs = Math.max(200, Math.floor(options.lockTtlMs ?? 30_000));
+    this.lockTimeoutMs = Math.max(200, Math.floor(options.lockTimeoutMs ?? 15_000));
+    const defaultRenew = Math.max(50, Math.floor(this.lockTtlMs / 3));
+    const configuredRenew = typeof options.lockRenewIntervalMs === 'number' && options.lockRenewIntervalMs > 0
+      ? Math.floor(options.lockRenewIntervalMs)
+      : defaultRenew;
+    this.lockRenewIntervalMs = Math.min(configuredRenew, Math.max(50, Math.floor(this.lockTtlMs / 2)));
     try {
       mkdirSync(this.rootDir, { recursive: true });
       this.ensureInitialTrace();
@@ -71,6 +94,102 @@ export class FileTraceStore implements TraceStore {
     // 先写入唯一临时文件，再原子替换目标文件，避免并发写冲突。
     await writeFile(temporary, JSON.stringify(run, null, 2), 'utf8');
     await rename(temporary, target);
+  }
+
+  async withRunLock<T>(runId: string, task: () => Promise<T>): Promise<T> {
+    await mkdir(this.rootDir, { recursive: true });
+    const lockPath = `${this.filePath(runId)}.lock`;
+    const token = randomUUID();
+    const deadline = Date.now() + this.lockTimeoutMs;
+
+    let acquired = false;
+    while (Date.now() <= deadline) {
+      try {
+        const handle = await open(lockPath, 'wx');
+        try {
+          await handle.writeFile(token, 'utf8');
+        } catch (writeError) {
+          await handle.close().catch(() => undefined);
+          await unlink(lockPath).catch(() => undefined);
+          throw writeError;
+        }
+        await handle.close();
+        acquired = true;
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'EEXIST') {
+          throw error;
+        }
+        try {
+          const info = await stat(lockPath);
+          if (Date.now() - info.mtimeMs > this.lockTtlMs) {
+            const stale = `${lockPath}.${randomUUID()}.stale`;
+            await rename(lockPath, stale).then(() => unlink(stale)).catch(() => undefined);
+            continue;
+          }
+        } catch (statError) {
+          if ((statError as NodeJS.ErrnoException).code === 'ENOENT') {
+            continue;
+          }
+        }
+        await sleep(10);
+      }
+    }
+
+    if (!acquired) {
+      throw new Error(`Timed out waiting for file trace lock "${runId}"`);
+    }
+
+    let stopped = false;
+    let inFlightRenew: Promise<void> | undefined;
+    const renewTimer = setInterval(() => {
+      if (stopped || inFlightRenew) return;
+      inFlightRenew = (async () => {
+        try {
+          const now = new Date();
+          await utimes(lockPath, now, now);
+        } catch {
+          // 忽略单次锁文件续租瞬时错误
+        }
+      })().finally(() => {
+        inFlightRenew = undefined;
+      });
+    }, this.lockRenewIntervalMs);
+    renewTimer.unref?.();
+
+    try {
+      return await task();
+    } finally {
+      stopped = true;
+      clearInterval(renewTimer);
+      if (inFlightRenew) {
+        await inFlightRenew.catch(() => undefined);
+      }
+      try {
+        const current = await readFile(lockPath, 'utf8');
+        if (current === token) {
+          await unlink(lockPath);
+        }
+      } catch {
+        // 锁已被清理或不存在
+      }
+    }
+  }
+
+  async update(
+    runId: string,
+    updater: (run: TraceRun) => TraceRun | void | Promise<TraceRun | void>,
+  ): Promise<TraceRun | null> {
+    return this.withRunLock(runId, async () => {
+      const run = await this.load(runId);
+      if (!run) {
+        return null;
+      }
+      const next = (await updater(run)) ?? run;
+      await this.save(next);
+      return next;
+    });
   }
 
   async list(query: TraceListQuery): Promise<TraceRun[]> {

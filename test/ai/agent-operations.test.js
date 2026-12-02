@@ -251,4 +251,38 @@ describe('SDD Agent 运维能力', () => {
     await writeFile(suite, 'invalid json');
     await assert.rejects(run(), { code: 20 });
   });
+
+  it('G07 修复回归：同步 run() 模型抛错时写入 failed 终态与脱敏 failure，不再留下永久 running 任务', async () => {
+    const planner = async () => {
+      throw new Error('upstream provider exploded with secret=sk-leak-999');
+    };
+    const { service, trace } = harness(planner, {
+      failbot: { name: 'failbot', skills: [], tools: [] },
+    });
+
+    let startedRunId;
+    await assert.rejects(
+      () => service.run('failbot', 'trigger failure', (event) => {
+        if (event.type === 'start') startedRunId = event.runId;
+      }, undefined, { scope: 'g07-scope' }),
+      /upstream provider exploded/,
+    );
+
+    assert.ok(startedRunId, 'run should have created a trace record');
+    const persisted = await trace.load(startedRunId);
+    assert.equal(persisted.status, 'failed');
+    assert.deepEqual(persisted.failure, {
+      code: 'MODEL_FAILED',
+      message: 'Agent execution failed',
+    });
+    assert.equal(persisted.leaseExpiresAt, undefined);
+    assert.ok(!JSON.stringify(persisted).includes('sk-leak-999'), 'failure must not leak raw provider error');
+
+    const queried = await service.find(startedRunId, { scope: 'g07-scope' });
+    assert.equal(queried.status, 'failed');
+    assert.deepEqual(queried.failure, {
+      code: 'MODEL_FAILED',
+      message: 'Agent execution failed',
+    });
+  });
 });

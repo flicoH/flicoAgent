@@ -57,6 +57,8 @@ export interface LlmModelOptions extends LlmGenerationOptions {
   apiKey?: string;
   /** 模型级备用模型注册名链（按顺序切备） */
   fallbacks?: string[];
+  /** 流式调用时是否向 OpenAI-compatible 网关请求 usage 统计（默认 true） */
+  streamUsage?: boolean;
   /** 模型单价配置（用于自动折算运行费用） */
   pricing?: LlmModelPricing;
   use?: LlmProvider | (new (config: LlmModelOptions) => LlmProvider);
@@ -98,6 +100,10 @@ export interface TraceStoreOptions {
   namespace?: string;
   prefix?: string;
   ttlMs?: number;
+  lockTtlMs?: number;
+  lockRenewIntervalMs?: number;
+  lockTimeoutMs?: number;
+  lockTimeoutSeconds?: number;
   client?: RedisLikeClient;
   use?: TraceStore | ((config: ConfigService) => TraceStore | Promise<TraceStore>);
 }
@@ -133,6 +139,8 @@ export interface MemoryStoreOptions {
   prefix?: string;
   ttlMs?: number;
   lockTtlMs?: number;
+  /** Redis 线程锁自动续租周期（毫秒），默认约为 lockTtlMs / 3 */
+  lockRenewIntervalMs?: number;
   lockTimeoutMs?: number;
   lockTimeoutSeconds?: number;
   client?: RedisLikeClient;
@@ -248,6 +256,10 @@ export interface AiRuntimeOptions {
   maxIterations?: number;
   /** 同轮多 tool_calls 的受控并发上限，默认 4（设为 1 时退化为严格串行） */
   toolConcurrency?: number;
+  /** 异步/运行态任务的分布式租约时长（毫秒），默认 30000；执行副本定期续租，超期才判定孤儿中断 */
+  runLeaseTtlMs?: number;
+  /** 跨副本 SSE 订阅增量同步轮询间隔（毫秒），默认 250 */
+  remoteSubscribePollMs?: number;
   delegation?: {
     maxModelCalls?: number;
     maxDepth?: number;
@@ -324,6 +336,8 @@ export interface BootstrapOptions {
   shutdownHooks?: boolean;
   /** HTTP JSON 请求体大小上限（支持多格式 Base64 文档上传），默认 '20mb' */
   bodyLimit?: string;
+  /** 可显式暴露给前端模板 window.options 的公开 UI 配置（禁止放任何密钥/凭据） */
+  publicOptions?: Record<string, unknown>;
   db?: unknown;
   apiSignVerify?: ApiSignVerifyOptions;
   agentConfig?: AgentConfigOptions;

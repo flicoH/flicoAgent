@@ -17,6 +17,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import type { AgentRunAccess } from '../contracts';
+import { isQuotaAdmitted, markQuotaAdmitted } from '../governance/quota.guard';
 import { McpLoader } from './mcp.loader';
 import { McpServerService } from './mcp-server.service';
 
@@ -91,7 +92,9 @@ export class McpController {
       throw new NotFoundException('Reverse MCP server is disabled');
     }
 
-    const access = request.agentRunAccess;
+    const access = isQuotaAdmitted(request)
+      ? markQuotaAdmitted({ ...(request.agentRunAccess ?? {}) })
+      : request.agentRunAccess;
     const config = this.mcpServer.getConfig();
     const now = Date.now();
     this.pruneExpiredSessions(now);

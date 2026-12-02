@@ -304,6 +304,7 @@ export function resolveLlm(
       ...(params.topP !== undefined ? { topP: params.topP } : {}),
       ...(params.timeoutMs !== undefined ? { timeout: params.timeoutMs } : {}),
       maxRetries: params.maxRetries,
+      streamUsage: modelConfig.streamUsage ?? true,
     }),
   };
 }

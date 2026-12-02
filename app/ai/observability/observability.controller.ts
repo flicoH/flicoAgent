@@ -16,7 +16,8 @@ export class ObservabilityController {
   constructor(private readonly telemetry: TelemetryService) {}
 
   @Get('metrics')
-  metrics(@Req() request?: Request) {
+  async metrics(@Req() request?: Request) {
+    await this.telemetry.reconcileWaitingRuns();
     const scope = request?.agentRunAccess?.admin ? undefined : request?.agentRunAccess?.scope;
     return {
       success: true as const,
@@ -26,7 +27,8 @@ export class ObservabilityController {
 
   @Get('prometheus')
   @Header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8')
-  prometheus(@Req() request?: Request): string {
+  async prometheus(@Req() request?: Request): Promise<string> {
+    await this.telemetry.reconcileWaitingRuns();
     const scope = request?.agentRunAccess?.admin ? undefined : request?.agentRunAccess?.scope;
     return this.telemetry.renderPrometheus(scope);
   }

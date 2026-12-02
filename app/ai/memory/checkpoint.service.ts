@@ -13,6 +13,32 @@ function sanitizeCheckpoint(checkpoint: ThreadCheckpoint): ThreadCheckpoint {
       .map(m => ({ role: m.role, content: m.content }))
     : [];
 
+  const cleanPinnedConstraints: string[] = [];
+  if (Array.isArray(checkpoint.pinnedConstraints)) {
+    const seen = new Set<string>();
+    for (const item of checkpoint.pinnedConstraints) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      cleanPinnedConstraints.push(trimmed);
+    }
+  }
+
+  const cleanAgents: string[] = [];
+  if (Array.isArray(checkpoint.agents)) {
+    const seenAgents = new Set<string>();
+    for (const item of checkpoint.agents) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed || seenAgents.has(trimmed)) continue;
+      seenAgents.add(trimmed);
+      cleanAgents.push(trimmed);
+    }
+  }
+
   return {
     threadId: checkpoint.threadId,
     ...(typeof checkpoint.publicThreadId === 'string' && checkpoint.publicThreadId.trim()
@@ -22,9 +48,12 @@ function sanitizeCheckpoint(checkpoint: ThreadCheckpoint): ThreadCheckpoint {
       ? { title: checkpoint.title.trim() } : {}),
     ...(typeof checkpoint.agent === 'string' && checkpoint.agent.trim()
       ? { agent: checkpoint.agent.trim() } : {}),
+    ...(cleanAgents.length > 0 ? { agents: cleanAgents } : {}),
     messages: cleanMessages,
     ...(typeof checkpoint.summary === 'string' && checkpoint.summary.trim()
       ? { summary: checkpoint.summary.trim() } : {}),
+    ...(cleanPinnedConstraints.length > 0
+      ? { pinnedConstraints: cleanPinnedConstraints } : {}),
     ...(typeof checkpoint.summarizedCount === 'number' && Number.isSafeInteger(checkpoint.summarizedCount) && checkpoint.summarizedCount >= 0
       ? { summarizedCount: checkpoint.summarizedCount } : {}),
     ...(typeof checkpoint.createdAt === 'number' && Number.isFinite(checkpoint.createdAt)

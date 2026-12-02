@@ -45,6 +45,8 @@ export interface McpServerConfig {
   name: string;
   /** 通信或调用超时时间（毫秒） */
   timeoutMs?: number;
+  /** stdio 子进程优雅停机等待超时（毫秒，默认 3000；超时后升级 SIGKILL） */
+  shutdownTimeoutMs?: number;
 
   // stdio 本地拉起（与 url 二选一）
   /** 启动命令（例如 node） */
