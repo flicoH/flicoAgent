@@ -84,6 +84,10 @@ function vectorRecord(row: Pick<ChunkRow, 'chunk_id' | 'doc_id' | 'content' | 'm
 }
 
 export class MysqlVectorStore implements VectorStore {
+  readonly capabilities = {
+    atomicReplaceDocument: true,
+    atomicSyncDirectory: true,
+  };
   private readonly namespaceKey: string;
   private readonly lockedConnection = new AsyncLocalStorage<unknown>();
 
@@ -189,6 +193,14 @@ export class MysqlVectorStore implements VectorStore {
         await transaction(chunksTable).insert(rows.slice(start, start + batchSize));
       }
     });
+  }
+
+  async deleteChunks(root: string, ids: readonly string[]): Promise<number> {
+    if (!ids.length) return 0;
+    const keys = ids.map(key);
+    return this.write(async transaction =>
+      this.chunks(transaction, root).whereIn('chunk_key', keys).del(),
+    );
   }
 
   async loadChunk(root: string, id: string): Promise<IndexedChunk | null> {

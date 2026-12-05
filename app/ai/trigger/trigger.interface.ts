@@ -96,6 +96,21 @@ export interface WebhookTriggerConfig {
   replayWindowMs?: number;
 }
 
+export type TriggerStoreDriver = 'memory' | 'file' | 'mysql' | 'redis';
+
+export interface TriggerStoreOptions {
+  driver?: TriggerStoreDriver;
+  path?: string;
+  namespace?: string;
+  prefix?: string;
+  ttlMs?: number;
+  lockTtlMs?: number;
+  lockTimeoutMs?: number;
+  lockTimeoutSeconds?: number;
+  client?: unknown;
+  use?: unknown;
+}
+
 export interface TriggersOptions {
   /** 是否启用定时与 Webhook 触发器；配置了任意 cron / webhooks 时默认自动启用 */
   enabled?: boolean;
@@ -103,6 +118,8 @@ export interface TriggersOptions {
   tickIntervalMs?: number;
   /** 内存保留的最近触发执行审计记录数，默认 200 */
   maxHistory?: number;
+  /** 触发器与 Cron 去重槽持久化存储配置 */
+  store?: string | TriggerStoreOptions;
   /** 静态 Cron 触发器列表 */
   cron?: CronTriggerConfig[];
   /** 静态 Webhook 触发器列表 */

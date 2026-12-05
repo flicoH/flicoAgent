@@ -1,8 +1,29 @@
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import type Knex from 'knex';
 import { ConfigService } from '../../../config/config.service';
 import { resolveMemoryPath } from '../../memory/internal/load-memory-config';
+import {
+  FileJobStore,
+  InMemoryJobStore,
+  type JobStore,
+  MysqlJobStore,
+  RedisJobStore,
+} from '../../runtime/jobs/job-store';
+import {
+  FileToolLedgerStore,
+  InMemoryToolLedgerStore,
+  MysqlToolLedgerStore,
+  RedisToolLedgerStore,
+  type ToolLedgerStore,
+} from '../../tool/tool-ledger';
+import {
+  FileTriggerStore,
+  InMemoryTriggerStore,
+  MysqlTriggerStore,
+  RedisTriggerStore,
+  type TriggerStore,
+} from '../../trigger/trigger-store';
 import { FileMemoryStore } from '../reference/file-memory.store';
 import { FileTraceStore } from '../reference/file-trace.store';
 import { FileVectorStore } from '../reference/file-vector.store';
@@ -12,6 +33,7 @@ import { MysqlVectorStore } from '../reference/mysql-vector.store';
 import { PostgresMemoryStore } from '../reference/postgres-memory.store';
 import { QdrantVectorStore } from '../reference/qdrant-vector.store';
 import { RedisLikeClient, RedisMemoryStore, RedisTraceStore } from '../reference/redis-store';
+import type { DbLockStrategy } from '../internal/db-lock';
 import type { MemoryStore, TraceStore, VectorStore } from '../store.interface';
 
 interface AiStoreConfig {
@@ -19,6 +41,9 @@ interface AiStoreConfig {
     trace?: unknown;
     vector?: unknown;
     memory?: unknown;
+    jobs?: unknown;
+    toolLedger?: unknown;
+    triggers?: unknown;
   };
 }
 
@@ -32,6 +57,7 @@ interface TraceStoreOptions {
   lockRenewIntervalMs?: number;
   lockTimeoutMs?: number;
   lockTimeoutSeconds?: number;
+  lockConnection?: Knex;
   client?: RedisLikeClient;
   use?: TraceStore | ((config: ConfigService) => TraceStore | Promise<TraceStore>);
 }
@@ -46,6 +72,8 @@ interface MemoryStoreConfigOptions {
   lockRenewIntervalMs?: number;
   lockTimeoutMs?: number;
   lockTimeoutSeconds?: number;
+  lockStrategy?: DbLockStrategy;
+  lockConnection?: Knex;
   client?: RedisLikeClient;
   /** 可选独立 Knex 数据库连接（未提供时默认复用全局 DatabaseProvider.knex） */
   connection?: Knex;
@@ -138,7 +166,11 @@ export function requirePostgresConnection(connection: Knex | undefined, option: 
   return connection!;
 }
 
-export async function resolveTraceStore(config: ConfigService, connection?: Knex): Promise<TraceStore> {
+export async function resolveTraceStore(
+  config: ConfigService,
+  connection?: Knex,
+  lockConnection?: Knex,
+): Promise<TraceStore> {
   const options = config.get<AiStoreConfig>('ai')?.store?.trace ?? config.get('ai.store.trace');
   const settings = typeof options === 'object' && options !== null ? options as TraceStoreOptions : undefined;
   if (settings?.use !== undefined) {
@@ -157,8 +189,10 @@ export async function resolveTraceStore(config: ConfigService, connection?: Knex
   }
   const namespace = validateNamespace(settings.namespace, 'ai.store.trace');
   if (settings.driver === 'mysql') {
+    const resolvedLockConn = settings.lockConnection ?? lockConnection;
     return new MysqlTraceStore(requireMysqlConnection(connection, 'ai.store.trace'), namespace, {
       lockTimeoutSeconds: settings.lockTimeoutSeconds,
+      ...(resolvedLockConn ? { lockConnection: requireMysqlConnection(resolvedLockConn, 'ai.store.trace.lockConnection') } : {}),
     });
   }
   if (settings.driver === 'redis') {
@@ -177,7 +211,11 @@ export async function resolveTraceStore(config: ConfigService, connection?: Knex
   throw new Error('Unsupported ai.store.trace.driver');
 }
 
-export async function resolveMemoryStore(config: ConfigService, connection?: Knex): Promise<MemoryStore> {
+export async function resolveMemoryStore(
+  config: ConfigService,
+  connection?: Knex,
+  lockConnection?: Knex,
+): Promise<MemoryStore> {
   const options = config.get<AiStoreConfig>('ai')?.store?.memory ?? config.get('ai.store.memory');
   const settings = typeof options === 'object' && options !== null ? options as MemoryStoreConfigOptions : undefined;
   if (settings?.use !== undefined) {
@@ -191,9 +229,13 @@ export async function resolveMemoryStore(config: ConfigService, connection?: Kne
     return new FileMemoryStore(resolveMemoryPath(config));
   }
   const namespace = validateNamespace(settings.namespace, 'ai.store.memory');
+  const resolvedLockConn = settings.lockConnection ?? lockConnection;
   if (settings.driver === 'mysql') {
     return new MysqlMemoryStore(requireMysqlConnection(settings.connection ?? connection, 'ai.store.memory'), namespace, {
       lockTimeoutSeconds: settings.lockTimeoutSeconds,
+      lockTtlMs: settings.lockTtlMs,
+      lockStrategy: settings.lockStrategy,
+      ...(resolvedLockConn ? { lockConnection: requireMysqlConnection(resolvedLockConn, 'ai.store.memory.lockConnection') } : {}),
     });
   }
   if (isPostgresDriver(settings.driver)) {
@@ -203,6 +245,9 @@ export async function resolveMemoryStore(config: ConfigService, connection?: Kne
       {
         lockTimeoutSeconds: settings.lockTimeoutSeconds,
         lockTimeoutMs: settings.lockTimeoutMs,
+        lockTtlMs: settings.lockTtlMs,
+        lockStrategy: settings.lockStrategy,
+        ...(resolvedLockConn ? { lockConnection: requirePostgresConnection(resolvedLockConn, 'ai.store.memory.lockConnection') } : {}),
       },
     );
   }
@@ -244,4 +289,185 @@ export async function resolveVectorStore(config: ConfigService, connection?: Kne
     return new QdrantVectorStore(settings.url, namespace, settings.dimensions, settings.apiKey);
   }
   throw new Error('Unsupported ai.store.vector.driver');
+}
+
+interface GenericRuntimeStoreOptions {
+  driver?: string;
+  path?: string;
+  archivePath?: string;
+  namespace?: string;
+  prefix?: string;
+  ttlMs?: number;
+  terminalRetentionMs?: number;
+  deadLetterRetentionMs?: number;
+  lockTtlMs?: number;
+  lockRenewIntervalMs?: number;
+  lockTimeoutMs?: number;
+  client?: RedisLikeClient;
+  use?: unknown;
+}
+
+function readTraceStoreInheritance(config: ConfigService): TraceStoreOptions | undefined {
+  const raw = config.get<AiStoreConfig>('ai')?.store?.trace ?? config.get('ai.store.trace');
+  return typeof raw === 'object' && raw !== null ? (raw as TraceStoreOptions) : undefined;
+}
+
+function normalizeGenericStoreOptions(raw: unknown): GenericRuntimeStoreOptions | undefined {
+  if (typeof raw === 'string' && raw.trim()) {
+    return { driver: 'file', path: resolve(process.cwd(), raw.trim()) };
+  }
+  if (raw && typeof raw === 'object') {
+    return raw as GenericRuntimeStoreOptions;
+  }
+  return undefined;
+}
+
+export async function resolveJobStore(config: ConfigService, connection?: Knex): Promise<JobStore> {
+  const raw = config.get<AiStoreConfig>('ai')?.store?.jobs ?? config.get('ai.store.jobs');
+  const settings = normalizeGenericStoreOptions(raw);
+  if (settings?.use !== undefined) {
+    const store = typeof settings.use === 'function'
+      ? await (settings.use as (cfg: ConfigService) => JobStore | Promise<JobStore>)(config)
+      : (settings.use as JobStore);
+    if (typeof store?.enqueue !== 'function' || typeof store?.claimNext !== 'function') {
+      throw new Error('ai.store.jobs.use must provide a JobStore');
+    }
+    return store;
+  }
+
+  const traceSettings = readTraceStoreInheritance(config);
+  const driver = settings?.driver ?? traceSettings?.driver ?? 'file';
+  if (driver === 'memory') {
+    return new InMemoryJobStore();
+  }
+  if (driver === 'file') {
+    const filePath = settings?.path
+      ? resolve(process.cwd(), settings.path)
+      : join(resolveTraceStorePath(config), '_runtime', 'jobs.json');
+    return new FileJobStore(filePath, {
+      lockTtlMs: settings?.lockTtlMs ?? traceSettings?.lockTtlMs,
+      lockRenewIntervalMs: settings?.lockRenewIntervalMs ?? traceSettings?.lockRenewIntervalMs,
+      lockTimeoutMs: settings?.lockTimeoutMs ?? traceSettings?.lockTimeoutMs,
+      ...(settings?.archivePath ? { archivePath: resolve(process.cwd(), settings.archivePath) } : {}),
+    });
+  }
+  const namespace = validateNamespace(settings?.namespace ?? traceSettings?.namespace, 'ai.store.jobs');
+  if (driver === 'mysql') {
+    return new MysqlJobStore(requireMysqlConnection(connection, 'ai.store.jobs'), namespace);
+  }
+  if (driver === 'redis') {
+    const client = settings?.client ?? traceSettings?.client;
+    if (!client || typeof client.get !== 'function' || typeof client.set !== 'function') {
+      throw new Error('ai.store.jobs with driver "redis" requires a RedisLikeClient at client');
+    }
+    return new RedisJobStore(client, {
+      namespace,
+      prefix: settings?.prefix ?? traceSettings?.prefix,
+      ttlMs: settings?.ttlMs ?? traceSettings?.ttlMs,
+      terminalRetentionMs: settings?.terminalRetentionMs ?? config.get<number>('ai.runtime.jobs.terminalRetentionMs'),
+      deadLetterRetentionMs: settings?.deadLetterRetentionMs ?? config.get<number>('ai.runtime.jobs.deadLetterRetentionMs'),
+      lockTtlMs: settings?.lockTtlMs ?? traceSettings?.lockTtlMs,
+      lockTimeoutMs: settings?.lockTimeoutMs ?? traceSettings?.lockTimeoutMs,
+    });
+  }
+  throw new Error('Unsupported ai.store.jobs.driver');
+}
+
+export async function resolveToolLedgerStore(config: ConfigService, connection?: Knex): Promise<ToolLedgerStore> {
+  const raw = config.get<unknown>('ai.tools.ledger')
+    ?? config.get<AiStoreConfig>('ai')?.store?.toolLedger
+    ?? config.get('ai.store.toolLedger');
+  const settings = normalizeGenericStoreOptions(raw);
+  if (settings?.use !== undefined) {
+    const store = typeof settings.use === 'function'
+      ? await (settings.use as (cfg: ConfigService) => ToolLedgerStore | Promise<ToolLedgerStore>)(config)
+      : (settings.use as ToolLedgerStore);
+    if (typeof store?.get !== 'function' || typeof store?.tryAcquire !== 'function') {
+      throw new Error('ai.tools.ledger.use must provide a ToolLedgerStore');
+    }
+    return store;
+  }
+
+  const traceSettings = readTraceStoreInheritance(config);
+  const driver = settings?.driver ?? traceSettings?.driver ?? 'file';
+  if (driver === 'memory') {
+    return new InMemoryToolLedgerStore();
+  }
+  if (driver === 'file') {
+    const filePath = settings?.path
+      ? resolve(process.cwd(), settings.path)
+      : join(resolveTraceStorePath(config), '_runtime', 'tool-ledger.json');
+    return new FileToolLedgerStore(filePath, {
+      lockTtlMs: settings?.lockTtlMs ?? traceSettings?.lockTtlMs,
+      lockRenewIntervalMs: settings?.lockRenewIntervalMs ?? traceSettings?.lockRenewIntervalMs,
+      lockTimeoutMs: settings?.lockTimeoutMs ?? traceSettings?.lockTimeoutMs,
+    });
+  }
+  const namespace = validateNamespace(settings?.namespace ?? traceSettings?.namespace, 'ai.tools.ledger');
+  if (driver === 'mysql') {
+    return new MysqlToolLedgerStore(requireMysqlConnection(connection, 'ai.tools.ledger'), namespace);
+  }
+  if (driver === 'redis') {
+    const client = settings?.client ?? traceSettings?.client;
+    if (!client || typeof client.get !== 'function' || typeof client.set !== 'function') {
+      throw new Error('ai.tools.ledger with driver "redis" requires a RedisLikeClient at client');
+    }
+    return new RedisToolLedgerStore(client, {
+      namespace,
+      prefix: settings?.prefix ?? traceSettings?.prefix,
+      ttlMs: settings?.ttlMs ?? traceSettings?.ttlMs,
+      lockTtlMs: settings?.lockTtlMs ?? traceSettings?.lockTtlMs,
+      lockTimeoutMs: settings?.lockTimeoutMs ?? traceSettings?.lockTimeoutMs,
+    });
+  }
+  throw new Error('Unsupported ai.tools.ledger.driver');
+}
+
+export async function resolveTriggerStore(config: ConfigService, connection?: Knex): Promise<TriggerStore> {
+  const raw = config.get<unknown>('ai.triggers.store')
+    ?? config.get<AiStoreConfig>('ai')?.store?.triggers
+    ?? config.get('ai.store.triggers');
+  const settings = normalizeGenericStoreOptions(raw);
+  if (settings?.use !== undefined) {
+    const store = typeof settings.use === 'function'
+      ? await (settings.use as (cfg: ConfigService) => TriggerStore | Promise<TriggerStore>)(config)
+      : (settings.use as TriggerStore);
+    if (typeof store?.loadState !== 'function' || typeof store?.claimCronSlot !== 'function') {
+      throw new Error('ai.triggers.store.use must provide a TriggerStore');
+    }
+    return store;
+  }
+
+  const traceSettings = readTraceStoreInheritance(config);
+  const driver = settings?.driver ?? traceSettings?.driver ?? 'file';
+  if (driver === 'memory') {
+    return new InMemoryTriggerStore();
+  }
+  if (driver === 'file') {
+    const filePath = settings?.path
+      ? resolve(process.cwd(), settings.path)
+      : join(resolveTraceStorePath(config), '_runtime', 'triggers.json');
+    return new FileTriggerStore(filePath, {
+      lockTtlMs: settings?.lockTtlMs ?? traceSettings?.lockTtlMs,
+      lockRenewIntervalMs: settings?.lockRenewIntervalMs ?? traceSettings?.lockRenewIntervalMs,
+      lockTimeoutMs: settings?.lockTimeoutMs ?? traceSettings?.lockTimeoutMs,
+    });
+  }
+  const namespace = validateNamespace(settings?.namespace ?? traceSettings?.namespace, 'ai.triggers.store');
+  if (driver === 'mysql') {
+    return new MysqlTriggerStore(requireMysqlConnection(connection, 'ai.triggers.store'), namespace);
+  }
+  if (driver === 'redis') {
+    const client = settings?.client ?? traceSettings?.client;
+    if (!client || typeof client.get !== 'function' || typeof client.set !== 'function') {
+      throw new Error('ai.triggers.store with driver "redis" requires a RedisLikeClient at client');
+    }
+    return new RedisTriggerStore(client, {
+      namespace,
+      prefix: settings?.prefix ?? traceSettings?.prefix,
+      lockTtlMs: settings?.lockTtlMs ?? traceSettings?.lockTtlMs,
+      lockTimeoutMs: settings?.lockTimeoutMs ?? traceSettings?.lockTimeoutMs,
+    });
+  }
+  throw new Error('Unsupported ai.triggers.store.driver');
 }

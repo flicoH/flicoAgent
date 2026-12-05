@@ -12,6 +12,9 @@ const DEFAULT_OTLP_TIMEOUT_MS = 10_000;
 const DEFAULT_OTLP_BATCH_SIZE = 32;
 const DEFAULT_OTLP_FLUSH_INTERVAL_MS = 5_000;
 const DEFAULT_OTLP_MAX_QUEUE_SIZE = 1_000;
+const DEFAULT_OTLP_MAX_RETRIES = 3;
+const DEFAULT_OTLP_RETRY_DELAY_MS = 500;
+const DEFAULT_OTLP_MAX_RETRY_DELAY_MS = 10_000;
 const DEFAULT_MAX_RECENT_SPANS = 200;
 const DEFAULT_PROMETHEUS_PREFIX = 'flico_agent';
 
@@ -103,6 +106,12 @@ export function resolveObservabilityConfig(
         batchSize: clampInt(raw?.otlp?.batchSize, DEFAULT_OTLP_BATCH_SIZE, 1, 500),
         flushIntervalMs: clampInt(raw?.otlp?.flushIntervalMs, DEFAULT_OTLP_FLUSH_INTERVAL_MS, 200, 60_000),
         maxQueueSize: clampInt(raw?.otlp?.maxQueueSize, DEFAULT_OTLP_MAX_QUEUE_SIZE, 10, 10_000),
+        maxRetries: clampInt(raw?.otlp?.maxRetries, DEFAULT_OTLP_MAX_RETRIES, 0, 10),
+        retryDelayMs: clampInt(raw?.otlp?.retryDelayMs, DEFAULT_OTLP_RETRY_DELAY_MS, 10, 60_000),
+        maxRetryDelayMs: clampInt(raw?.otlp?.maxRetryDelayMs, DEFAULT_OTLP_MAX_RETRY_DELAY_MS, 50, 300_000),
+        ...(typeof raw?.otlp?.spoolPath === 'string' && raw.otlp.spoolPath.trim()
+          ? { spoolPath: raw.otlp.spoolPath.trim() }
+          : {}),
       },
     } : {}),
     prometheus: {

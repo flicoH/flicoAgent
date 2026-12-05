@@ -41,6 +41,8 @@ const retrieveTool: BuiltinToolFactory = ({ moduleRef }) => {
     name,
     description,
     source: 'builtin',
+    sideEffect: false,
+    retryable: true,
     inputSchema: {
       type: 'object',
       properties: {

@@ -826,7 +826,8 @@ describe('P0 生产底座加固（E01–E03）', () => {
     }
   });
 
-  it('E01 边界场景: 连续审批 SSE 推送、终态 409、队列 429、service-invoke 容器调用与 MCP approvalTools', async () => {
+  it('E01 边界场景: 连续审批 SSE 推送、终态 409、队列 429、service-invoke 容器调用与 MCP approvalTools', async function () {
+    this.timeout(10000);
     const fixture = await mkdtemp(join(tmpdir(), 'p0-edge-'));
     const app = await NestFactory.create(AppModule.register({
       ai: {

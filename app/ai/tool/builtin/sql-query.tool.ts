@@ -873,6 +873,8 @@ export default function createSqlQueryTool(deps: BuiltinToolDeps): ToolDefinitio
       },
     },
     source: 'builtin',
+    sideEffect: false,
+    retryable: true,
     async execute(rawInput: unknown, ctx?: Record<string, unknown>): Promise<unknown> {
       const options = resolveSqlToolOptions(getConfig());
       if (!options.enabled) {

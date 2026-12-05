@@ -43,7 +43,7 @@ export const DEFAULT_RAG_OPTIONS = {
     name: 'retrieve',
     description: '从私有知识库检索片段。使用片段时，在答案正文原样插入该片段的 citation 标记。',
   },
-} satisfies Required<Omit<RagOptions, 'chunker' | 'wiki' | 'source' | 'fixtures' | 'rerank' | 'acl' | 'parsers' | 'tagging'>>;
+} satisfies Required<Omit<RagOptions, 'chunker' | 'wiki' | 'source' | 'fixtures' | 'rerank' | 'acl' | 'parsers' | 'tagging' | 'requireAtomicReplace' | 'maxConcurrentWrites' | 'maxConcurrentWritesPerScope'>>;
 
 export interface ResolvedRagRerankOptions {
   enabled: boolean;
@@ -117,6 +117,9 @@ export interface ResolvedRagOptions {
   acl: ResolvedRagAclOptions;
   parsers: ResolvedRagParsersOptions;
   tagging: ResolvedRagTaggingOptions;
+  requireAtomicReplace: boolean;
+  maxConcurrentWrites: number;
+  maxConcurrentWritesPerScope: number;
 }
 
 /**
@@ -312,5 +315,12 @@ export function resolveRagOptions(
     acl: resolveAclOptions(raw.acl),
     parsers: resolveParsersOptions(raw.parsers),
     tagging: resolveTaggingOptions(raw.tagging),
+    requireAtomicReplace: raw.requireAtomicReplace === true,
+    maxConcurrentWrites: typeof raw.maxConcurrentWrites === 'number' && raw.maxConcurrentWrites >= 1
+      ? Math.floor(raw.maxConcurrentWrites)
+      : 8,
+    maxConcurrentWritesPerScope: typeof raw.maxConcurrentWritesPerScope === 'number' && raw.maxConcurrentWritesPerScope >= 1
+      ? Math.floor(raw.maxConcurrentWritesPerScope)
+      : 4,
   };
 }

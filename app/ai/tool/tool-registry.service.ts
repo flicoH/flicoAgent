@@ -3,13 +3,31 @@ import { ModuleRef } from '@nestjs/core';
 import { builtinTools } from './builtin';
 import { ToolDefinition } from './tool.interface';
 
+export interface McpToolSyncDiff {
+  added: string[];
+  removed: string[];
+  updated: string[];
+}
+
+function toolDefinitionDigest(tool: ToolDefinition): string {
+  return JSON.stringify({
+    description: tool.description ?? '',
+    inputSchema: tool.inputSchema ?? null,
+    outputSchema: tool.outputSchema ?? null,
+    approval: tool.approval ?? null,
+    sideEffect: typeof tool.sideEffect === 'boolean' ? tool.sideEffect : null,
+    retryable: tool.retryable ?? null,
+    mcpRemoteName: tool.mcpRemoteName ?? tool.name,
+  });
+}
+
 /**
  * 工具注册表服务 (ToolRegistryService)
  *
  * 【核心职责】
  * 统一管理框架内置工具 (builtin)、RAG 检索工具、以及 MCP 外部工具的注册与查询：
  * 1. 模块初始化 (onModuleInit) 时，自动遍历执行 `builtinTools` 工厂，完成内置工具实例化并登记；
- * 2. 提供 `register` 方法支持运行时动态扩展注册其他工具；
+ * 2. 提供 `register` / `upsert` / `unregister` / `syncServerTools` 方法支持运行时动态扩展与热刷新；
  * 3. 严格校验工具名称唯一性，防止同名冲突；
  * 4. 向 Controller 和 Runtime 提供工具检索与列表查询接口。
  */
@@ -53,6 +71,85 @@ export class ToolRegistryService implements OnModuleInit {
       ...tool,
       source: tool.source ?? 'builtin',
     });
+  }
+
+  /**
+   * 新增或替换指定工具定义（用于 MCP 工具动态重发现与 Schema 热更新）
+   */
+  upsert(tool: ToolDefinition): 'added' | 'updated' {
+    if (!tool.name) {
+      throw new Error('Tool name is required');
+    }
+    const existed = this.tools.has(tool.name);
+    this.tools.set(tool.name, {
+      ...tool,
+      source: tool.source ?? 'builtin',
+    });
+    return existed ? 'updated' : 'added';
+  }
+
+  /**
+   * 从注册表移除指定名称的工具
+   */
+  unregister(name: string): boolean {
+    return this.tools.delete(name);
+  }
+
+  /**
+   * 按 MCP Server 粒度原子同步最新发现的工具清单：
+   * 移除已下线工具、新增新发现工具、刷新描述或 Schema 变更的工具。
+   */
+  syncServerTools(
+    serverName: string,
+    nextTools: ToolDefinition[],
+    previousNames: readonly string[] = [],
+  ): McpToolSyncDiff {
+    const ownedNames = new Set<string>(previousNames);
+    for (const [name, tool] of this.tools.entries()) {
+      if (tool.mcpServer === serverName) {
+        ownedNames.add(name);
+      }
+    }
+
+    const nextMap = new Map<string, ToolDefinition>();
+    for (const rawTool of nextTools) {
+      nextMap.set(rawTool.name, {
+        ...rawTool,
+        source: rawTool.source ?? 'mcp',
+        mcpServer: serverName,
+      });
+    }
+
+    const removed: string[] = [];
+    for (const oldName of ownedNames) {
+      if (!nextMap.has(oldName)) {
+        const current = this.tools.get(oldName);
+        if (current && (!current.mcpServer || current.mcpServer === serverName)) {
+          this.tools.delete(oldName);
+          removed.push(oldName);
+        }
+      }
+    }
+
+    const added: string[] = [];
+    const updated: string[] = [];
+    for (const [name, nextTool] of nextMap.entries()) {
+      const existing = this.tools.get(name);
+      if (!existing) {
+        this.tools.set(name, nextTool);
+        added.push(name);
+        continue;
+      }
+      if (existing.mcpServer && existing.mcpServer !== serverName) {
+        throw new Error(`Duplicate tool name "${name}" between MCP servers "${existing.mcpServer}" and "${serverName}"`);
+      }
+      if (toolDefinitionDigest(existing) !== toolDefinitionDigest(nextTool)) {
+        updated.push(name);
+      }
+      this.tools.set(name, nextTool);
+    }
+
+    return { added, removed, updated };
   }
 
   /**

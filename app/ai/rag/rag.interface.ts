@@ -372,4 +372,10 @@ export interface RagOptions {
   parsers?: RagParsersOptions;
   /** 可选规则打标与 LLM 自动打标配置 */
   tagging?: RagTaggingOptions;
+  /** 为 true 时要求向量驱动必须支持原子替换（replaceDocument/publishDocumentVersion），禁止降级先删后写（默认 false） */
+  requireAtomicReplace?: boolean;
+  /** 全局最大并发文档写入数，默认 8 */
+  maxConcurrentWrites?: number;
+  /** 单租户 (scope) 最大并发文档写入数，默认 4 */
+  maxConcurrentWritesPerScope?: number;
 }

@@ -49,11 +49,11 @@ export function withFileLock<T>(
   const pollIntervalMs = Math.max(5, Math.floor(options.pollIntervalMs ?? 10));
 
   return serializeInProcess(canonicalLockPath, async () => {
-    await mkdir(dirname(canonicalLockPath), { recursive: true });
     const token = randomUUID();
     const deadline = Date.now() + lockTimeoutMs;
 
     let acquired = false;
+    let acquiredAt = 0;
     while (Date.now() <= deadline) {
       try {
         const handle = await open(canonicalLockPath, 'wx');
@@ -66,9 +66,14 @@ export function withFileLock<T>(
         }
         await handle.close();
         acquired = true;
+        acquiredAt = Date.now();
         break;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          await mkdir(dirname(canonicalLockPath), { recursive: true });
+          continue;
+        }
         if (code !== 'EEXIST') {
           throw error;
         }
@@ -118,9 +123,13 @@ export function withFileLock<T>(
         await inFlightRenew.catch(() => undefined);
       }
       try {
-        const current = await readFile(canonicalLockPath, 'utf8');
-        if (current === token) {
+        if (Date.now() - acquiredAt < Math.floor(lockTtlMs / 2)) {
           await unlink(canonicalLockPath);
+        } else {
+          const current = await readFile(canonicalLockPath, 'utf8');
+          if (current === token) {
+            await unlink(canonicalLockPath);
+          }
         }
       } catch {
         // 锁已被清理或不存在

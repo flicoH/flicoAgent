@@ -1,4 +1,4 @@
-import type { QuotaLimits } from '../../config/bootstrap-options';
+import type { QuotaBudgetMode, QuotaLimits } from '../../config/bootstrap-options';
 import type { LongTermMemoryConfigSummary } from '../memory/long-term-memory.interface';
 import type { ObservabilityConfigSummary } from '../observability/observability.interface';
 import type { ChunkStrategy, RagFilter, RagRerankProviderType } from '../rag/rag.interface';
@@ -46,6 +46,81 @@ export interface PlanResult {
 }
 
 /**
+ * 模型调用用途分类
+ */
+export type ModelCallPurpose =
+  | 'plan'
+  | 'make_plan'
+  | 'review'
+  | 'synthesize'
+  | 'output_repair'
+  | 'chat'
+  | 'summary'
+  | 'memory_extraction'
+  | 'rag_tagging'
+  | 'auxiliary'
+  | (string & {});
+
+/**
+ * 辅助模型调用计量记录（如会话摘要、长期记忆提取等非主循环推理步骤）
+ */
+export interface AuxiliaryModelCallRecord {
+  purpose: ModelCallPurpose;
+  model?: string;
+  usage?: TokenUsage;
+  cost?: CostEstimate;
+  durationMs: number;
+  timestamp: string;
+}
+
+/**
+ * Agent / Prompt / 工具 Schema / 模型配置版本指纹
+ */
+export interface AgentDefinitionVersionInfo {
+  agentVersion?: string;
+  digest: string;
+  promptDigest: string;
+  toolSchemasDigest: string;
+  modelConfigDigest: string;
+  capturedAt?: string;
+}
+
+/**
+ * 工具或技能 Schema 快照条目
+ */
+export interface ToolSchemaSnapshotEntry {
+  kind: 'skill' | 'tool';
+  description: string;
+  inputSchema: unknown;
+  approval?: 'required';
+  sideEffect?: boolean;
+  retryable?: boolean;
+}
+
+/**
+ * 持久化于 TraceRun / RunContinuation 中的 Agent 定义完整版本快照
+ */
+export interface AgentDefinitionSnapshot extends AgentDefinitionVersionInfo {
+  workflowDigest?: string;
+  agentDefinition: Record<string, unknown>;
+  toolSchemas: Record<string, ToolSchemaSnapshotEntry>;
+  capturedAt: string;
+}
+
+/**
+ * 审批恢复审计记录
+ */
+export interface ApprovalResumeAuditEntry {
+  approvalId: string;
+  approved: boolean;
+  policy: string;
+  pinnedDigest?: string;
+  currentDigest?: string;
+  drift?: Record<string, boolean>;
+  resumedAt: string;
+}
+
+/**
  * 执行器单次执行结果 (ExecutionResult)
  */
 export interface ExecutionResult {
@@ -57,6 +132,12 @@ export interface ExecutionResult {
   source?: 'builtin' | 'mcp';
   /** 已创建的委派运行 ID。 */
   childRunId?: string;
+  /** 本次调用的幂等键 */
+  idempotencyKey?: string;
+  /** 超时/中止后外部副作用结果是否处于未知状态 */
+  outcomeUnknown?: boolean;
+  /** 是否直接重放了幂等账本中的既有结果 */
+  replayed?: boolean;
   /** 成功执行后的输出结果 */
   output?: unknown;
   /** 输出超出 maxOutputChars 上限时标注为 true */
@@ -147,10 +228,12 @@ export interface RunSummary {
   createdAt: string;
   updatedAt: string;
   usage?: TokenUsage;
+  usageByPurpose?: Record<string, TokenUsage>;
   cost?: CostEstimate;
   modelDurationMs?: number;
   failure?: RunFailure;
   approval?: PendingApproval;
+  definitionVersion?: AgentDefinitionVersionInfo;
   parentRunId?: string;
   rootRunId?: string;
 }
@@ -159,7 +242,7 @@ export interface RunContinuation {
   iteration: number;
   maxIterations: number;
   messages: LlmMessage[];
-  toolCalls: Array<{ id: string; name: string; args: unknown }>;
+  toolCalls: Array<{ id: string; stableCallId?: string; name: string; args: unknown }>;
   executionResults: ExecutionResult[];
   pendingIndex: number;
   pendingKind: 'skill' | 'tool';
@@ -174,6 +257,8 @@ export interface RunContinuation {
   userInputText?: string;
   /** 经过输入护栏/多模态归一化后的纯文本，供审批恢复后长期记忆提取与遥测复原 */
   userPlainText?: string;
+  /** 暂停时的 Agent / Prompt / 工具 Schema / 模型配置版本快照 */
+  definitionSnapshot?: AgentDefinitionSnapshot;
   /** 原运行发起方的配额与用户身份上下文，确保审批恢复后计费/预算/长期记忆归属不丢失 */
   quotaAccess?: {
     keyId?: string;
@@ -196,6 +281,54 @@ export interface RunContinuation {
   };
   ancestry?: string[];
   ragFilter?: RagFilter | RagFilter[];
+}
+
+/** 运行图节点级检查点快照：用于故障/丢租约接管后从已完成节点之后精准恢复 */
+export interface RunExecutionCheckpoint {
+  nextNode: string;
+  iteration: number;
+  maxIterations: number;
+  messages: LlmMessage[];
+  toolCalls?: Array<{ id: string; stableCallId?: string; name: string; args: unknown }>;
+  executionResults?: ExecutionResult[];
+  resumeIndex?: number;
+  taskPlan?: string[];
+  taskIndex?: number;
+  previousDraft?: string;
+  reflectionRevisions?: number;
+  finalAnswer?: string;
+  structuredOutput?: unknown;
+  outputRepairRetries?: number;
+  outputValidationDone?: boolean;
+  outputValidationError?: RunFailure;
+  isMaxIterationError?: boolean;
+  custom?: Record<string, unknown>;
+  budget?: {
+    remainingModelCalls: number;
+    maxDepth: number;
+    remainingChildRuns: number;
+    allowedAgents?: string[];
+  };
+  ancestry?: string[];
+  checkpointId?: string;
+  checkpointUpdatedAt?: number;
+  threadEnabled?: boolean;
+  userInputText?: string;
+  userPlainText?: string;
+  quotaAccess?: {
+    keyId?: string;
+    userId?: string;
+    accessQuota?: QuotaLimits;
+  };
+  ragFilter?: RagFilter | RagFilter[];
+  otel?: {
+    traceId: string;
+    rootSpanId: string;
+    sampled: boolean;
+    startedAtMs: number;
+    reportedUsage?: TokenUsage;
+  };
+  updatedAt: string;
 }
 
 /** 模型供应商报告的单轮用量，或同一次运行中已上报用量的合计。 */
@@ -223,6 +356,7 @@ export interface CostEstimate {
 /** 当前调用方的限流与当日配额使用状态 */
 export interface QuotaStatusResponse {
   enabled: boolean;
+  budgetMode?: QuotaBudgetMode;
   subject: string;
   day: string;
   resetAt: string;
@@ -231,6 +365,10 @@ export interface QuotaStatusResponse {
     tokens: number;
     cost: number;
     requests: number;
+  };
+  reserved?: {
+    tokens: number;
+    cost: number;
   };
   remaining: {
     tokens?: number;
@@ -255,6 +393,8 @@ export interface Step {
   citations?: Citation[];
   /** 模型调用用量。null 表示本轮未上报，缺省表示步骤未记录模型调用。 */
   usage?: TokenUsage | null;
+  /** 本步模型调用用途标记（plan / make_plan / review / synthesize / output_repair 等） */
+  purpose?: ModelCallPurpose;
   /** 本轮模型规划调用耗时（毫秒） */
   modelDurationMs?: number;
   /** 本步骤实际执行成功的模型注册名（或 fallback 切换后的目标模型名） */
@@ -269,6 +409,12 @@ export interface Step {
   source?: 'builtin' | 'mcp';
   /** 已创建的委派运行 ID。 */
   childRunId?: string;
+  /** 工具执行幂等键 */
+  idempotencyKey?: string;
+  /** 超时或中止后工具副作用结果是否未知 */
+  outcomeUnknown?: boolean;
+  /** 是否重放了幂等账本中的已有结果 */
+  replayed?: boolean;
   /** 输入数据 */
   input?: unknown;
   /** 输出数据 */
@@ -305,8 +451,12 @@ export interface RunResult {
   citations?: Citation[];
   /** 本次运行已记录的模型用量汇总 */
   usage?: TokenUsage;
+  /** 按模型调用用途（plan / summary / memory_extraction 等）拆分的用量明细 */
+  usageByPurpose?: Record<string, TokenUsage>;
   /** 依据已配置模型单价折算的费用明细 */
   cost?: CostEstimate;
+  /** 本次运行启动时锁定的 Agent 定义版本指纹 */
+  definitionVersion?: AgentDefinitionVersionInfo;
   /** 本次运行的唯一 ID */
   runId: string;
   /** Agent 产出的最终文本结论 */
@@ -464,6 +614,10 @@ export interface AccessPreviewResult {
 export interface TraceRun extends RunResult {
   scope?: string;
   workerId?: string;
+  /** 单调递增的领取所有权护栏令牌，用于阻止丢租约后的旧执行写入 */
+  fencingToken?: number;
+  lastJobId?: string;
+  lastJobVersion?: number;
   /** 内部多副本活跃租约截止时间（ISO 字符串），对外 Trace/Run 详情自动剥离 */
   leaseExpiresAt?: string;
   /** 内部发起方配额归属上下文（供等待审批取消或运行中断时准确记账，对外自动剥离） */
@@ -478,6 +632,14 @@ export interface TraceRun extends RunResult {
     cost: number;
   };
   continuation?: RunContinuation;
+  /** 内部节点级恢复检查点（对外自动剥离） */
+  executionCheckpoint?: RunExecutionCheckpoint;
+  /** 内部完整定义版本快照（对外自动剥离，保留 definitionVersion 与 resumeAudit 供审计） */
+  definitionSnapshot?: AgentDefinitionSnapshot;
+  /** 辅助模型调用账单明细（摘要、长期记忆提取等） */
+  auxiliaryCalls?: AuxiliaryModelCallRecord[];
+  /** 审批恢复版本校验与策略审计日志 */
+  resumeAudit?: ApprovalResumeAuditEntry[];
   parentRunId?: string;
   rootRunId?: string;
   delegationDepth?: number;
@@ -485,6 +647,8 @@ export interface TraceRun extends RunResult {
   agent: string;
   /** 调用方传入的初始入参 */
   input: unknown;
+  /** 持久化记录乐观锁版本号，用于并发无长事务 CAS 更新校验 */
+  version?: number;
   /** 记录创建时间（ISO 字符串） */
   createdAt: string;
   /** 最后更新时间（ISO 字符串） */

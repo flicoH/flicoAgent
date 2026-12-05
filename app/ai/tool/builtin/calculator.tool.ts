@@ -294,6 +294,8 @@ const calculatorTool: BuiltinToolFactory = () => ({
   name: 'calculator',
   description: '精确计算数学与财务公式表达式（支持 + - * / % ^、括号、PI/E、abs/round/sqrt/pow/min/max/clamp 等安全函数与数值变量）。',
   source: 'builtin',
+  sideEffect: false,
+  retryable: true,
   inputSchema: {
     type: 'object',
     required: ['expression'],

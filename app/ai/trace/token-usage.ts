@@ -1,6 +1,6 @@
 import type { ConfigService } from '../../config/config.service';
 import type { LlmModelOptions, LlmModelPricing, LlmOptions } from '../../config/bootstrap-options';
-import type { CostEstimate, Step, TokenUsage } from '../contracts';
+import type { AuxiliaryModelCallRecord, CostEstimate, Step, TokenUsage } from '../contracts';
 
 function isNonNegativeSafeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -30,19 +30,62 @@ export function isTokenUsage(usage: Partial<TokenUsage> | null | undefined): usa
   return true;
 }
 
-/** 仅累加有效的上报值。没有有效数据时返回 undefined，实际零用量仍保留为 0。 */
-export function summarizeTokenUsage(steps: readonly Step[]): TokenUsage | undefined {
+/** 仅累加有效的上报值（包含主循环步骤与辅助模型调用）。没有有效数据时返回 undefined，实际零用量仍保留为 0。 */
+export function summarizeTokenUsage(
+  steps: readonly Step[],
+  auxiliaryCalls?: readonly AuxiliaryModelCallRecord[],
+): TokenUsage | undefined {
   let total: TokenUsage | undefined;
-  for (const { usage } of steps) {
+  const addUsage = (usage: Partial<TokenUsage> | null | undefined) => {
     if (!isTokenUsage(usage)) {
-      continue;
+      return;
     }
     total ??= { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
     total.inputTokens += usage.inputTokens ?? 0;
     total.outputTokens += usage.outputTokens ?? 0;
     total.totalTokens += usage.totalTokens;
+  };
+  for (const { usage } of steps) {
+    addUsage(usage);
+  }
+  if (Array.isArray(auxiliaryCalls)) {
+    for (const call of auxiliaryCalls) {
+      addUsage(call.usage);
+    }
   }
   return total;
+}
+
+/**
+ * 按模型调用用途（plan / make_plan / review / synthesize / output_repair / summary / memory_extraction 等）拆分用量。
+ */
+export function summarizeTokenUsageByPurpose(
+  steps: readonly Step[],
+  auxiliaryCalls?: readonly AuxiliaryModelCallRecord[],
+): Record<string, TokenUsage> | undefined {
+  const byPurpose: Record<string, TokenUsage> = {};
+  const add = (purpose: string, usage: Partial<TokenUsage> | null | undefined) => {
+    if (!isTokenUsage(usage)) return;
+    const key = purpose.trim() || 'auxiliary';
+    const bucket = byPurpose[key] ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    bucket.inputTokens += usage.inputTokens ?? 0;
+    bucket.outputTokens += usage.outputTokens ?? 0;
+    bucket.totalTokens += usage.totalTokens;
+    byPurpose[key] = bucket;
+  };
+
+  for (const step of steps) {
+    if (!isTokenUsage(step.usage)) continue;
+    const purpose = step.purpose ?? (step.type === 'plan' ? 'plan' : step.type);
+    add(purpose, step.usage);
+  }
+  if (Array.isArray(auxiliaryCalls)) {
+    for (const call of auxiliaryCalls) {
+      add(call.purpose, call.usage);
+    }
+  }
+
+  return Object.keys(byPurpose).length > 0 ? byPurpose : undefined;
 }
 
 export interface NormalizedModelPricing {
@@ -163,32 +206,50 @@ export function calculateUsageCost(
 }
 
 /**
- * 按每一步实际命中的 step.model 分别算费并累加（支持主备模型不同单价场景）。
- * 若没有任何可计费步骤，返回 undefined（不污染未配单价时的返回契约）。
+ * 按每一步及辅助调用实际命中的 model 分别算费并累加（支持主备模型与独立摘要/记忆模型不同单价场景）。
+ * 若没有任何可计费条目，返回 undefined（不污染未配单价时的返回契约）。
  */
 export function summarizeRunCost(
   steps: readonly Step[],
   pricingLookup: (modelName?: string) => LlmModelPricing | NormalizedModelPricing | undefined,
   fallbackModel?: string,
+  auxiliaryCalls?: readonly AuxiliaryModelCallRecord[],
 ): CostEstimate | undefined {
   let inputSum = 0;
   let outputSum = 0;
   let currency: string | undefined;
   let hasCost = false;
 
-  for (const step of steps) {
-    if (!isTokenUsage(step.usage)) continue;
-    const pricing = pricingLookup(step.model ?? fallbackModel);
-    if (!pricing) continue;
-    const estimated = calculateUsageCost(step.usage, pricing);
-    if (!estimated) continue;
+  const accumulate = (usage: Partial<TokenUsage> | null | undefined, modelName?: string, precomputedCost?: CostEstimate) => {
+    if (precomputedCost) {
+      if (currency && precomputedCost.currency !== currency) return;
+      currency ??= precomputedCost.currency;
+      inputSum += precomputedCost.inputCost;
+      outputSum += precomputedCost.outputCost;
+      hasCost = true;
+      return;
+    }
+    if (!isTokenUsage(usage)) return;
+    const pricing = pricingLookup(modelName ?? fallbackModel);
+    if (!pricing) return;
+    const estimated = calculateUsageCost(usage, pricing);
+    if (!estimated) return;
 
     // 多步骤混用不同货币时以首条为准（避免无意义跨币种相加）
-    if (currency && estimated.currency !== currency) continue;
+    if (currency && estimated.currency !== currency) return;
     currency ??= estimated.currency;
     inputSum += estimated.inputCost;
     outputSum += estimated.outputCost;
     hasCost = true;
+  };
+
+  for (const step of steps) {
+    accumulate(step.usage, step.model);
+  }
+  if (Array.isArray(auxiliaryCalls)) {
+    for (const call of auxiliaryCalls) {
+      accumulate(call.usage, call.model, call.cost);
+    }
   }
 
   if (!hasCost || !currency) {

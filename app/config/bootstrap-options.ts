@@ -8,7 +8,12 @@ import type { ObservabilityOptions } from '../ai/observability/observability.int
 import type { RagOptions } from '../ai/rag/rag.interface';
 import type { RedisLikeClient } from '../ai/store/reference/redis-store';
 import type { MemoryStore, TraceStore, VectorStore } from '../ai/store/store.interface';
-import type { TriggersOptions } from '../ai/trigger/trigger.interface';
+import type { TriggersOptions, TriggerStoreOptions } from '../ai/trigger/trigger.interface';
+import type { JobStore } from '../ai/runtime/jobs/job-store';
+import type { ToolLedgerStore } from '../ai/tool/tool-ledger';
+import type { RuntimeLifecycleHooks } from '../ai/runtime/hooks/runtime-hooks';
+import type { AgentGraphExtension } from '../ai/runtime/langgraph/agent.graph';
+import type { DbLockPoolOptions, DbLockStrategy } from '../ai/store/internal/db-lock';
 import type { ConfigService } from './config.service';
 
 export interface LlmGenerationOptions {
@@ -50,6 +55,13 @@ export interface LlmModelPricing {
   currency?: string;
 }
 
+export interface LlmModelCapabilities {
+  /** 模型是否支持原生 tool calling（false 时切备自动降级为文本 JSON 工具协议并转换历史 tool 消息） */
+  toolCalling?: boolean;
+  /** 模型是否支持多模态输入（false 时自动将 image_url/file 降级为文本占位说明） */
+  multimodal?: boolean;
+}
+
 export interface LlmModelOptions extends LlmGenerationOptions {
   provider?: string;
   baseURL?: string;
@@ -61,6 +73,10 @@ export interface LlmModelOptions extends LlmGenerationOptions {
   streamUsage?: boolean;
   /** 模型单价配置（用于自动折算运行费用） */
   pricing?: LlmModelPricing;
+  /** 模型上下文窗口上限（token），供运行期动态上下文预算与切备重算使用 */
+  contextWindow?: number;
+  /** 模型能力声明（用于 fallback 切备时自动降级 tool calling / 多模态） */
+  capabilities?: LlmModelCapabilities;
   use?: LlmProvider | (new (config: LlmModelOptions) => LlmProvider);
 }
 
@@ -93,6 +109,37 @@ export interface EmbeddingOptions extends EmbeddingModelOptions {
 export type VectorStoreDriver = 'file' | 'mysql' | 'qdrant';
 export type TraceStoreDriver = 'file' | 'mysql' | 'redis';
 export type MemoryStoreDriver = 'file' | 'mysql' | 'postgres' | 'pgsql' | 'postgresql' | 'redis';
+export type JobStoreDriver = 'memory' | 'file' | 'mysql' | 'redis';
+export type ToolLedgerStoreDriver = 'memory' | 'file' | 'mysql' | 'redis';
+
+export interface JobStoreOptions {
+  driver?: JobStoreDriver;
+  path?: string;
+  archivePath?: string;
+  namespace?: string;
+  prefix?: string;
+  ttlMs?: number;
+  terminalRetentionMs?: number;
+  deadLetterRetentionMs?: number;
+  lockTtlMs?: number;
+  lockTimeoutMs?: number;
+  lockTimeoutSeconds?: number;
+  client?: RedisLikeClient;
+  use?: JobStore | ((config: ConfigService) => JobStore | Promise<JobStore>);
+}
+
+export interface ToolLedgerStoreOptions {
+  driver?: ToolLedgerStoreDriver;
+  path?: string;
+  namespace?: string;
+  prefix?: string;
+  ttlMs?: number;
+  lockTtlMs?: number;
+  lockTimeoutMs?: number;
+  lockTimeoutSeconds?: number;
+  client?: RedisLikeClient;
+  use?: ToolLedgerStore | ((config: ConfigService) => ToolLedgerStore | Promise<ToolLedgerStore>);
+}
 
 export interface TraceStoreOptions {
   driver?: TraceStoreDriver;
@@ -104,6 +151,8 @@ export interface TraceStoreOptions {
   lockRenewIntervalMs?: number;
   lockTimeoutMs?: number;
   lockTimeoutSeconds?: number;
+  /** 可选独立锁连接池/Knex 实例 */
+  lockConnection?: unknown;
   client?: RedisLikeClient;
   use?: TraceStore | ((config: ConfigService) => TraceStore | Promise<TraceStore>);
 }
@@ -143,6 +192,10 @@ export interface MemoryStoreOptions {
   lockRenewIntervalMs?: number;
   lockTimeoutMs?: number;
   lockTimeoutSeconds?: number;
+  /** 锁策略：advisory | session_advisory | lease | optimistic */
+  lockStrategy?: DbLockStrategy;
+  /** 可选独立锁连接池/Knex 实例（与业务 connection 隔离，防止连接池耗尽） */
+  lockConnection?: unknown;
   client?: RedisLikeClient;
   /** 可选独立 Knex 数据库连接（用于 MySQL/PostgreSQL 与业务主库分离场景） */
   connection?: unknown;
@@ -161,6 +214,11 @@ export interface AiStoreOptions {
   trace?: string | TraceStoreOptions;
   vector?: string | VectorStoreOptions;
   memory?: string | MemoryStoreOptions;
+  jobs?: string | JobStoreOptions;
+  toolLedger?: string | ToolLedgerStoreOptions;
+  triggers?: string | TriggerStoreOptions;
+  /** 为 MySQL / PostgreSQL 存储分配独立的分布式锁连接池（避免持锁连接耗尽业务池） */
+  lockPool?: boolean | DbLockPoolOptions;
 }
 
 export type AccessPolicyStoreDriver = 'file' | 'memory' | 'mysql' | 'redis';
@@ -250,6 +308,38 @@ export interface AiToolsOptions {
   http?: HttpToolOptions;
   /** 内置 sql-query 工具配置 */
   sql?: SqlToolOptions;
+  /** 工具调用幂等账本存储配置 */
+  ledger?: string | ToolLedgerStoreOptions;
+}
+
+export interface AiRuntimeJobsOptions {
+  maxConcurrentRuns?: number;
+  maxQueuedRuns?: number;
+  pollIntervalMs?: number;
+  maxAttempts?: number;
+  retryDelayMs?: number;
+  retryOnFailure?: boolean;
+  /** 终态任务保留期限（毫秒），超期后自动归档清理 */
+  terminalRetentionMs?: number;
+  /** 死信任务保留期限（毫秒），缺省沿用 terminalRetentionMs */
+  deadLetterRetentionMs?: number;
+  /** 后台定期归档检查间隔（毫秒），配置了 terminalRetentionMs 时默认 60000 */
+  archiveIntervalMs?: number;
+}
+
+export interface AiRuntimeContextBudgetOptions {
+  enabled?: boolean;
+  maxInputTokens?: number;
+  maxContextTokens?: number;
+  outputReserveTokens?: number;
+  maxToolResultTokens?: number;
+}
+
+export interface AiRuntimeSseOptions {
+  maxBufferedEvents?: number;
+  maxBufferedBytes?: number;
+  drainTimeoutMs?: number;
+  retryMs?: number;
 }
 
 export interface AiRuntimeOptions {
@@ -260,6 +350,18 @@ export interface AiRuntimeOptions {
   runLeaseTtlMs?: number;
   /** 跨副本 SSE 订阅增量同步轮询间隔（毫秒），默认 250 */
   remoteSubscribePollMs?: number;
+  /** 持久化后台任务队列调度与死信策略 */
+  jobs?: AiRuntimeJobsOptions;
+  /** 每次模型调用前的统一上下文预算配置 */
+  contextBudget?: AiRuntimeContextBudgetOptions;
+  /** 审批恢复时的定义版本兼容策略（pinned | strict | latest，默认 pinned） */
+  approvalResumePolicy?: 'pinned' | 'strict' | 'latest';
+  /** SSE 背压与慢客户端清理配置 */
+  sse?: AiRuntimeSseOptions;
+  /** 运行时生命周期扩展钩子 */
+  hooks?: RuntimeLifecycleHooks[];
+  /** 可插拔 LangGraph 编排扩展映射（键为 AgentDefinition.workflow） */
+  graphExtensions?: Record<string, AgentGraphExtension>;
   delegation?: {
     maxModelCalls?: number;
     maxDepth?: number;
@@ -276,6 +378,8 @@ export interface ApiSignVerifyOptions {
   whiteList?: string[];
 }
 
+export type QuotaBudgetMode = 'soft' | 'hard';
+
 export interface QuotaLimits {
   /** 每秒允许最大请求数 (QPS) */
   qps?: number;
@@ -285,6 +389,8 @@ export interface QuotaLimits {
   dailyTokens?: number;
   /** 每日（UTC 自然日）最大费用预算 */
   dailyCost?: number;
+  /** 日预算执行语义：'soft'（仅入口准入预检，默认）| 'hard'（原子预留 + 逐次模型调用校验 + 结束结算） */
+  budgetMode?: QuotaBudgetMode;
 }
 
 export interface AiQuotaStoreOptions {
@@ -299,6 +405,14 @@ export interface AiQuotaStoreOptions {
 export interface AiQuotaOptions {
   /** 是否启用限流与配额控制；配置了任意规则且未显式设 false 时自动启用 */
   enabled?: boolean;
+  /** 全局默认日预算模式：'soft'（准入预检，默认）| 'hard'（原子预留与逐次模型调用硬约束） */
+  budgetMode?: QuotaBudgetMode;
+  /** hard 模式下单次调用缺省输出 Token 预留量（默认 256） */
+  reserveTokensPerCall?: number;
+  /** hard 模式下无单价模型时的默认单次费用预留 */
+  reserveCostPerCall?: number;
+  /** hard 模式下单笔预留记录的超时自动回收时长（毫秒，默认 300000） */
+  reservationTtlMs?: number;
   /** 全局默认限流/配额规则 */
   default?: QuotaLimits;
   /** 按 scope 覆盖的限流/配额规则 */

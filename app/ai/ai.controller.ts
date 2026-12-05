@@ -32,7 +32,13 @@ import {
   RuntimeEvent,
 } from './contracts';
 import { resolveQuotaConfig } from './governance/load-quota-config';
-import { isQuotaAdmitted, markQuotaAdmitted } from './governance/quota.guard';
+import {
+  attachQuotaReservation,
+  isQuotaAdmitted,
+  markQuotaAdmitted,
+  takeQuotaReservation,
+} from './governance/quota.guard';
+import type { QuotaReservation } from './governance/quota.interface';
 import { QuotaService } from './governance/quota.service';
 import { GuardrailService } from './guardrail/guardrail.service';
 import {
@@ -62,6 +68,12 @@ import {
   resolveLlmCandidates,
 } from './runtime/internal/load-llm-config';
 import { resolveMaxIterations, resolveToolConcurrency } from './runtime/internal/load-runtime-config';
+import {
+  formatRunSseEventId,
+  parseSseResumeCursor,
+  resolveSseStreamOptions,
+  SseStreamWriter,
+} from './runtime/internal/sse-stream';
 import {
   enrichMultimodalContent,
   extractPlainTextFromContent,
@@ -156,6 +168,7 @@ function resolveEffectiveRunAccess(
   bodyUserId?: string,
   request?: Request,
 ): AgentRunAccess | undefined {
+  const reservation = takeQuotaReservation(request);
   let effective = access;
   if (bodyUserId) {
     if (access?.userId && access.userId !== bodyUserId && access.admin !== true) {
@@ -167,7 +180,11 @@ function resolveEffectiveRunAccess(
     };
   }
   if (isQuotaAdmitted(request)) {
-    return markQuotaAdmitted({ ...(effective ?? {}) });
+    const out = markQuotaAdmitted({ ...(effective ?? {}) });
+    if (reservation) {
+      attachQuotaReservation(out, reservation);
+    }
+    return out;
   }
   return effective;
 }
@@ -274,205 +291,346 @@ export class AiController {
   @Post('chat')
   async chat(@Body() body: ChatRequest, @Req() request?: Request): Promise<LlmChatResult> {
     const startedAtMs = Date.now();
-    const { messages, model, tools } = resolveChatMessages(body);
-    const enrichedMessages = await this.enrichChatMessages(messages);
-    const preparedMessages = this.inspectChatInputMessages(enrichedMessages);
-    if (preparedMessages.blocked) {
-      return {
-        output: preparedMessages.reason,
-        message: { role: 'assistant', content: preparedMessages.reason },
+    let hardReservation: QuotaReservation | undefined = takeQuotaReservation(request);
+    let budgetLease: { signal: AbortSignal; stop: () => void } | undefined;
+    let settledActual: { tokens?: number; cost?: number } = {};
+    try {
+      const { messages, model, tools } = resolveChatMessages(body);
+      const enrichedMessages = await this.enrichChatMessages(messages);
+      const preparedMessages = this.inspectChatInputMessages(enrichedMessages);
+      const access = request?.agentRunAccess;
+      const quotaCtx = {
+        scope: access?.scope,
+        keyId: access?.keyId,
+        userId: access?.userId,
+        accessQuota: access?.quota,
       };
-    }
-
-    let result: LlmChatResult;
-    let executedModel: string | undefined;
-    if (this.planner) {
-      result = await this.planner.chat(preparedMessages.messages, {
-        model,
-        tools,
-        onResolvedModel: (resolvedKey) => {
-          executedModel = resolvedKey;
-        },
-      });
-    } else {
-      const resolved = resolveLlm(this.configService, model);
-      executedModel = resolved.modelKey;
-      if (resolved.kind === 'custom') {
-        const res = await resolved.provider.chat(preparedMessages.messages, { model, tools });
-        if (Symbol.asyncIterator in res) {
-          let output = '';
-          for await (const chunk of res) output += chunk;
-          result = { output };
-        } else {
-          result = res;
-        }
-      } else {
-        const lcMessages = toLangChainMessages(preparedMessages.messages);
-        const aiMessage = await resolved.model.invoke(lcMessages);
-        const output = typeof aiMessage.content === 'string' ? aiMessage.content : JSON.stringify(aiMessage.content ?? '');
-        const metadata = aiMessage.usage_metadata;
-        const usage = metadata ? {
-          inputTokens: metadata.input_tokens,
-          outputTokens: metadata.output_tokens,
-          totalTokens: metadata.total_tokens,
-        } : undefined;
-        result = {
-          output,
-          message: { role: 'assistant', content: output },
-          ...(usage ? { usage } : {}),
+      if (preparedMessages.blocked) {
+        return {
+          output: preparedMessages.reason,
+          message: { role: 'assistant', content: preparedMessages.reason },
         };
       }
-    }
 
-    result = this.applyChatOutputGuardrail(result);
-    const actualModel = executedModel ?? result.model ?? model;
-    const pricing = resolveModelPricing(this.configService, actualModel);
-    const cost = result.usage && pricing ? calculateUsageCost(result.usage, pricing) : undefined;
-    if (cost) {
-      result = { ...result, cost };
+      const promptEstimate = Math.max(1, preparedMessages.messages.reduce(
+        (sum, m) => sum + Math.max(4, Math.ceil((typeof m.content === 'string' ? m.content.length : 120) / 3)),
+        0,
+      ));
+      let hardMode = Boolean(hardReservation);
+      if (!hardReservation && this.quotaService) {
+        const mode = await this.quotaService.resolveBudgetModeAsync(quotaCtx);
+        if (mode === 'hard') {
+          hardMode = true;
+          const reserveDecision = await this.quotaService.reserveBudget(quotaCtx, {
+            tokens: promptEstimate + 256,
+            minTokens: promptEstimate + 1,
+          });
+          if (!reserveDecision.allowed) {
+            throw new HttpException({
+              success: false,
+              code: reserveDecision.code,
+              message: reserveDecision.message,
+              metric: reserveDecision.metric,
+              limit: reserveDecision.limit,
+              current: reserveDecision.current,
+            }, HttpStatus.TOO_MANY_REQUESTS);
+          }
+          hardReservation = reserveDecision.reservation;
+        }
+      }
+
+      const approvedTokens = hardReservation?.approvedTokens;
+      let hardBudgetMaxTokens: number | undefined;
+      if (typeof approvedTokens === 'number' && Number.isFinite(approvedTokens) && approvedTokens > 0) {
+        const remainingOutput = Math.floor(approvedTokens) - promptEstimate;
+        if (remainingOutput < 1) {
+          throw new HttpException({
+            success: false,
+            code: 'QUOTA_EXCEEDED',
+            message: `Remaining hard token budget (${Math.floor(approvedTokens)}) is insufficient for prompt (${promptEstimate}) and output`,
+            metric: 'dailyTokens',
+          }, HttpStatus.TOO_MANY_REQUESTS);
+        }
+        hardBudgetMaxTokens = remainingOutput;
+      }
+
+      budgetLease = await this.quotaService?.maintainReservation(hardReservation);
+      let result: LlmChatResult;
+      let executedModel: string | undefined;
+      if (this.planner) {
+        result = await this.planner.chat(preparedMessages.messages, {
+          model,
+          tools,
+          signal: budgetLease?.signal,
+          ...(hardBudgetMaxTokens !== undefined ? { maxTokens: hardBudgetMaxTokens } : {}),
+          ...(approvedTokens !== undefined ? { hardBudgetTokens: approvedTokens } : {}),
+          onResolvedModel: (resolvedKey) => {
+            executedModel = resolvedKey;
+          },
+        });
+      } else {
+        const resolved = resolveLlm(this.configService, model, {
+          ...(hardBudgetMaxTokens !== undefined ? { maxTokens: hardBudgetMaxTokens } : {}),
+        });
+        executedModel = resolved.modelKey;
+        if (resolved.kind === 'custom') {
+          const res = await resolved.provider.chat(preparedMessages.messages, {
+            model,
+            tools,
+            signal: budgetLease?.signal,
+            ...(hardBudgetMaxTokens !== undefined ? { maxTokens: hardBudgetMaxTokens } : {}),
+          });
+          if (Symbol.asyncIterator in res) {
+            let output = '';
+            for await (const chunk of res) output += chunk;
+            result = { output };
+          } else {
+            result = res;
+          }
+        } else {
+          const lcMessages = toLangChainMessages(preparedMessages.messages);
+          const aiMessage = await resolved.model.invoke(lcMessages, { signal: budgetLease?.signal });
+          const output = typeof aiMessage.content === 'string' ? aiMessage.content : JSON.stringify(aiMessage.content ?? '');
+          const metadata = aiMessage.usage_metadata;
+          const usage = metadata ? {
+            inputTokens: metadata.input_tokens,
+            outputTokens: metadata.output_tokens,
+            totalTokens: metadata.total_tokens,
+          } : undefined;
+          result = {
+            output,
+            message: { role: 'assistant', content: output },
+            ...(usage ? { usage } : {}),
+          };
+        }
+      }
+
+      result = this.applyChatOutputGuardrail(result);
+      const actualModel = executedModel ?? result.model ?? model;
+      const pricing = resolveModelPricing(this.configService, actualModel);
+      const cost = result.usage && pricing ? calculateUsageCost(result.usage, pricing) : undefined;
+      if (cost) {
+        result = { ...result, cost };
+      }
+      settledActual = { tokens: result.usage?.totalTokens, cost: cost?.totalCost };
+      if (!hardMode && (result.usage?.totalTokens || cost?.totalCost)) {
+        await this.quotaService?.recordUsage(quotaCtx, settledActual).catch(() => undefined);
+      }
+      this.telemetry?.recordChatSpan({
+        model: actualModel ?? 'default',
+        scope: access?.scope,
+        startedAtMs,
+        endedAtMs: Date.now(),
+        usage: result.usage,
+        cost,
+        outputPreview: result.output,
+      });
+      return result;
+    } finally {
+      budgetLease?.stop();
+      if (hardReservation) {
+        await this.quotaService?.settleReservation(hardReservation, settledActual).catch(() => undefined);
+      }
     }
-    const access = request?.agentRunAccess;
-    if (result.usage?.totalTokens || cost?.totalCost) {
-      await this.quotaService?.recordUsage(
-        { scope: access?.scope, keyId: access?.keyId, userId: access?.userId, accessQuota: access?.quota },
-        { tokens: result.usage?.totalTokens, cost: cost?.totalCost },
-      ).catch(() => undefined);
-    }
-    this.telemetry?.recordChatSpan({
-      model: actualModel ?? 'default',
-      scope: access?.scope,
-      startedAtMs,
-      endedAtMs: Date.now(),
-      usage: result.usage,
-      cost,
-      outputPreview: result.output,
-    });
-    return result;
   }
 
   @Post('chat/stream')
   async chatStream(@Body() body: ChatRequest, @Res() response: Response, @Req() request?: Request): Promise<void> {
     const startedAtMs = Date.now();
-    const { messages, model, tools } = resolveChatMessages(body);
-    const enrichedMessages = await this.enrichChatMessages(messages);
-    const preparedMessages = this.inspectChatInputMessages(enrichedMessages);
-    if (preparedMessages.blocked) {
-      this.initSseResponse(response);
-      this.sendSseEvent(response, 'delta', { content: preparedMessages.reason });
-      this.sendSseEvent(response, 'done', { output: preparedMessages.reason });
-      response.end();
-      return;
-    }
-
-    const bufferOutput = Boolean(this.guardrail?.requiresOutputBuffering());
-    const access = request?.agentRunAccess;
-    const streamAbort = new AbortController();
-    const onClientDisconnect = () => {
-      if (!streamAbort.signal.aborted) {
-        streamAbort.abort(new Error('Client disconnected'));
+    let hardReservation: QuotaReservation | undefined = takeQuotaReservation(request);
+    let budgetLease: { signal: AbortSignal; stop: () => void } | undefined;
+    let settledActual: { tokens?: number; cost?: number } = {};
+    let reservationReleased = false;
+    const releaseReservation = async () => {
+      budgetLease?.stop();
+      if (hardReservation && !reservationReleased) {
+        reservationReleased = true;
+        await this.quotaService?.settleReservation(hardReservation, settledActual).catch(() => undefined);
       }
     };
-    const onResponseClose = () => {
-      if (!response.writableEnded) {
-        onClientDisconnect();
-      }
-    };
-    request?.on('aborted', onClientDisconnect);
-    response.on('close', onResponseClose);
-
-    if (this.planner) {
-      resolveLlmCandidates(this.configService, model);
-      this.initSseResponse(response);
-      const heartbeat = this.startHeartbeat(response);
-      try {
-        let executedModel: string | undefined;
-        let result = await this.planner.chatStream(preparedMessages.messages, {
-          model,
-          tools,
-          signal: streamAbort.signal,
-          onResolvedModel: (resolvedKey) => {
-            executedModel = resolvedKey;
-          },
-          onDelta: (content) => {
-            if (!bufferOutput && !streamAbort.signal.aborted && !response.writableEnded) {
-              this.sendSseEvent(response, 'delta', { content });
-            }
-          },
-          resetDelta: () => {
-            if (!bufferOutput && !streamAbort.signal.aborted && !response.writableEnded) {
-              this.sendSseEvent(response, 'delta_reset', {});
-            }
-          },
-        });
-        result = this.applyChatOutputGuardrail(result);
-        const actualModel = executedModel ?? result.model ?? model;
-        const pricing = resolveModelPricing(this.configService, actualModel);
-        const cost = result.usage && pricing ? calculateUsageCost(result.usage, pricing) : undefined;
-        if (cost) result = { ...result, cost };
-        if (bufferOutput && result.output && !streamAbort.signal.aborted && !response.writableEnded) {
-          this.sendSseEvent(response, 'delta', { content: result.output });
-        }
-        if (result.usage?.totalTokens || cost?.totalCost) {
-          await this.quotaService?.recordUsage(
-            { scope: access?.scope, keyId: access?.keyId, userId: access?.userId, accessQuota: access?.quota },
-            { tokens: result.usage?.totalTokens, cost: cost?.totalCost },
-          ).catch(() => undefined);
-        }
-        this.telemetry?.recordChatSpan({
-          model: actualModel ?? 'default',
-          scope: access?.scope,
-          startedAtMs,
-          endedAtMs: Date.now(),
-          usage: result.usage,
-          cost,
-          stream: true,
-          outputPreview: result.output,
-        });
-        if (!streamAbort.signal.aborted && !response.writableEnded) {
-          this.sendSseEvent(response, 'done', result);
-        }
-      } catch {
-        if (!streamAbort.signal.aborted && !response.writableEnded) {
-          this.sendSseEvent(response, 'error', { success: false, message: 'Chat stream failed', code: 500 });
-        }
-      } finally {
-        clearInterval(heartbeat);
-        request?.off('aborted', onClientDisconnect);
-        response.off('close', onResponseClose);
-        if (!response.writableEnded) response.end();
-      }
-      return;
-    }
-
-    const resolved = resolveLlm(this.configService, model);
-    this.initSseResponse(response);
-    const heartbeat = this.startHeartbeat(response);
     try {
-      let output = '';
-      let finalResult: LlmChatResult;
-      if (resolved.kind === 'custom') {
-        const result = await resolved.provider.chat(preparedMessages.messages, {
+      const { messages, model, tools } = resolveChatMessages(body);
+      const enrichedMessages = await this.enrichChatMessages(messages);
+      const preparedMessages = this.inspectChatInputMessages(enrichedMessages);
+      const sseOptions = resolveSseStreamOptions(this.configService);
+      const access = request?.agentRunAccess;
+      const quotaCtx = {
+        scope: access?.scope,
+        keyId: access?.keyId,
+        userId: access?.userId,
+        accessQuota: access?.quota,
+      };
+
+      if (preparedMessages.blocked) {
+        await releaseReservation();
+        const blockedWriter = new SseStreamWriter(response, {
+          ...sseOptions,
+          heartbeatMs: SSE_HEARTBEAT_MS,
+        });
+        blockedWriter.init();
+        await blockedWriter.writeEvent('delta', { content: preparedMessages.reason });
+        await blockedWriter.writeEvent('done', { output: preparedMessages.reason });
+        await blockedWriter.flushAndEnd();
+        return;
+      }
+
+      const promptEstimate = Math.max(1, preparedMessages.messages.reduce(
+        (sum, m) => sum + Math.max(4, Math.ceil((typeof m.content === 'string' ? m.content.length : 120) / 3)),
+        0,
+      ));
+      let hardMode = Boolean(hardReservation);
+      if (!hardReservation && this.quotaService) {
+        const mode = await this.quotaService.resolveBudgetModeAsync(quotaCtx);
+        if (mode === 'hard') {
+          hardMode = true;
+          const reserveDecision = await this.quotaService.reserveBudget(quotaCtx, {
+            tokens: promptEstimate + 256,
+            minTokens: promptEstimate + 1,
+          });
+          if (!reserveDecision.allowed) {
+            throw new HttpException({
+              success: false,
+              code: reserveDecision.code,
+              message: reserveDecision.message,
+              metric: reserveDecision.metric,
+              limit: reserveDecision.limit,
+              current: reserveDecision.current,
+            }, HttpStatus.TOO_MANY_REQUESTS);
+          }
+          hardReservation = reserveDecision.reservation;
+        }
+      }
+
+      const approvedTokens = hardReservation?.approvedTokens;
+      let hardBudgetMaxTokens: number | undefined;
+      if (typeof approvedTokens === 'number' && Number.isFinite(approvedTokens) && approvedTokens > 0) {
+        const remainingOutput = Math.floor(approvedTokens) - promptEstimate;
+        if (remainingOutput < 1) {
+          throw new HttpException({
+            success: false,
+            code: 'QUOTA_EXCEEDED',
+            message: `Remaining hard token budget (${Math.floor(approvedTokens)}) is insufficient for prompt (${promptEstimate}) and output`,
+            metric: 'dailyTokens',
+          }, HttpStatus.TOO_MANY_REQUESTS);
+        }
+        hardBudgetMaxTokens = remainingOutput;
+      }
+
+      budgetLease = await this.quotaService?.maintainReservation(hardReservation);
+      const bufferOutput = Boolean(this.guardrail?.requiresOutputBuffering());
+      const streamAbort = new AbortController();
+      const sseWriterWithClose = new SseStreamWriter(response, {
+        ...sseOptions,
+        heartbeatMs: SSE_HEARTBEAT_MS,
+        onClose: () => {
+          if (!streamAbort.signal.aborted) {
+            streamAbort.abort(new Error('Client disconnected or slow client'));
+          }
+        },
+      });
+      const onClientDisconnect = () => {
+        if (!streamAbort.signal.aborted) {
+          streamAbort.abort(new Error('Client disconnected'));
+        }
+        sseWriterWithClose.close('client_disconnect');
+      };
+      request?.on('aborted', onClientDisconnect);
+
+      if (this.planner) {
+        resolveLlmCandidates(this.configService, model);
+        sseWriterWithClose.init();
+        try {
+          let executedModel: string | undefined;
+          let result = await this.planner.chatStream(preparedMessages.messages, {
+            model,
+            tools,
+            ...(hardBudgetMaxTokens !== undefined ? { maxTokens: hardBudgetMaxTokens } : {}),
+            ...(approvedTokens !== undefined ? { hardBudgetTokens: approvedTokens } : {}),
+            signal: budgetLease ? AbortSignal.any([streamAbort.signal, budgetLease.signal]) : streamAbort.signal,
+            onResolvedModel: (resolvedKey) => {
+              executedModel = resolvedKey;
+            },
+            onDelta: async (content) => {
+              if (!bufferOutput && !streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+                await sseWriterWithClose.writeEvent('delta', { content });
+              }
+            },
+            resetDelta: async () => {
+              if (!bufferOutput && !streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+                await sseWriterWithClose.writeEvent('delta_reset', {});
+              }
+            },
+          });
+          result = this.applyChatOutputGuardrail(result);
+          const actualModel = executedModel ?? result.model ?? model;
+          const pricing = resolveModelPricing(this.configService, actualModel);
+          const cost = result.usage && pricing ? calculateUsageCost(result.usage, pricing) : undefined;
+          if (cost) result = { ...result, cost };
+          if (bufferOutput && result.output && !streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+            await sseWriterWithClose.writeEvent('delta', { content: result.output });
+          }
+          settledActual = { tokens: result.usage?.totalTokens, cost: cost?.totalCost };
+          if (!hardMode && (result.usage?.totalTokens || cost?.totalCost)) {
+            await this.quotaService?.recordUsage(quotaCtx, settledActual).catch(() => undefined);
+          }
+          this.telemetry?.recordChatSpan({
+            model: actualModel ?? 'default',
+            scope: access?.scope,
+            startedAtMs,
+            endedAtMs: Date.now(),
+            usage: result.usage,
+            cost,
+            stream: true,
+            outputPreview: result.output,
+          });
+          if (!streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+            await sseWriterWithClose.writeEvent('done', { output: result.output });
+          }
+        } catch {
+          if (!streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+            await sseWriterWithClose.writeEvent('error', { success: false, message: 'Chat stream failed', code: 500 });
+          }
+        } finally {
+          await releaseReservation();
+          request?.off('aborted', onClientDisconnect);
+          await sseWriterWithClose.flushAndEnd();
+        }
+        return;
+      }
+
+      const resolved = resolveLlm(this.configService, model, {
+        ...(hardBudgetMaxTokens !== undefined ? { maxTokens: hardBudgetMaxTokens } : {}),
+      });
+      sseWriterWithClose.init();
+      try {
+        let output = '';
+        let finalResult: LlmChatResult;
+        if (resolved.kind === 'custom') {
+          const result = await resolved.provider.chat(preparedMessages.messages, {
+            ...(hardBudgetMaxTokens !== undefined ? { maxTokens: hardBudgetMaxTokens } : {}),
           model,
           tools,
           stream: true,
-          signal: streamAbort.signal,
+          signal: budgetLease ? AbortSignal.any([streamAbort.signal, budgetLease.signal]) : streamAbort.signal,
         });
         if (Symbol.asyncIterator in result) {
           for await (const chunk of result) {
             if (streamAbort.signal.aborted) break;
             output += chunk;
-            if (!bufferOutput && !response.writableEnded) this.sendSseEvent(response, 'delta', { content: chunk });
+            if (!bufferOutput && !sseWriterWithClose.isClosed()) {
+              await sseWriterWithClose.writeEvent('delta', { content: chunk });
+            }
           }
           finalResult = { output };
         } else {
           finalResult = result;
-          if (!bufferOutput && finalResult.output && !streamAbort.signal.aborted && !response.writableEnded) {
-            this.sendSseEvent(response, 'delta', { content: finalResult.output });
+          if (!bufferOutput && finalResult.output && !streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+            await sseWriterWithClose.writeEvent('delta', { content: finalResult.output });
           }
         }
       } else {
         const stream = await resolved.model.stream(toLangChainMessages(preparedMessages.messages), {
-          signal: streamAbort.signal,
+          signal: budgetLease ? AbortSignal.any([streamAbort.signal, budgetLease.signal]) : streamAbort.signal,
         });
         let aggregated: { concat?: (c: unknown) => unknown; usage_metadata?: { input_tokens: number; output_tokens: number; total_tokens: number } } | undefined;
         let lastUsage: { input_tokens: number; output_tokens: number; total_tokens: number } | undefined;
@@ -486,7 +644,9 @@ export class AiController {
           const text = typeof chunk.content === 'string' ? chunk.content : '';
           if (text) {
             output += text;
-            if (!bufferOutput && !response.writableEnded) this.sendSseEvent(response, 'delta', { content: text });
+            if (!bufferOutput && !sseWriterWithClose.isClosed()) {
+              await sseWriterWithClose.writeEvent('delta', { content: text });
+            }
           }
         }
         const metadata = aggregated?.usage_metadata ?? lastUsage;
@@ -507,14 +667,12 @@ export class AiController {
       const pricing = resolveModelPricing(this.configService, actualModel);
       const cost = finalResult.usage && pricing ? calculateUsageCost(finalResult.usage, pricing) : undefined;
       if (cost) finalResult = { ...finalResult, cost };
-      if (bufferOutput && finalResult.output && !streamAbort.signal.aborted && !response.writableEnded) {
-        this.sendSseEvent(response, 'delta', { content: finalResult.output });
+      if (bufferOutput && finalResult.output && !streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+        await sseWriterWithClose.writeEvent('delta', { content: finalResult.output });
       }
-      if (finalResult.usage?.totalTokens || cost?.totalCost) {
-        await this.quotaService?.recordUsage(
-          { scope: access?.scope, keyId: access?.keyId, userId: access?.userId, accessQuota: access?.quota },
-          { tokens: finalResult.usage?.totalTokens, cost: cost?.totalCost },
-        ).catch(() => undefined);
+      settledActual = { tokens: finalResult.usage?.totalTokens, cost: cost?.totalCost };
+      if (!hardMode && (finalResult.usage?.totalTokens || cost?.totalCost)) {
+        await this.quotaService?.recordUsage(quotaCtx, settledActual).catch(() => undefined);
       }
       this.telemetry?.recordChatSpan({
         model: actualModel ?? 'default',
@@ -526,18 +684,20 @@ export class AiController {
         stream: true,
         outputPreview: finalResult.output,
       });
-      if (!streamAbort.signal.aborted && !response.writableEnded) {
-        this.sendSseEvent(response, 'done', finalResult);
+      if (!streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+        await sseWriterWithClose.writeEvent('done', { output: finalResult.output });
       }
     } catch {
-      if (!streamAbort.signal.aborted && !response.writableEnded) {
-        this.sendSseEvent(response, 'error', { success: false, message: 'Chat stream failed', code: 500 });
+      if (!streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+        await sseWriterWithClose.writeEvent('error', { success: false, message: 'Chat stream failed', code: 500 });
+      }
+      } finally {
+        await releaseReservation();
+        request?.off('aborted', onClientDisconnect);
+        await sseWriterWithClose.flushAndEnd();
       }
     } finally {
-      clearInterval(heartbeat);
-      request?.off('aborted', onClientDisconnect);
-      response.off('close', onResponseClose);
-      if (!response.writableEnded) response.end();
+      await releaseReservation();
     }
   }
 
@@ -560,93 +720,90 @@ export class AiController {
   ): Promise<void> {
     const { agent, input, threadId, userId } = resolveAgentRun(body);
     const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId, request);
-    let heartbeat: NodeJS.Timeout | undefined;
     let activeRunId: string | undefined;
     const streamAbort = new AbortController();
+    let stepSeq = 0;
+
+    const sseOptions = resolveSseStreamOptions(this.configService);
+    const writer = new SseStreamWriter(response, {
+      ...sseOptions,
+      heartbeatMs: SSE_HEARTBEAT_MS,
+      onClose: (reason) => {
+        if (reason === 'client_disconnect' || reason === 'slow_client' || reason === 'error') {
+          if (!streamAbort.signal.aborted) {
+            streamAbort.abort(new Error(`SSE stream closed: ${reason}`));
+          }
+          if (activeRunId) {
+            void this.orchestrator.cancel(activeRunId, effectiveAccess).catch(() => undefined);
+          }
+        }
+      },
+    });
 
     const onClientDisconnect = () => {
-      if (heartbeat) {
-        clearInterval(heartbeat);
-        heartbeat = undefined;
-      }
-      if (!streamAbort.signal.aborted) {
-        streamAbort.abort(new Error('Client disconnected'));
-      }
-      if (activeRunId) {
-        void this.orchestrator.cancel(activeRunId, effectiveAccess).catch(() => undefined);
-      }
-    };
-    const onResponseClose = () => {
-      if (!response.writableEnded) {
-        onClientDisconnect();
-      }
+      writer.close('client_disconnect');
     };
     request?.on('aborted', onClientDisconnect);
-    response.on('close', onResponseClose);
 
     try {
-      const result = await this.orchestrator.run(agent, input, (event: RuntimeEvent) => {
+      const result = await this.orchestrator.run(agent, input, async (event: RuntimeEvent) => {
         if (event.type === 'start') {
           activeRunId = event.runId;
         }
-        if (streamAbort.signal.aborted || response.writableEnded || response.destroyed) {
+        if (streamAbort.signal.aborted || writer.isClosed()) {
           return;
         }
         if (!response.headersSent) {
-          this.initSseResponse(response);
-          heartbeat = this.startHeartbeat(response);
+          writer.init();
         }
         if (event.type === 'start') {
-          this.sendSseEvent(response, 'start', { runId: event.runId });
+          await writer.writeEvent('start', { runId: event.runId }, { id: `${stepSeq}:start` });
           return;
         }
         if (event.type === 'delta') {
-          this.sendSseEvent(response, 'delta', { content: event.content });
+          await writer.writeEvent('delta', { content: event.content });
           return;
         }
         if (event.type === 'delta_reset') {
-          this.sendSseEvent(response, 'delta_reset', {});
+          await writer.writeEvent('delta_reset', {});
           return;
         }
         if (event.type === 'status') {
-          this.sendSseEvent(response, 'status', {
+          await writer.writeEvent('status', {
             status: event.status,
             ...(event.approval ? { approval: event.approval } : {}),
             ...(event.failure ? { failure: event.failure } : {}),
-          });
+          }, { id: `${stepSeq}:status:${event.status}` });
           return;
         }
-        this.sendSseEvent(response, 'step', event.step);
+        stepSeq = typeof event.sequence === 'number' ? event.sequence : stepSeq + 1;
+        await writer.writeEvent('step', event.step, { id: String(stepSeq) });
       }, threadId, effectiveAccess, streamAbort.signal);
 
-      if (streamAbort.signal.aborted || response.writableEnded || response.destroyed) {
+      if (streamAbort.signal.aborted || writer.isClosed()) {
         return;
       }
       if (!response.headersSent) {
-        this.initSseResponse(response);
+        writer.init();
       }
-      this.sendSseEvent(response, 'done', { success: true, data: result });
-      response.end();
+      await writer.writeEvent('done', { success: true, data: result }, { id: `${stepSeq}:done` });
+      await writer.flushAndEnd();
     } catch (error) {
-      if (streamAbort.signal.aborted || response.writableEnded || response.destroyed) {
-        if (!response.writableEnded && !response.destroyed) {
-          response.end();
-        }
+      if (streamAbort.signal.aborted || writer.isClosed()) {
+        await writer.flushAndEnd();
         return;
       }
       if (!response.headersSent) {
         throw error;
       }
-      this.sendSseEvent(response, 'error', {
+      await writer.writeEvent('error', {
         success: false,
         message: 'Agent stream failed',
         code: 500,
       });
-      response.end();
+      await writer.flushAndEnd();
     } finally {
-      if (heartbeat) clearInterval(heartbeat);
       request?.off('aborted', onClientDisconnect);
-      response.off('close', onResponseClose);
     }
   }
 
@@ -720,37 +877,61 @@ export class AiController {
     @Req() request: Request,
     @Res() response: Response,
   ): Promise<void> {
-    const after = parseNonNegativeInt(rawAfter, 0, 1_000_000, 'after');
-    let heartbeat: NodeJS.Timeout | undefined;
+    const queryAfter = parseNonNegativeInt(rawAfter, 0, 1_000_000, 'after');
+    const cursor = parseSseResumeCursor(request?.headers?.['last-event-id'], queryAfter);
+    const sseOptions = resolveSseStreamOptions(this.configService);
     let unsubscribe: (() => void) | undefined;
+    let lastStepSeq = cursor.after;
 
     await new Promise<void>(async (resolve, reject) => {
       let finished = false;
+      let writer: SseStreamWriter;
       const finish = () => {
         if (finished) return;
         finished = true;
-        if (heartbeat) clearInterval(heartbeat);
         unsubscribe?.();
-        if (!response.writableEnded) response.end();
+        writer?.close('end');
         resolve();
       };
 
-      try {
-        unsubscribe = await this.orchestrator.subscribe(runId, after, request.agentRunAccess, (evt) => {
-          if (!response.headersSent) {
-            this.initSseResponse(response);
-            heartbeat = this.startHeartbeat(response);
+      writer = new SseStreamWriter(response, {
+        ...sseOptions,
+        heartbeatMs: SSE_HEARTBEAT_MS,
+        onClose: () => {
+          if (!finished) {
+            finished = true;
+            unsubscribe?.();
+            resolve();
           }
-          this.sendSseEvent(response, evt.event, evt.data);
-          if (evt.event === 'done') {
+        },
+      });
+
+      const onRequestClose = () => finish();
+
+      try {
+        unsubscribe = await this.orchestrator.subscribe(runId, cursor.after, request.agentRunAccess, (evt) => {
+          if (finished || writer.isClosed()) {
+            return;
+          }
+          if (!response.headersSent) {
+            writer.init();
+          }
+          const formatted = formatRunSseEventId(evt, lastStepSeq);
+          lastStepSeq = formatted.nextStepSeq;
+          const ok = writer.enqueueEvent(evt.event, evt.data, { id: formatted.id });
+          if (!ok) {
             finish();
+            return;
+          }
+          if (evt.event === 'done') {
+            void writer.flushAndEnd().then(finish);
           }
         });
         if (!finished) {
-          request.on('close', finish);
+          request.on('close', onRequestClose);
         }
       } catch (error) {
-        if (heartbeat) clearInterval(heartbeat);
+        writer.close('error');
         reject(error);
       }
     });
@@ -783,34 +964,41 @@ export class AiController {
     @Body() body: unknown,
     @Req() request?: Request,
   ) {
-    const access = request?.agentRunAccess;
-    if (access?.skills && !access.skills.includes(name)) {
-      throw new ForbiddenException(`Skill "${name}" cannot be invoked directly by this caller`);
-    }
-    const skill = this.skills?.get(name);
-    if (!skill) {
-      throw new NotFoundException(`Skill "${name}" is not registered`);
-    }
-    if (!this.executor) {
-      throw new NotFoundException('Skill executor is unavailable');
-    }
+    const admissionReservation = takeQuotaReservation(request);
     try {
-      const output = await this.executor.invokeSkill(skill, body, {
-        scope: access?.scope,
-        directInvoke: true,
-      });
-      return { success: true as const, data: output };
-    } catch (error) {
-      if (error instanceof CapabilityApprovalRequired || error instanceof CapabilityGuardrailBlocked) {
-        throw new ForbiddenException(error.message);
+      const access = request?.agentRunAccess;
+      if (access?.skills && !access.skills.includes(name)) {
+        throw new ForbiddenException(`Skill "${name}" cannot be invoked directly by this caller`);
       }
-      if (error instanceof CapabilityInputInvalid) {
-        throw new BadRequestException(error.message);
+      const skill = this.skills?.get(name);
+      if (!skill) {
+        throw new NotFoundException(`Skill "${name}" is not registered`);
       }
-      if (error instanceof CapabilityTimeoutError) {
-        throw new RequestTimeoutException(error.message);
+      if (!this.executor) {
+        throw new NotFoundException('Skill executor is unavailable');
       }
-      throw error;
+      try {
+        const output = await this.executor.invokeSkill(skill, body, {
+          scope: access?.scope,
+          directInvoke: true,
+        });
+        return { success: true as const, data: output };
+      } catch (error) {
+        if (error instanceof CapabilityApprovalRequired || error instanceof CapabilityGuardrailBlocked) {
+          throw new ForbiddenException(error.message);
+        }
+        if (error instanceof CapabilityInputInvalid) {
+          throw new BadRequestException(error.message);
+        }
+        if (error instanceof CapabilityTimeoutError) {
+          throw new RequestTimeoutException(error.message);
+        }
+        throw error;
+      }
+    } finally {
+      if (admissionReservation) {
+        await this.quotaService?.settleReservation(admissionReservation, {}).catch(() => undefined);
+      }
     }
   }
 
@@ -1390,27 +1578,6 @@ export class AiController {
       };
     }
     return result;
-  }
-
-  private initSseResponse(response: Response): void {
-    response.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-    response.setHeader('Cache-Control', 'no-cache');
-    response.setHeader('Connection', 'keep-alive');
-    response.flushHeaders();
-  }
-
-  private startHeartbeat(response: Response): NodeJS.Timeout {
-    const timer = setInterval(() => {
-      if (!response.writableEnded) {
-        response.write(': heartbeat\n\n');
-      }
-    }, SSE_HEARTBEAT_MS);
-    timer.unref();
-    return timer;
-  }
-
-  private sendSseEvent(response: Response, event: string, data: unknown): void {
-    response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   }
 
   private canAccessThread(

@@ -40,6 +40,7 @@ function isAgentDefinition(value: unknown): value is AgentDefinition {
   const agent = value as Partial<AgentDefinition>;
   return typeof agent.name === 'string'
     && Boolean(agent.name)
+    && (agent.version === undefined || (typeof agent.version === 'string' && Boolean(agent.version.trim())))
     && Array.isArray(agent.skills)
     && agent.skills.every(item => typeof item === 'string')
     && Array.isArray(agent.tools)

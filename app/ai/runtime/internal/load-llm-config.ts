@@ -44,9 +44,28 @@ export interface ResolvedCircuitBreakerPolicy {
   halfOpenMaxCalls: number;
 }
 
+export interface ResolvedLlmCapabilities {
+  toolCalling: boolean;
+  multimodal: boolean;
+}
+
 export type ResolvedLlm =
-  | { kind: 'langchain'; modelKey: string; model: ChatOpenAI; params: ResolvedLlmParams }
-  | { kind: 'custom'; modelKey: string; provider: LlmProvider; params: ResolvedLlmParams };
+  | {
+    kind: 'langchain';
+    modelKey: string;
+    model: ChatOpenAI;
+    params: ResolvedLlmParams;
+    contextWindow?: number;
+    capabilities: ResolvedLlmCapabilities;
+  }
+  | {
+    kind: 'custom';
+    modelKey: string;
+    provider: LlmProvider;
+    params: ResolvedLlmParams;
+    contextWindow?: number;
+    capabilities: ResolvedLlmCapabilities;
+  };
 
 const DEFAULT_TEMPERATURE = 0;
 const DEFAULT_MAX_RETRIES_SINGLE = 2;
@@ -268,12 +287,28 @@ export function resolveLlm(
   }
 
   const params = resolveLlmParams(llm, modelConfig, overrides);
+  const contextWindow = typeof modelConfig.contextWindow === 'number'
+    && Number.isSafeInteger(modelConfig.contextWindow)
+    && modelConfig.contextWindow > 0
+    ? modelConfig.contextWindow
+    : undefined;
+  const capabilities: ResolvedLlmCapabilities = {
+    toolCalling: modelConfig.capabilities?.toolCalling !== false,
+    multimodal: modelConfig.capabilities?.multimodal !== false,
+  };
 
   if (modelConfig.use) {
     const provider = typeof modelConfig.use === 'function'
       ? new modelConfig.use(modelConfig)
       : modelConfig.use;
-    return { kind: 'custom', modelKey: selectedModel, provider, params };
+    return {
+      kind: 'custom',
+      modelKey: selectedModel,
+      provider,
+      params,
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      capabilities,
+    };
   }
 
   if (modelConfig.provider !== 'openai-compatible') {
@@ -295,6 +330,8 @@ export function resolveLlm(
     kind: 'langchain',
     modelKey: selectedModel,
     params,
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    capabilities,
     model: new ChatOpenAI({
       apiKey: resolved.apiKey,
       model: resolved.model,

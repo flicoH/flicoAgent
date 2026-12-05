@@ -31,6 +31,7 @@ export class FileTraceStore implements TraceStore {
   private readonly lockTtlMs: number;
   private readonly lockTimeoutMs: number;
   private readonly lockRenewIntervalMs: number;
+  private dirEnsured = false;
 
   /**
    * 构造函数
@@ -48,6 +49,7 @@ export class FileTraceStore implements TraceStore {
     try {
       mkdirSync(this.rootDir, { recursive: true });
       this.ensureInitialTrace();
+      this.dirEnsured = true;
     } catch {
       // 启动时初始化目录防错
     }
@@ -87,7 +89,10 @@ export class FileTraceStore implements TraceStore {
    * @param run 完整的运行轨迹记录
    */
   async save(run: TraceRun): Promise<void> {
-    await mkdir(this.rootDir, { recursive: true });
+    if (!this.dirEnsured) {
+      await mkdir(this.rootDir, { recursive: true });
+      this.dirEnsured = true;
+    }
     const target = this.filePath(run.runId);
     const temporary = `${target}.${randomUUID()}.tmp`;
 
@@ -97,12 +102,16 @@ export class FileTraceStore implements TraceStore {
   }
 
   async withRunLock<T>(runId: string, task: () => Promise<T>): Promise<T> {
-    await mkdir(this.rootDir, { recursive: true });
+    if (!this.dirEnsured) {
+      await mkdir(this.rootDir, { recursive: true });
+      this.dirEnsured = true;
+    }
     const lockPath = `${this.filePath(runId)}.lock`;
     const token = randomUUID();
     const deadline = Date.now() + this.lockTimeoutMs;
 
     let acquired = false;
+    let acquiredAt = 0;
     while (Date.now() <= deadline) {
       try {
         const handle = await open(lockPath, 'wx');
@@ -115,9 +124,15 @@ export class FileTraceStore implements TraceStore {
         }
         await handle.close();
         acquired = true;
+        acquiredAt = Date.now();
         break;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          await mkdir(this.rootDir, { recursive: true });
+          this.dirEnsured = true;
+          continue;
+        }
         if (code !== 'EEXIST') {
           throw error;
         }
@@ -167,9 +182,13 @@ export class FileTraceStore implements TraceStore {
         await inFlightRenew.catch(() => undefined);
       }
       try {
-        const current = await readFile(lockPath, 'utf8');
-        if (current === token) {
+        if (Date.now() - acquiredAt < Math.floor(this.lockTtlMs / 2)) {
           await unlink(lockPath);
+        } else {
+          const current = await readFile(lockPath, 'utf8');
+          if (current === token) {
+            await unlink(lockPath);
+          }
         }
       } catch {
         // 锁已被清理或不存在

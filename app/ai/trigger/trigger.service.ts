@@ -2,10 +2,12 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -15,6 +17,7 @@ import { validateRagFilter } from '../rag/internal/metadata-filter';
 import { LangGraphOrchestratorService } from '../runtime/langgraph/langgraph-orchestrator.service';
 import { matchesCron, nextCronDate, parseCronExpression, type ParsedCronExpression } from './cron-parser';
 import { resolveTriggersConfig, type ResolvedTriggersConfig } from './load-trigger-config';
+import { InMemoryTriggerStore, TRIGGER_STORE, type TriggerStore } from './trigger-store';
 import type {
   CronTriggerConfig,
   PublicCronTrigger,
@@ -118,12 +121,17 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
   private readonly cronTriggers = new Map<string, InternalCronTrigger>();
   private readonly webhookTriggers = new Map<string, InternalWebhookTrigger>();
   private readonly history: TriggerExecutionRecord[] = [];
+  private readonly triggerStore: TriggerStore;
+  private readonly pendingWrites = new Set<Promise<void>>();
+  private persistenceError?: Error;
   private timer?: NodeJS.Timeout;
 
   constructor(
     private readonly config: ConfigService,
     private readonly orchestrator: LangGraphOrchestratorService,
+    @Optional() @Inject(TRIGGER_STORE) triggerStore?: TriggerStore,
   ) {
+    this.triggerStore = triggerStore ?? new InMemoryTriggerStore();
     this.resolved = resolveTriggersConfig(this.config);
     for (const item of this.resolved.cron) {
       this.registerCronInternal(item, 'static');
@@ -133,17 +141,102 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  onModuleInit(): void {
-    if (this.resolved.enabled) {
+  async onModuleInit(): Promise<void> {
+    await this.syncFromStore().catch(() => undefined);
+    if (this.resolved.enabled || this.cronTriggers.size > 0) {
       this.startScheduler();
     }
   }
 
-  onModuleDestroy(): void {
+  async onModuleDestroy(): Promise<void> {
     this.stopScheduler();
     for (const trigger of this.cronTriggers.values()) {
       this.clearTrackedRuns(trigger);
     }
+    await this.flushPersistence();
+  }
+
+  /** 等待当前后台写入结束，并将记录到的持久化错误交给调用方处理。 */
+  async flushPersistence(): Promise<void> {
+    while (this.pendingWrites.size > 0) await Promise.allSettled([...this.pendingWrites]);
+    const error = this.persistenceError;
+    this.persistenceError = undefined;
+    if (error) throw error;
+  }
+
+  /** 刷新动态配置和历史，同时保留代码声明的静态触发器。 */
+  async syncFromStore(): Promise<void> {
+    await this.flushPersistence();
+    const state = await this.triggerStore.loadState();
+
+    const persistedCronIds = new Set<string>();
+    for (const entry of state.cron) {
+      const existing = this.cronTriggers.get(entry.config.id);
+      if (existing && existing.source === 'static') {
+        if (entry.lastTriggeredAt && (!existing.lastTriggeredAt || entry.lastTriggeredAt > existing.lastTriggeredAt)) {
+          existing.lastTriggeredAt = entry.lastTriggeredAt;
+        }
+        continue;
+      }
+      persistedCronIds.add(entry.config.id);
+      this.registerCronInternal(entry.config, 'dynamic');
+      const registered = this.cronTriggers.get(entry.config.id);
+      if (registered && entry.lastTriggeredAt) {
+        registered.lastTriggeredAt = entry.lastTriggeredAt;
+      }
+    }
+    for (const [id, trigger] of this.cronTriggers.entries()) {
+      if (trigger.source === 'dynamic' && !persistedCronIds.has(id)) {
+        this.clearTrackedRuns(trigger);
+        this.cronTriggers.delete(id);
+      }
+    }
+
+    const persistedWebhookIds = new Set<string>();
+    for (const entry of state.webhooks) {
+      const existing = this.webhookTriggers.get(entry.config.id);
+      if (existing && existing.source === 'static') {
+        if (entry.lastTriggeredAt && (!existing.lastTriggeredAt || entry.lastTriggeredAt > existing.lastTriggeredAt)) {
+          existing.lastTriggeredAt = entry.lastTriggeredAt;
+        }
+        continue;
+      }
+      persistedWebhookIds.add(entry.config.id);
+      this.registerWebhookInternal(entry.config, 'dynamic');
+      const registered = this.webhookTriggers.get(entry.config.id);
+      if (registered && entry.lastTriggeredAt) {
+        registered.lastTriggeredAt = entry.lastTriggeredAt;
+      }
+    }
+    for (const [id, trigger] of this.webhookTriggers.entries()) {
+      if (trigger.source === 'dynamic' && !persistedWebhookIds.has(id)) {
+        this.webhookTriggers.delete(id);
+      }
+    }
+
+    if (state.history.length > 0 || this.history.length > 0) {
+      const merged = new Map<string, TriggerExecutionRecord>();
+      for (const item of state.history) {
+        merged.set(item.executionId, item);
+      }
+      for (const item of this.history) {
+        merged.set(item.executionId, item);
+      }
+      const ordered = [...merged.values()].sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
+      const trimmed = ordered.slice(-this.resolved.maxHistory);
+      this.history.length = 0;
+      this.history.push(...trimmed);
+    }
+  }
+
+  /** 跟踪触发时间或审计等后台写入，将失败留给 flushPersistence 报告。 */
+  private trackWrite(task: Promise<unknown>): void {
+    const tracked = task.then(() => undefined, error => {
+      this.persistenceError ??= error instanceof Error ? error : new Error(String(error));
+    }).finally(() => {
+      this.pendingWrites.delete(tracked);
+    });
+    this.pendingWrites.add(tracked);
   }
 
   isEnabled(): boolean {
@@ -174,16 +267,19 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * 检查当前时刻命中的所有 Cron 触发器并执行（支持单测传入任意 Date 确定性验证）
+   * 检查当前时刻命中的所有 Cron 触发器并执行（通过共享 TriggerStore 唯一执行键去重，支持多副本竞争不重复触发）
    */
   async tick(now: Date = new Date()): Promise<TriggerExecutionRecord[]> {
+    await this.syncFromStore().catch(() => undefined);
     const key = minuteKey(now);
     const fired: TriggerExecutionRecord[] = [];
     for (const trigger of this.cronTriggers.values()) {
       if (trigger.config.enabled === false) continue;
       if (trigger.lastMinuteKey === key) continue;
       if (!matchesCron(trigger.parsed, now)) continue;
+      const claimed = await this.triggerStore.claimCronSlot(trigger.config.id, key, 120_000);
       trigger.lastMinuteKey = key;
+      if (!claimed) continue;
       const record = await this.executeCronTrigger(trigger);
       fired.push(record);
     }
@@ -243,7 +339,11 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     return { cron, webhooks };
   }
 
-  upsertCronTrigger(config: CronTriggerConfig, access?: TriggerRuntimeAccess): PublicCronTrigger {
+  /** 校验配置与管理权限，等待存储提交成功后发布本机 Cron 配置。 */
+  async upsertCronTrigger(config: CronTriggerConfig, access?: TriggerRuntimeAccess): Promise<PublicCronTrigger> {
+    this.validateMutationConfig(config);
+    if (config.input === undefined) throw new BadRequestException('Cron trigger requires input');
+    try { parseCronExpression(config.schedule); } catch { throw new BadRequestException('Invalid cron schedule'); }
     this.assertManageAccess(access, config.agent);
     const existing = this.cronTriggers.get(config.id);
     if (existing && existing.source === 'static') {
@@ -253,6 +353,7 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
       throw new ForbiddenException(`Cron trigger "${config.id}" belongs to another scope`);
     }
     const scoped = this.applyAccessToConfig(config, access, existing?.config);
+    await this.triggerStore.saveCronTrigger(scoped, existing?.lastTriggeredAt, this.mutationGuard(access));
     this.registerCronInternal(scoped, 'dynamic');
     if (!this.timer) {
       this.startScheduler();
@@ -260,7 +361,8 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     return this.listTriggers(access).cron.find(item => item.id === scoped.id)!;
   }
 
-  deleteCronTrigger(id: string, access?: TriggerRuntimeAccess): boolean {
+  /** 先完成带租户校验的持久化删除，再清理本机追踪与配置。 */
+  async deleteCronTrigger(id: string, access?: TriggerRuntimeAccess): Promise<boolean> {
     this.assertManageAccess(access);
     const existing = this.cronTriggers.get(id);
     if (!existing) {
@@ -272,10 +374,13 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     if (access && access.admin !== true && existing.config.scope !== access.scope) {
       throw new NotFoundException(`Cron trigger "${id}" does not exist`);
     }
+    await this.triggerStore.deleteCronTrigger(id, this.mutationGuard(access));
     this.clearTrackedRuns(existing);
-    return this.cronTriggers.delete(id);
+    const deleted = this.cronTriggers.delete(id);
+    return deleted;
   }
 
+  /** 校验调用方对指定触发器的访问后手动触发一次执行。 */
   async fireCronTrigger(id: string, access?: TriggerRuntimeAccess): Promise<TriggerExecutionRecord> {
     this.assertManageAccess(access);
     const trigger = this.cronTriggers.get(id);
@@ -288,7 +393,9 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     return this.executeCronTrigger(trigger);
   }
 
-  upsertWebhookTrigger(config: WebhookTriggerConfig, access?: TriggerRuntimeAccess): PublicWebhookTrigger {
+  /** 等待带租户归属校验的持久化写入成功，再更新本机 Webhook。 */
+  async upsertWebhookTrigger(config: WebhookTriggerConfig, access?: TriggerRuntimeAccess): Promise<PublicWebhookTrigger> {
+    this.validateMutationConfig(config);
     this.assertManageAccess(access, config.agent);
     const existing = this.webhookTriggers.get(config.id);
     if (existing && existing.source === 'static') {
@@ -298,11 +405,13 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
       throw new ForbiddenException(`Webhook trigger "${config.id}" belongs to another scope`);
     }
     const scoped = this.applyAccessToConfig(config, access, existing?.config);
+    await this.triggerStore.saveWebhookTrigger(scoped, existing?.lastTriggeredAt, this.mutationGuard(access));
     this.registerWebhookInternal(scoped, 'dynamic');
     return this.listTriggers(access).webhooks.find(item => item.id === scoped.id)!;
   }
 
-  deleteWebhookTrigger(id: string, access?: TriggerRuntimeAccess): boolean {
+  /** 先删除持久化记录，成功后才移除本机 Webhook 配置。 */
+  async deleteWebhookTrigger(id: string, access?: TriggerRuntimeAccess): Promise<boolean> {
     this.assertManageAccess(access);
     const existing = this.webhookTriggers.get(id);
     if (!existing) {
@@ -314,9 +423,12 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     if (access && access.admin !== true && existing.config.scope !== access.scope) {
       throw new NotFoundException(`Webhook trigger "${id}" does not exist`);
     }
-    return this.webhookTriggers.delete(id);
+    await this.triggerStore.deleteWebhookTrigger(id, this.mutationGuard(access));
+    const deleted = this.webhookTriggers.delete(id);
+    return deleted;
   }
 
+  /** 校验 Webhook HMAC 或调用方权限，再按配置映射输入并触发 Agent。 */
   async handleWebhook(
     id: string,
     payload: unknown,
@@ -412,6 +524,7 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
 
     try {
       trigger.lastTriggeredAt = new Date().toISOString();
+      this.trackWrite(this.triggerStore.touchTrigger('webhook', cfg.id, trigger.lastTriggeredAt));
       if (cfg.async !== false) {
         const summary = await this.orchestrator.submit(cfg.agent, input, threadId, runAccess);
         const record: TriggerExecutionRecord = {
@@ -594,6 +707,7 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
       }
     };
     trigger.lastTriggeredAt = new Date(startedAtMs).toISOString();
+    this.trackWrite(this.triggerStore.touchTrigger('cron', cfg.id, trigger.lastTriggeredAt));
 
     try {
       const input = typeof cfg.input === 'function' ? await cfg.input() : cfg.input;
@@ -704,6 +818,7 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  /** 非管理员的触发器上下文继承调用方授权，不能通过请求体提升租户、能力或配额。 */
   private applyAccessToConfig<T extends CronTriggerConfig | WebhookTriggerConfig>(
     config: T,
     access?: TriggerRuntimeAccess,
@@ -786,6 +901,7 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     return next;
   }
 
+  /** 将持久化的创建者上下文传给实际运行，保留配额归属与 RAG 限制。 */
   private buildTriggerRunAccess(
     cfg: Pick<
       CronTriggerConfig,
@@ -835,6 +951,20 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /** 在提交存储前验证 ID 与 Agent，避免无效配置被持久化。 */
+  private validateMutationConfig(config: CronTriggerConfig | WebhookTriggerConfig): void {
+    if (!config || typeof config.id !== 'string' || !TRIGGER_ID_PATTERN.test(config.id)) throw new BadRequestException('Invalid trigger id');
+    if (typeof config.agent !== 'string' || !config.agent.trim()) throw new BadRequestException('Trigger requires agent');
+  }
+
+  /** 为非管理员生成存储级租户约束；自定义后端不声明支持时拒绝写入。 */
+  private mutationGuard(access?: TriggerRuntimeAccess): { scope?: string } | undefined {
+    if (!access || access.admin === true) return undefined;
+    if (!this.triggerStore.supportsScopedMutations) throw new ForbiddenException('Trigger store must support scoped mutations');
+    return { scope: access.scope };
+  }
+
+  /** 校验触发器管理权限以及目标 Agent 是否位于调用方白名单。 */
   private assertManageAccess(access?: TriggerRuntimeAccess, agent?: string): void {
     if (!access) return;
     if (access.admin !== true && access.ingest !== true) {
@@ -850,5 +980,6 @@ export class TriggerService implements OnModuleInit, OnModuleDestroy {
       this.history.shift();
     }
     this.history.push(record);
+    this.trackWrite(this.triggerStore.appendExecution(record, this.resolved.maxHistory));
   }
 }

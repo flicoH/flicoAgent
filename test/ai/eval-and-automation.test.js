@@ -549,7 +549,7 @@ describe('E14 LLM-as-a-Judge 评测、多模型对比与 Cron/Webhook 触发器'
 
         // 同时验证业务会话身份（Mode B）的 department 与 roles 也会在触发器执行中保留
         const triggerService = app.get(TriggerService);
-        triggerService.upsertCronTrigger(
+        await triggerService.upsertCronTrigger(
           { id: 'mode-b-cron', agent: 'ops-bot', schedule: '*/5 * * * *', input: 'mode-b', async: false },
           {
             scope: 'tenant-a',

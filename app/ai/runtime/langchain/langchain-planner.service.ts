@@ -12,18 +12,31 @@ import type { StructuredTool } from '@langchain/core/tools';
 import type { LlmGenerationOptions } from '../../../config/bootstrap-options';
 import { ConfigService } from '../../../config/config.service';
 import type {
+  CostEstimate,
   LlmAssistantMessage,
   LlmChatResult,
   LlmFallbackEvent,
   LlmMessage,
+  ModelCallPurpose,
   TokenUsage,
 } from '../../contracts';
+import {
+  calculateUsageCost,
+  isTokenUsage,
+  resolveModelPricing,
+} from '../../trace/token-usage';
+import {
+  adaptInputForModel,
+  type ContextBudgetBreakdown,
+  resolveContextBudgetOptions,
+} from '../internal/context-budget';
 import {
   classifyLlmError,
   LlmCircuitBreakerService,
   LlmCircuitOpenError,
 } from '../internal/llm-circuit-breaker';
 import {
+  readLlmConfig,
   resolveCircuitBreakerConfig,
   resolveLlm,
   resolveLlmCandidates,
@@ -37,6 +50,8 @@ import { toLangChainMultimodalContent } from '../internal/multimodal';
 export interface LangChainToolCall {
   /** 工具调用的唯一标识 ID */
   id: string;
+  /** 基于轮次/序号/名称/入参的确定性稳定 ID（供幂等账本防模型重放漂移） */
+  stableCallId?: string;
   /** 调用的目标工具名称 */
   name: string;
   /** 结构化参数对象 */
@@ -63,23 +78,64 @@ export interface LangChainPlanResult {
   planner: 'langchain';
 }
 
+export interface ModelUsageRecord {
+  purpose: ModelCallPurpose;
+  model: string;
+  usage?: TokenUsage;
+  cost?: CostEstimate;
+  durationMs: number;
+  fallbacks?: LlmFallbackEvent[];
+  timestamp: string;
+}
+
+export type ModelUsageListener = (record: ModelUsageRecord) => void | Promise<void>;
+
+export interface CandidateModelAdaptation<TTool = StructuredTool> {
+  messages: LlmMessage[];
+  tools: TTool[];
+  compacted?: boolean;
+  multimodalDegraded?: boolean;
+  toolCallingDegraded?: boolean;
+  breakdown?: ContextBudgetBreakdown;
+}
+
 export interface LangChainPlanOptions extends LlmGenerationOptions {
   model?: string;
   fallbacks?: string[];
+  purpose?: ModelCallPurpose;
   signal?: AbortSignal;
   onDelta?: (content: string) => void | Promise<void>;
   resetDelta?: () => void | Promise<void>;
   onFallback?: (event: LlmFallbackEvent) => void | Promise<void>;
+  onUsage?: ModelUsageListener;
+  /** 硬预算批准的本次调用总 Token 上限（切备后按候选模型重算剩余输出 maxTokens，不足 1 时拒绝执行） */
+  hardBudgetTokens?: number;
+  prepareForModel?: (
+    modelKey: string,
+    resolved: ResolvedLlm,
+    messages: LlmMessage[],
+    tools: StructuredTool[],
+  ) => CandidateModelAdaptation<StructuredTool>;
 }
 
 export interface ResilientChatOptions extends LlmGenerationOptions {
   model?: string;
   fallbacks?: string[];
+  purpose?: ModelCallPurpose;
   tools?: unknown[];
   signal?: AbortSignal;
+  /** 硬预算批准的本次调用总 Token 上限（切备后按候选模型重算剩余输出 maxTokens，不足 1 时拒绝执行） */
+  hardBudgetTokens?: number;
   onFallback?: (event: LlmFallbackEvent) => void | Promise<void>;
   /** 回调通知本次实际命中的模型注册名与切备轨迹，供上层按真实模型计价与可观测记录 */
   onResolvedModel?: (modelKey: string, fallbacks: LlmFallbackEvent[]) => void;
+  onUsage?: ModelUsageListener;
+  prepareForModel?: (
+    modelKey: string,
+    resolved: ResolvedLlm,
+    messages: LlmMessage[],
+    tools: unknown[],
+  ) => CandidateModelAdaptation<unknown>;
 }
 
 export interface ResilientChatStreamOptions extends ResilientChatOptions {
@@ -239,6 +295,7 @@ function createAbortError(message: string): Error {
 @Injectable()
 export class LangChainPlannerService {
   private readonly circuitBreaker: LlmCircuitBreakerService;
+  private readonly usageListeners = new Set<ModelUsageListener>();
 
   /**
    * 构造函数注入全局配置服务与可选熔断器服务
@@ -256,6 +313,43 @@ export class LangChainPlannerService {
   /** 获取关联的熔断器服务实例 */
   getCircuitBreaker(): LlmCircuitBreakerService {
     return this.circuitBreaker;
+  }
+
+  /** 注册全局模型调用计量监听器（覆盖 plan/chat/chatStream 及辅助摘要/记忆调用） */
+  registerUsageListener(listener: ModelUsageListener): () => void {
+    this.usageListeners.add(listener);
+    return () => {
+      this.usageListeners.delete(listener);
+    };
+  }
+
+  private async emitUsageRecord(
+    purpose: ModelCallPurpose,
+    modelKey: string,
+    usage: TokenUsage | undefined,
+    durationMs: number,
+    fallbacks: LlmFallbackEvent[],
+    onUsage?: ModelUsageListener,
+  ): Promise<CostEstimate | undefined> {
+    const validUsage = isTokenUsage(usage) ? usage : undefined;
+    const pricing = validUsage ? resolveModelPricing(this.config, modelKey) : undefined;
+    const cost = validUsage && pricing ? calculateUsageCost(validUsage, pricing) : undefined;
+    const record: ModelUsageRecord = {
+      purpose,
+      model: modelKey,
+      ...(validUsage ? { usage: validUsage } : {}),
+      ...(cost ? { cost } : {}),
+      durationMs,
+      ...(fallbacks.length ? { fallbacks } : {}),
+      timestamp: new Date().toISOString(),
+    };
+    if (typeof onUsage === 'function') {
+      await Promise.resolve(onUsage(record)).catch(() => undefined);
+    }
+    for (const listener of [...this.usageListeners]) {
+      await Promise.resolve(listener(record)).catch(() => undefined);
+    }
+    return cost;
   }
 
   /**
@@ -286,22 +380,141 @@ export class LangChainPlannerService {
     return chatModel.bindTools(tools);
   }
 
+  private adaptCandidatePlanInput(
+    resolved: ResolvedLlm,
+    messages: LlmMessage[],
+    tools: StructuredTool[],
+    options: LangChainPlanOptions,
+  ): CandidateModelAdaptation<StructuredTool> {
+    if (typeof options.prepareForModel === 'function') {
+      return options.prepareForModel(resolved.modelKey, resolved, messages, tools);
+    }
+    const policy = resolveContextBudgetOptions(
+      this.config,
+      { model: resolved.modelKey, maxTokens: resolved.params.maxTokens },
+      resolved.modelKey,
+    );
+    const adapted = adaptInputForModel(messages, tools, {
+      policy,
+      capabilities: resolved.capabilities,
+    });
+    return {
+      messages: adapted.messages,
+      tools: adapted.tools,
+      compacted: adapted.compacted,
+      multimodalDegraded: adapted.multimodalDegraded,
+      toolCallingDegraded: adapted.toolCallingDegraded,
+      breakdown: adapted.breakdown,
+    };
+  }
+
+  private adaptCandidateChatInput(
+    resolved: ResolvedLlm,
+    messages: LlmMessage[],
+    options: ResilientChatOptions,
+  ): CandidateModelAdaptation<unknown> {
+    const rawTools = Array.isArray(options.tools) ? options.tools : [];
+    if (typeof options.prepareForModel === 'function') {
+      return options.prepareForModel(resolved.modelKey, resolved, messages, rawTools);
+    }
+    const policy = resolveContextBudgetOptions(
+      this.config,
+      { model: resolved.modelKey, maxTokens: resolved.params.maxTokens },
+      resolved.modelKey,
+    );
+    const toolLikes = rawTools.map((t: any) => ({
+      name: t?.function?.name ?? t?.name,
+      description: t?.function?.description ?? t?.description,
+      schema: t?.function?.parameters ?? t?.schema ?? t?.inputSchema,
+    }));
+    const adapted = adaptInputForModel(messages, toolLikes, {
+      policy,
+      capabilities: resolved.capabilities,
+    });
+    return {
+      messages: adapted.messages,
+      tools: adapted.tools.length === rawTools.length ? rawTools : [],
+      compacted: adapted.compacted,
+      multimodalDegraded: adapted.multimodalDegraded,
+      toolCallingDegraded: adapted.toolCallingDegraded,
+      breakdown: adapted.breakdown,
+    };
+  }
+
+  private computeHardBudgetMaxTokens(
+    resolved: ResolvedLlm,
+    adapted: { messages: LlmMessage[]; breakdown?: ContextBudgetBreakdown },
+    hardBudgetTokens?: number,
+  ): number | undefined {
+    if (typeof hardBudgetTokens !== 'number' || !Number.isFinite(hardBudgetTokens) || hardBudgetTokens <= 0) {
+      return resolved.params.maxTokens;
+    }
+    const promptTokens = adapted.breakdown?.totalPromptTokens ?? adapted.messages.reduce((sum, m) => {
+      const len = typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content ?? '').length;
+      return sum + Math.max(4, Math.ceil(len / 3));
+    }, 0);
+    const remainingOutput = Math.floor(hardBudgetTokens) - Math.max(1, promptTokens);
+    if (remainingOutput < 1) {
+      const err = new Error(
+        `Remaining hard token budget (${Math.floor(hardBudgetTokens)}) is insufficient for prompt (${promptTokens}) and output on model "${resolved.modelKey}"`,
+      );
+      throw Object.assign(err, { status: 429, code: 'QUOTA_EXCEEDED' });
+    }
+    return resolved.params.maxTokens !== undefined
+      ? Math.min(resolved.params.maxTokens, remainingOutput)
+      : remainingOutput;
+  }
+
+  private applyCandidateMaxTokensToModel(
+    resolved: Extract<ResolvedLlm, { kind: 'langchain' }>,
+    effectiveMaxTokens?: number,
+  ): ChatOpenAI {
+    if (effectiveMaxTokens === undefined || effectiveMaxTokens === resolved.params.maxTokens) {
+      return resolved.model;
+    }
+    const candidate = resolveLlm(this.config, resolved.modelKey, {
+      ...resolved.params,
+      maxTokens: effectiveMaxTokens,
+    });
+    return candidate.kind === 'langchain' ? candidate.model : resolved.model;
+  }
+
   /**
-   * 执行单轮决策规划（内置主备模型 Fallback、单次超时守卫与熔断保护）
+   * 执行单轮决策规划（内置主备模型 Fallback、逐候选模型上下文/能力重适配、单次超时守卫与熔断保护）
    */
   async plan(
     messages: LlmMessage[],
     tools: StructuredTool[],
     options: LangChainPlanOptions = {},
   ): Promise<LangChainPlanResult> {
+    const startedAt = Date.now();
     const { value, modelKey, fallbacks } = await this.executeWithResilience(
       options,
       async (resolved, attemptSignal, callbacks) => {
+        const adapted = this.adaptCandidatePlanInput(resolved, messages, tools, options);
+        const cappedMaxTokens = this.computeHardBudgetMaxTokens(resolved, adapted, options.hardBudgetTokens);
         if (resolved.kind === 'custom') {
-          return this.planWithProvider(resolved, messages, tools, attemptSignal);
+          const effectiveResolved = cappedMaxTokens !== resolved.params.maxTokens
+            ? { ...resolved, params: { ...resolved.params, maxTokens: cappedMaxTokens } }
+            : resolved;
+          return this.planWithProvider(effectiveResolved, adapted.messages, adapted.tools, attemptSignal);
         }
-        return this.planWithLangChain(resolved, messages, tools, options, attemptSignal, callbacks);
+        const effectiveModel = this.applyCandidateMaxTokensToModel(resolved, cappedMaxTokens);
+        const effectiveResolved = effectiveModel !== resolved.model || cappedMaxTokens !== resolved.params.maxTokens
+          ? { ...resolved, model: effectiveModel, params: { ...resolved.params, maxTokens: cappedMaxTokens } }
+          : resolved;
+        return this.planWithLangChain(effectiveResolved, adapted.messages, adapted.tools, options, attemptSignal, callbacks);
       },
+    );
+
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    await this.emitUsageRecord(
+      options.purpose ?? 'plan',
+      modelKey,
+      value.usage,
+      durationMs,
+      fallbacks,
+      options.onUsage,
     );
 
     return {
@@ -318,16 +531,19 @@ export class LangChainPlannerService {
     messages: LlmMessage[],
     options: ResilientChatOptions = {},
   ): Promise<LlmChatResult> {
+    const startedAt = Date.now();
     const { value, modelKey, fallbacks } = await this.executeWithResilience(
       options,
       async (resolved, attemptSignal) => {
+        const adapted = this.adaptCandidateChatInput(resolved, messages, options);
+        const cappedMaxTokens = this.computeHardBudgetMaxTokens(resolved, adapted, options.hardBudgetTokens);
         if (resolved.kind === 'custom') {
-          const result = await resolved.provider.chat(messages, {
+          const result = await resolved.provider.chat(adapted.messages, {
             model: resolved.modelKey,
-            tools: options.tools,
+            tools: adapted.tools.length ? adapted.tools : undefined,
             signal: attemptSignal,
             temperature: resolved.params.temperature,
-            ...(resolved.params.maxTokens !== undefined ? { maxTokens: resolved.params.maxTokens } : {}),
+            ...(cappedMaxTokens !== undefined ? { maxTokens: cappedMaxTokens } : {}),
             ...(resolved.params.topP !== undefined ? { topP: resolved.params.topP } : {}),
             ...(resolved.params.timeoutMs !== undefined ? { timeoutMs: resolved.params.timeoutMs } : {}),
           });
@@ -344,9 +560,10 @@ export class LangChainPlannerService {
           return result;
         }
 
-        const lcMessages = toLangChainMessages(messages);
+        const lcMessages = toLangChainMessages(adapted.messages);
         const callConfig = attemptSignal ? { signal: attemptSignal } : undefined;
-        const aiMessage = await resolved.model.invoke(lcMessages, callConfig);
+        const runnableModel = this.applyCandidateMaxTokensToModel(resolved, cappedMaxTokens);
+        const aiMessage = await runnableModel.invoke(lcMessages, callConfig);
         const output = typeof aiMessage.content === 'string'
           ? aiMessage.content
           : JSON.stringify(aiMessage.content ?? '');
@@ -365,7 +582,21 @@ export class LangChainPlannerService {
     );
 
     options.onResolvedModel?.(modelKey, fallbacks);
-    return value;
+    const chatDurationMs = Math.max(0, Date.now() - startedAt);
+    const chatCost = await this.emitUsageRecord(
+      options.purpose ?? 'chat',
+      modelKey,
+      value.usage,
+      chatDurationMs,
+      fallbacks,
+      options.onUsage,
+    );
+    return {
+      ...value,
+      model: value.model ?? modelKey,
+      ...(fallbacks.length && !value.fallbacks ? { fallbacks } : {}),
+      ...(chatCost && !value.cost ? { cost: chatCost } : {}),
+    };
   }
 
   /**
@@ -375,18 +606,21 @@ export class LangChainPlannerService {
     messages: LlmMessage[],
     options: ResilientChatStreamOptions = {},
   ): Promise<LlmChatResult> {
+    const startedAt = Date.now();
     const { value, modelKey, fallbacks } = await this.executeWithResilience(
       options,
       async (resolved, attemptSignal, callbacks) => {
+        const adapted = this.adaptCandidateChatInput(resolved, messages, options);
+        const cappedMaxTokens = this.computeHardBudgetMaxTokens(resolved, adapted, options.hardBudgetTokens);
         let output = '';
         if (resolved.kind === 'custom') {
-          const result = await resolved.provider.chat(messages, {
+          const result = await resolved.provider.chat(adapted.messages, {
             model: resolved.modelKey,
-            tools: options.tools,
+            tools: adapted.tools.length ? adapted.tools : undefined,
             stream: true,
             signal: attemptSignal,
             temperature: resolved.params.temperature,
-            ...(resolved.params.maxTokens !== undefined ? { maxTokens: resolved.params.maxTokens } : {}),
+            ...(cappedMaxTokens !== undefined ? { maxTokens: cappedMaxTokens } : {}),
             ...(resolved.params.topP !== undefined ? { topP: resolved.params.topP } : {}),
             ...(resolved.params.timeoutMs !== undefined ? { timeoutMs: resolved.params.timeoutMs } : {}),
           });
@@ -412,7 +646,8 @@ export class LangChainPlannerService {
         }
 
         const callConfig = attemptSignal ? { signal: attemptSignal } : undefined;
-        const stream = await resolved.model.stream(toLangChainMessages(messages), callConfig);
+        const runnableModel = this.applyCandidateMaxTokensToModel(resolved, cappedMaxTokens);
+        const stream = await runnableModel.stream(toLangChainMessages(adapted.messages), callConfig);
         let aggregated: AIMessageChunk | undefined;
         let lastUsageMetadata: AIMessageChunk['usage_metadata'] | undefined;
         for await (const chunk of stream) {
@@ -448,7 +683,21 @@ export class LangChainPlannerService {
     );
 
     options.onResolvedModel?.(modelKey, fallbacks);
-    return value;
+    const streamDurationMs = Math.max(0, Date.now() - startedAt);
+    const streamCost = await this.emitUsageRecord(
+      options.purpose ?? 'chat',
+      modelKey,
+      value.usage,
+      streamDurationMs,
+      fallbacks,
+      options.onUsage,
+    );
+    return {
+      ...value,
+      model: value.model ?? modelKey,
+      ...(fallbacks.length && !value.fallbacks ? { fallbacks } : {}),
+      ...(streamCost && !value.cost ? { cost: streamCost } : {}),
+    };
   }
 
   private async executeWithResilience<T>(
@@ -497,11 +746,22 @@ export class LangChainPlannerService {
       }
 
       const { isProbe } = acquired;
+      const llmConfig = readLlmConfig(this.config);
+      const candidateModelCfg = llmConfig?.models?.[candidateKey];
+      const candidateWindow = typeof candidateModelCfg?.contextWindow === 'number'
+        && Number.isSafeInteger(candidateModelCfg.contextWindow)
+        && candidateModelCfg.contextWindow > 0
+        ? candidateModelCfg.contextWindow
+        : undefined;
+      const requestedMaxTokens = options.maxTokens ?? candidateModelCfg?.maxTokens ?? llmConfig?.maxTokens;
+      const effectiveMaxTokens = candidateWindow && typeof requestedMaxTokens === 'number' && requestedMaxTokens >= candidateWindow
+        ? Math.max(16, Math.min(requestedMaxTokens, Math.floor(candidateWindow * 0.5), candidateWindow - 32))
+        : options.maxTokens;
       let resolved: ResolvedLlm;
       try {
         resolved = resolveLlm(this.config, candidateKey, {
           temperature: options.temperature,
-          maxTokens: options.maxTokens,
+          maxTokens: effectiveMaxTokens,
           topP: options.topP,
           timeoutMs: options.timeoutMs,
           timeout: options.timeout,
@@ -629,8 +889,10 @@ export class LangChainPlannerService {
   ): Promise<LangChainPlanResult> {
     // 1. 转换消息为 LangChain 标准消息体系
     const lcMessages = toLangChainMessages(messages);
-    // 2. 绑定工具并触发模型推理
-    const boundModel = this.bindTools(tools, resolved.model);
+    // 2. 模型支持 tool calling 时调用 bindTools（兼容空工具列表上的单测 Hook）；降级为文本 JSON 协议时跳过 bindTools
+    const boundModel = resolved.capabilities.toolCalling
+      ? this.bindTools(tools, resolved.model)
+      : resolved.model;
 
     let aiMessage: AIMessage;
     let emittedDelta = false;
@@ -783,6 +1045,14 @@ export class LangChainPlannerService {
         args: call.function.arguments,
       })));
       return { toolCalls, response, planner: 'langchain', usage: result.usage };
+    }
+
+    const rawText = typeof response.content === 'string' ? response.content : (result.output ?? '');
+    if (!resolved.capabilities.toolCalling) {
+      const parsedFallback = this.parseJsonFallback(rawText);
+      if (parsedFallback) {
+        return { ...parsedFallback, usage: result.usage };
+      }
     }
 
     return { finalAnswer: response.content ?? result.output, response, planner: 'langchain', usage: result.usage };

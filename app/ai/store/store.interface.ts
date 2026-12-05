@@ -23,13 +23,19 @@ export interface TraceListQuery {
  * 【跨请求与跨重启持久化】
  * 负责保存与读取 Agent 的全量运行轨迹（包含 runId、输入参数、执行轮次步骤、最终回答等）。
  */
+export interface SaveWithVersionOptions {
+  /** 期望的当前版本号（乐观并发控制）；不匹配时抛出 OptimisticLockError */
+  expectedVersion?: number;
+}
+
 export interface TraceStore {
   /**
    * 保存（新增或覆盖）一条运行记录
    *
    * @param run 完整的 TraceRun 实体
+   * @param options 可选版本校验选项
    */
-  save(run: TraceRun): Promise<void>;
+  save(run: TraceRun, options?: SaveWithVersionOptions): Promise<void>;
 
   /**
    * 根据 runId 检索历史运行记录
@@ -111,6 +117,8 @@ export interface ThreadCheckpoint {
   createdAt?: number;
   /** 最近更新时间毫秒戳 (Date.now()) */
   updatedAt: number;
+  /** 乐观锁版本号（递增） */
+  version?: number;
 }
 
 /**
@@ -125,12 +133,15 @@ export const MEMORY_STORE = Symbol('MEMORY_STORE');
  * 负责保存、读取、列举与删除 Thread 的多轮对话检查点
  */
 export interface MemoryStore {
+  /** The driver atomically compares expectedVersion, including first writes. */
+  readonly supportsOptimisticConcurrency?: boolean;
   /**
    * 保存（新增或覆盖）指定线程的检查点
    *
    * @param checkpoint 线程检查点数据
+   * @param options 可选版本校验选项
    */
-  save(checkpoint: ThreadCheckpoint): Promise<void>;
+  save(checkpoint: ThreadCheckpoint, options?: SaveWithVersionOptions): Promise<void>;
 
   /**
    * 根据 threadId 读取历史会话检查点
@@ -228,6 +239,15 @@ export interface VectorQueryResult {
   meta?: Record<string, unknown>;
 }
 
+export interface VectorStoreCapabilities {
+  /** 是否支持单文档原子替换（replaceDocument / publishDocumentVersion） */
+  atomicReplaceDocument?: boolean;
+  /** 是否支持目录级全量索引原子切换（syncDirectory / switchIndexVersion） */
+  atomicSyncDirectory?: boolean;
+  /** 是否支持基于显式版本号的索引构建与切换 */
+  versionedSwitch?: boolean;
+}
+
 /**
  * 向量索引存储契约 (VectorStore)
  *
@@ -235,6 +255,8 @@ export interface VectorQueryResult {
  * 统一管理文档切片的高维向量与元数据存储，支撑 RAG 近邻相似度查询。
  */
 export interface VectorStore {
+  /** 驱动原子性能力声明（便于运行时拒绝不安全的先删后写降级） */
+  readonly capabilities?: VectorStoreCapabilities;
   /**
    * 批量写入或更新向量切片记录
    *
@@ -269,8 +291,14 @@ export interface VectorStore {
   /** 仅统计原文切片。删除接口同步删除该原文生成的 Wiki 章节。 */
   documents?(root: string): Promise<IndexedDocument[]>;
   removeDocument?(root: string, docId: string): Promise<number>;
+  /** 按精确切片 ID 批量删除旧记录（用于自定义驱动“先写新版本再删旧版本”两阶段提交）。 */
+  deleteChunks?(root: string, ids: readonly string[]): Promise<number>;
   /** 原子替换单个文档的切片记录（并清理该文档所属旧 Wiki 章节），不影响同来源其他文档。 */
   replaceDocument?(root: string, docId: string, records: VectorRecord[]): Promise<void>;
+  /** 发布带版本标识的单文档新切片集合并原子切换到新版本，失败不得破坏旧版本可见性。 */
+  publishDocumentVersion?(root: string, docId: string, version: string, records: VectorRecord[]): Promise<void>;
+  /** 全量构建完成后将指定版本号的整套索引原子切换为活跃读取版本。 */
+  switchIndexVersion?(root: string, version: string, records: VectorRecord[], retain: ReadonlySet<string>): Promise<void>;
   loadChunk?(root: string, id: string): Promise<IndexedChunk | null>;
   /** 按条件列举当前来源下的切片（支持在线打标与文档切片浏览）。 */
   listChunks?(root: string, options?: VectorChunkListOptions): Promise<IndexedChunk[]>;

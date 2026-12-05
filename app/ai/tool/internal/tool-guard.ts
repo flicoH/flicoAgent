@@ -38,18 +38,26 @@ export function isCallerAbortError(error: unknown, signal?: AbortSignal): boolea
   );
 }
 
+export interface ExecuteWithTimeoutOptions<T = unknown> {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onLateResolve?: (value: T) => void | Promise<void>;
+  onLateReject?: (error: unknown) => void | Promise<void>;
+}
+
 /**
  * 为工具/技能执行提供超时守卫与父级 AbortSignal 级联传播。
  * - 若父级 signal 已中止或执行期间中止，原样抛出 AbortError；
  * - 若达到 timeoutMs 仍未完成，中止子信号并抛出 CapabilityTimeoutError；
+ * - 若超时或中止后底层任务仍迟到完成/失败，通过 onLateResolve / onLateReject 通知调用账本；
  * - 始终清理定时器与事件监听器，并吞掉迟到的拒绝避免 UnhandledPromiseRejection。
  */
 export async function executeWithTimeout<T>(
   capabilityName: string,
   task: (signal?: AbortSignal) => Promise<T>,
-  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  options: ExecuteWithTimeoutOptions<T> = {},
 ): Promise<T> {
-  const { timeoutMs, signal: parentSignal } = options;
+  const { timeoutMs, signal: parentSignal, onLateResolve, onLateReject } = options;
   if (parentSignal?.aborted) {
     throw createAbortError(`Capability "${capabilityName}" execution aborted`);
   }
@@ -61,6 +69,7 @@ export async function executeWithTimeout<T>(
 
   const controller = new AbortController();
   let timedOut = false;
+  let parentAborted = false;
   let timer: NodeJS.Timeout | undefined;
   let onParentAbort: (() => void) | undefined;
 
@@ -78,6 +87,7 @@ export async function executeWithTimeout<T>(
   if (parentSignal) {
     abortPromise = new Promise<never>((_resolve, reject) => {
       onParentAbort = () => {
+        parentAborted = true;
         controller.abort(parentSignal.reason);
         reject(createAbortError(`Capability "${capabilityName}" execution aborted`));
       };
@@ -90,7 +100,18 @@ export async function executeWithTimeout<T>(
   }
 
   const taskPromise = Promise.resolve().then(() => task(controller.signal));
-  taskPromise.catch(() => undefined);
+  taskPromise.then(
+    (value) => {
+      if (timedOut || parentAborted) {
+        void Promise.resolve(onLateResolve?.(value)).catch(() => undefined);
+      }
+    },
+    (error) => {
+      if (timedOut || parentAborted) {
+        void Promise.resolve(onLateReject?.(error)).catch(() => undefined);
+      }
+    },
+  );
 
   try {
     const racers: Promise<T>[] = [taskPromise, timeoutPromise];

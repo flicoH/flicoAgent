@@ -1,6 +1,6 @@
 import { Inject, Injectable, OnModuleDestroy, Optional } from '@nestjs/common';
 import { ConfigService } from '../../config/config.service';
-import type { CostEstimate, RunStatus, Step, TokenUsage, TraceRun } from '../contracts';
+import type { CostEstimate, ModelCallPurpose, RunStatus, Step, TokenUsage, TraceRun } from '../contracts';
 import { TRACE_STORE, type TraceStore } from '../store/store.interface';
 import { resolveObservabilityConfig } from './load-observability-config';
 import type {
@@ -172,7 +172,11 @@ export interface FinishRunSpanParams {
 
 export interface RecordChatSpanParams {
   model: string;
+  purpose?: ModelCallPurpose;
   scope?: string;
+  parentContext?: OtelTraceContext;
+  /** 若该辅助调用的 Token/Cost 已计入对应 Run 汇总中，则避免重复计入全局 Token/Cost 聚合桶 */
+  accountedInRun?: boolean;
   startedAtMs: number;
   endedAtMs: number;
   usage?: TokenUsage;
@@ -520,9 +524,14 @@ export class TelemetryService implements OnModuleDestroy {
       return undefined;
     }
     const durationMs = Math.max(0, Math.round(params.endedAtMs - params.startedAtMs));
-    this.updateChatMetrics(params, durationMs);
+    if (!params.accountedInRun) {
+      this.updateChatMetrics(params, durationMs);
+    }
 
-    if (this.resolved.sampleRate < 1 && Math.random() >= this.resolved.sampleRate) {
+    const shouldSample = params.parentContext
+      ? params.parentContext.sampled
+      : (this.resolved.sampleRate >= 1 || Math.random() < this.resolved.sampleRate);
+    if (!shouldSample) {
       return undefined;
     }
 
@@ -531,8 +540,10 @@ export class TelemetryService implements OnModuleDestroy {
       'gen_ai.system': 'openai',
       'gen_ai.request.model': params.model,
       'gen_ai.response.model': params.model,
+      ...(params.purpose ? { 'flico.model.purpose': params.purpose } : {}),
       ...(params.stream ? { 'flico.chat.stream': true } : {}),
       ...(params.scope ? { 'flico.scope': params.scope } : {}),
+      ...(params.parentContext?.runId ? { 'flico.run.id': params.parentContext.runId } : {}),
     };
     if (params.usage) {
       attributes['gen_ai.usage.input_tokens'] = params.usage.inputTokens;
@@ -549,9 +560,10 @@ export class TelemetryService implements OnModuleDestroy {
     }
 
     const span: OtelSpan = {
-      traceId: generateTraceId(),
+      traceId: params.parentContext?.traceId ?? generateTraceId(),
       spanId: generateSpanId(),
-      name: `chat ${params.model}`,
+      ...(params.parentContext?.spanId ? { parentSpanId: params.parentContext.spanId } : {}),
+      name: params.purpose ? `chat.${params.purpose} ${params.model}` : `chat ${params.model}`,
       kind: 'CLIENT',
       startTimeUnixNano: msToUnixNano(params.startedAtMs),
       endTimeUnixNano: msToUnixNano(params.endedAtMs),

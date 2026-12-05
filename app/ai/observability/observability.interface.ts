@@ -62,6 +62,14 @@ export interface OtlpExporterOptions {
   flushIntervalMs?: number;
   /** 内存待发队列上限，超出丢弃最旧 Span，默认 1000 */
   maxQueueSize?: number;
+  /** 遇到临时故障（5xx / 429 / 408 / 网络超时）时的最大重试次数，默认 3 */
+  maxRetries?: number;
+  /** 指数退避初始间隔（毫秒），默认 500 */
+  retryDelayMs?: number;
+  /** 指数退避最大间隔（毫秒），默认 10000 */
+  maxRetryDelayMs?: number;
+  /** 可选持久化导出缓冲文件路径（JSON），临时故障重试耗尽或停机时落盘，下次 flush/重启自动重放 */
+  spoolPath?: string;
 }
 
 export interface PrometheusOptions {
@@ -109,6 +117,10 @@ export interface ResolvedObservabilityConfig {
     batchSize: number;
     flushIntervalMs: number;
     maxQueueSize: number;
+    maxRetries: number;
+    retryDelayMs: number;
+    maxRetryDelayMs: number;
+    spoolPath?: string;
   };
   prometheus: {
     enabled: boolean;
@@ -167,6 +179,8 @@ export interface OtlpExporterStats {
   droppedSpans: number;
   exportErrors: number;
   pendingSpans: number;
+  retriedBatches?: number;
+  spooledSpans?: number;
   lastExportAt?: string;
   lastError?: string;
 }

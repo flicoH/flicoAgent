@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { matchesRagFilters, normalizeRagFilters } from '../../rag/internal/metadata-filter';
 import type { RagFilter, RagFilterCondition, RagFilterScalar } from '../../rag/rag.interface';
 import { withFileLock } from '../internal/file-lock';
+import { wikiOwner } from '../store.interface';
 import type {
   IndexedChunk,
   IndexedDocument,
@@ -196,6 +197,11 @@ function isNetworkUnavailableError(error: unknown): boolean {
 }
 
 export class QdrantVectorStore implements VectorStore {
+  readonly capabilities = {
+    atomicReplaceDocument: true,
+    atomicSyncDirectory: true,
+    versionedSwitch: true,
+  };
   private readonly logger = new Logger(QdrantVectorStore.name);
   private readonly aliasPrefix: string;
   private readonly endpoint: string;
@@ -434,6 +440,19 @@ export class QdrantVectorStore implements VectorStore {
     }));
   }
 
+  async deleteChunks(root: string, ids: readonly string[]): Promise<number> {
+    if (!ids.length) return 0;
+    const alias = this.alias(root);
+    return this.write(async () => {
+      const active = await this.activeCollection(alias);
+      if (!active) return 0;
+      await this.request('POST', `/collections/${alias}/points/delete?wait=true&ordering=strong`, {
+        points: ids.map(id => pointId(id)),
+      });
+      return ids.length;
+    });
+  }
+
   async replaceDocument(root: string, docId: string, records: VectorRecord[]): Promise<void> {
     const alias = this.alias(root);
     await this.write(async () => {
@@ -442,15 +461,24 @@ export class QdrantVectorStore implements VectorStore {
         await this.replace(alias, records, new Set());
         return;
       }
-      await this.withWikiIndex(alias, async indexed => {
-        const filter: Filter = { ...(indexed ? rawFilter : {}), must: [{ key: 'docId', match: { value: docId } }] };
-        const owned: Condition = { must: [wikiCondition, { key: 'meta.wiki.ownerDocId', match: { value: docId } }] };
-        await this.request('POST', `/collections/${alias}/points/delete?wait=true&ordering=strong`, {
-          filter: indexed ? { should: [filter, owned] } : filter,
-        });
-      });
+      const existingChunks = await this.listChunks(root, { docId, kind: 'rag' });
+      const existingWiki = await this.listChunks(root, { kind: 'wiki' });
+      const newIds = new Set(records.map(r => r.id));
+      const staleIds: string[] = [];
+      for (const chunk of existingChunks) {
+        if (!newIds.has(chunk.id)) staleIds.push(chunk.id);
+      }
+      for (const chunk of existingWiki) {
+        if (wikiOwner(chunk) === docId && !newIds.has(chunk.id)) staleIds.push(chunk.id);
+      }
+      // 先写入新分片，待成功后再精确剔除旧版本的失效分片，保证写入失败时旧索引不丢失
       if (records.length) {
         await this.putPoints(alias, records.map(record => this.point(record)));
+      }
+      if (staleIds.length) {
+        await this.request('POST', `/collections/${alias}/points/delete?wait=true&ordering=strong`, {
+          points: staleIds.map(id => pointId(id)),
+        });
       }
     });
   }

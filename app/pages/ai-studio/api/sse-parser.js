@@ -5,11 +5,13 @@
 export function createSseParser(onEvent) {
   let buffer = '';
   let eventName = 'message';
+  let eventId;
   let dataLines = [];
 
   function dispatch() {
     if (dataLines.length === 0) {
       eventName = 'message';
+      eventId = undefined;
       return;
     }
     const rawData = dataLines.join('\n');
@@ -20,9 +22,15 @@ export function createSseParser(onEvent) {
       // 保留原始文本负载
     }
     const currentEvent = eventName || 'message';
+    const currentId = eventId;
     eventName = 'message';
+    eventId = undefined;
     dataLines = [];
-    onEvent({ event: currentEvent, data: parsed, raw: rawData });
+    const payload = { event: currentEvent, data: parsed, raw: rawData };
+    if (currentId !== undefined) {
+      payload.id = currentId;
+    }
+    onEvent(payload);
   }
 
   function processLine(line) {
@@ -46,6 +54,10 @@ export function createSseParser(onEvent) {
     }
     if (field === 'event') {
       eventName = value || 'message';
+    } else if (field === 'id') {
+      if (!value.includes('\0')) {
+        eventId = value;
+      }
     } else if (field === 'data') {
       dataLines.push(value);
     }

@@ -7,6 +7,9 @@ import {
   Optional,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
+import type { Request } from 'express';
+import { quotaUserSubject } from '../governance/quota.interface';
 import type {
   AgentAccessOptions,
   QuotaLimits,
@@ -359,7 +362,12 @@ export class AccessControlService {
    * 仅当未配置任何静态鉴权源（keys/authorize/resolveIdentity）且动态存储中尚无 admin 密钥/绑定、
    * 且 allowLocalAdmin 未显式置 false 时放行。
    */
-  async isLocalAdminBypassAllowed(): Promise<boolean> {
+  async isLocalAdminBypassAllowed(request?: Request): Promise<boolean> {
+    // Trust the direct socket only. A proxy must not turn a remote caller into a local bootstrap admin.
+    if (this.config.isLocal?.() !== true || process.env.NODE_ENV === 'production') return false;
+    if (request?.headers?.forwarded || request?.headers?.['x-forwarded-for']) return false;
+    const address = request?.socket?.remoteAddress?.replace(/^::ffff:/i, '');
+    if (address !== '::1' && !(address && isIP(address) === 4 && address.startsWith('127.'))) return false;
     const access = this.getAccessConfig();
     if (access?.management?.allowLocalAdmin === false) {
       return false;
@@ -1272,8 +1280,8 @@ export class AccessControlService {
       );
       const hasUserQuota = Boolean(hasAnyQuotaLimit(resolved.access.quota) && resolved.access.userId);
       const quotaSubject = hasUserQuota
-        ? `user:${resolved.access.userId}`
-        : (scope ? `scope:${scope}` : (resolved.access.userId ? `user:${resolved.access.userId}` : 'global'));
+        ? quotaUserSubject(scope, resolved.access.userId!)
+        : (scope ? `scope:${scope}` : (resolved.access.userId ? quotaUserSubject(scope, resolved.access.userId) : 'global'));
 
       return {
         allowed: true,

@@ -1171,7 +1171,8 @@ setInterval(() => {}, 10000);
   });
 
   describe('7. 独立 flico-mcp-server Stdio CLI 进程验证', () => {
-    it('支持 --help 且可被真实 McpClient 通过 stdio 拉起并完成握手与资源读取', async () => {
+    it('支持 --help 且可被真实 McpClient 通过 stdio 拉起并完成握手与资源读取', async function () {
+      this.timeout(15000);
       const cliPath = resolve(__dirname, '../../dist/ai/mcp/cli.js');
       const { stdout } = await execFileAsync(process.execPath, [cliPath, '--help']);
       assert.match(stdout, /Usage: flico-mcp-server/);

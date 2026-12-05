@@ -17,7 +17,12 @@ import {
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import type { AgentRunAccess } from '../contracts';
-import { isQuotaAdmitted, markQuotaAdmitted } from '../governance/quota.guard';
+import {
+  attachQuotaReservation,
+  isQuotaAdmitted,
+  markQuotaAdmitted,
+  takeQuotaReservation,
+} from '../governance/quota.guard';
 import { McpLoader } from './mcp.loader';
 import { McpServerService } from './mcp-server.service';
 
@@ -92,8 +97,9 @@ export class McpController {
       throw new NotFoundException('Reverse MCP server is disabled');
     }
 
+    const admissionReservation = takeQuotaReservation(request);
     const access = isQuotaAdmitted(request)
-      ? markQuotaAdmitted({ ...(request.agentRunAccess ?? {}) })
+      ? attachQuotaReservation(markQuotaAdmitted({ ...(request.agentRunAccess ?? {}) }), admissionReservation)
       : request.agentRunAccess;
     const config = this.mcpServer.getConfig();
     const now = Date.now();
@@ -194,6 +200,15 @@ export class McpController {
     return { success: true as const, data };
   }
 
+  @Post('servers/:name/refresh')
+  @HttpCode(HttpStatus.OK)
+  async refreshServerTools(@Param('name') name: string, @Req() request?: Request) {
+    this.assertWritePermission(request?.agentRunAccess);
+    this.requireClientOrThrow(name);
+    const data = await this.loader.refreshServerTools(name);
+    return { success: true as const, data };
+  }
+
   @Get('resources')
   async listResources(@Query('server') rawServer?: unknown) {
     const server = typeof rawServer === 'string' && rawServer.trim() ? rawServer.trim() : undefined;
@@ -263,10 +278,7 @@ export class McpController {
   }
 
   private assertWritePermission(access?: AgentRunAccess): void {
-    if (!access) {
-      return;
-    }
-    if (access.admin === true || access.ingest === true) {
+    if (access?.admin === true || access?.ingest === true) {
       return;
     }
     throw new ForbiddenException('MCP reconnect operation requires admin or ingest permission');

@@ -1,4 +1,5 @@
 import type { AgentRunAccess } from '../contracts';
+import type { ToolDefinition } from '../tool/tool.interface';
 
 /**
  * MCP 客户端自动重连与健康检查策略
@@ -69,6 +70,47 @@ export interface McpServerConfig {
   reconnect?: boolean | McpReconnectConfig;
   /** 为 true 时启动连接失败仅记录状态而不阻塞应用启动（默认 false） */
   optional?: boolean;
+  /** 工具命名空间前缀：true 时自动用 `<server.name><sep><tool>`，字符串时使用自定义前缀 */
+  namespace?: string | boolean;
+  /** 命名空间分隔符，默认 `'__'` */
+  toolNameSeparator?: string;
+  /** 远端工具名 -> 本地注册别名的显式映射，避免跨 Server 重名冲突 */
+  toolAliases?: Record<string, string>;
+  /** 同名冲突处理策略：'error'（默认，严格报错）| 'namespace'（发现冲突时自动加 `<server.name><sep>` 前缀） */
+  conflictPolicy?: 'error' | 'namespace';
+  /** 重连或收到 `notifications/tools/list_changed` 后是否自动刷新并同步工具清单，默认 true */
+  autoRefreshOnReconnect?: boolean;
+  /** 该 Server 工具的默认副作用标记（缺省时根据 annotations 判定；未知工具按 true 保守防重放） */
+  defaultSideEffect?: boolean;
+  /** 该 Server 工具的默认可重试标记（缺省根据 annotations 与 !sideEffect 推导） */
+  defaultRetryable?: boolean;
+  /** 显式声明为只读（无副作用且可安全重试）的工具名列表 */
+  readOnlyTools?: string[];
+  /** 显式声明为有副作用的工具名列表 */
+  sideEffectTools?: string[];
+  /** 显式声明允许在失败/超时/404 时安全重试的工具名列表 */
+  retryableTools?: string[];
+  /** 显式声明禁止在失败/超时/404 时自动重试的工具名列表 */
+  nonRetryableTools?: string[];
+  /** 按远端或本地工具名精确配置执行保护策略 */
+  toolPolicies?: Record<string, {
+    sideEffect?: boolean;
+    retryable?: boolean;
+    timeoutMs?: number;
+    approval?: 'required';
+  }>;
+}
+
+export interface McpToolSyncSummary {
+  added: string[];
+  removed: string[];
+  updated: string[];
+  total: number;
+}
+
+export interface McpToolRefreshResult extends McpToolSyncSummary {
+  server: string;
+  tools: ToolDefinition[];
 }
 
 /**
@@ -181,6 +223,14 @@ export interface McpInitializeResult {
   instructions?: string;
 }
 
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 /**
  * MCP tools/list 单项描述契约
  */
@@ -191,6 +241,8 @@ export interface McpToolDescriptor {
   description?: string;
   /** 工具入参 Schema (JSON Schema) */
   inputSchema?: unknown;
+  /** MCP 工具行为标注（只读、破坏性、幂等性等） */
+  annotations?: McpToolAnnotations;
 }
 
 /**
@@ -305,4 +357,5 @@ export interface McpClientStatus {
   lastDisconnectedAt?: string;
   lastError?: string;
   toolsCount?: number;
+  refreshed?: McpToolSyncSummary;
 }

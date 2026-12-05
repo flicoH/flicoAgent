@@ -212,6 +212,9 @@ export function buildStepSpan(params: BuildStepSpanInput): OtelSpan {
       attributes['gen_ai.system'] = 'openai';
       attributes['gen_ai.request.model'] = model;
       attributes['gen_ai.response.model'] = model;
+      if (step.purpose) {
+        attributes['flico.model.purpose'] = step.purpose;
+      }
     }
     if (step.usage) {
       attributes['gen_ai.usage.input_tokens'] = step.usage.inputTokens;

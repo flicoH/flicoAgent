@@ -1,9 +1,16 @@
-import type { AiQuotaOptions, QuotaLimits } from '../../config/bootstrap-options';
+import type { AiQuotaOptions, QuotaBudgetMode, QuotaLimits } from '../../config/bootstrap-options';
 import type { ConfigService } from '../../config/config.service';
 import type { RedisLikeClient } from '../store/reference/redis-store';
 
+export const DEFAULT_HARD_RESERVE_TOKENS = 256;
+export const DEFAULT_RESERVATION_TTL_MS = 300_000;
+
 export interface ResolvedQuotaConfig {
   enabled: boolean;
+  budgetMode: QuotaBudgetMode;
+  reserveTokensPerCall: number;
+  reserveCostPerCall?: number;
+  reservationTtlMs: number;
   default: QuotaLimits;
   scopes: Record<string, QuotaLimits>;
   keys: Record<string, QuotaLimits>;
@@ -29,11 +36,13 @@ export function sanitizeQuotaLimits(raw?: QuotaLimits | null): QuotaLimits {
   const rpm = positiveInt(raw.rpm);
   const dailyTokens = positiveInt(raw.dailyTokens);
   const dailyCost = positiveNumber(raw.dailyCost);
+  const budgetMode = raw.budgetMode === 'hard' || raw.budgetMode === 'soft' ? raw.budgetMode : undefined;
   return {
     ...(qps !== undefined ? { qps } : {}),
     ...(rpm !== undefined ? { rpm } : {}),
     ...(dailyTokens !== undefined ? { dailyTokens } : {}),
     ...(dailyCost !== undefined ? { dailyCost } : {}),
+    ...(budgetMode !== undefined ? { budgetMode } : {}),
   };
 }
 
@@ -88,8 +97,18 @@ export function resolveQuotaConfig(config?: Pick<ConfigService, 'get'>): Resolve
     ? raw.store.prefix.trim()
     : 'flico';
 
+  const budgetMode: QuotaBudgetMode = raw?.budgetMode === 'hard' ? 'hard' : 'soft';
+  const reserveTokensPerCall = positiveInt(raw?.reserveTokensPerCall) ?? DEFAULT_HARD_RESERVE_TOKENS;
+  const reserveCostPerCall = positiveNumber(raw?.reserveCostPerCall);
+  const rawTtl = positiveInt(raw?.reservationTtlMs);
+  const reservationTtlMs = rawTtl !== undefined ? Math.max(50, rawTtl) : DEFAULT_RESERVATION_TTL_MS;
+
   return {
     enabled,
+    budgetMode,
+    reserveTokensPerCall,
+    ...(reserveCostPerCall !== undefined ? { reserveCostPerCall } : {}),
+    reservationTtlMs,
     default: def,
     scopes,
     keys,

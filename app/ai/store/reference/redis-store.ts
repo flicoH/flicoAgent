@@ -21,7 +21,16 @@ export interface RedisLikeClient {
   eval?(script: string, numKeys: number, ...args: string[]): Promise<unknown>;
   zadd?(key: string, score: number, member: string): Promise<unknown>;
   zrevrange?(key: string, start: number, stop: number): Promise<string[]>;
+  zrange?(key: string, start: number, stop: number): Promise<string[]>;
+  zrangebyscore?(
+    key: string,
+    min: number | string,
+    max: number | string,
+    ...args: (string | number)[]
+  ): Promise<string[]>;
   zrem?(key: string, ...members: string[]): Promise<unknown>;
+  zcard?(key: string): Promise<number>;
+  mget?(...keys: string[]): Promise<(string | null)[]>;
   expire?(key: string, seconds: number): Promise<unknown>;
   pexpire?(key: string, milliseconds: number): Promise<unknown>;
 }

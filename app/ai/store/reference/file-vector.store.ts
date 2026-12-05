@@ -35,6 +35,10 @@ function belongsToDirectory(record: VectorRecord, root: string): boolean {
  * 4. 相似度排序：采用标准余弦相似度全量打分并提取 TopK 最相近切片。
  */
 export class FileVectorStore implements VectorStore {
+  readonly capabilities = {
+    atomicReplaceDocument: true,
+    atomicSyncDirectory: true,
+  };
   private readonly filePath: string;
   private memoryRecords = new Map<string, VectorRecord>();
   private hasPublishedSnapshot = false;
@@ -205,6 +209,26 @@ export class FileVectorStore implements VectorStore {
         next.set(record.id, { ...record, root });
       }
       await this.publish(next);
+    });
+  }
+
+  async deleteChunks(root: string, ids: readonly string[]): Promise<number> {
+    if (!ids.length) return 0;
+    const targets = new Set(ids);
+    return this.write(async () => {
+      const next = new Map(this.memoryRecords);
+      let removed = 0;
+      for (const id of targets) {
+        const record = next.get(id);
+        if (record && belongsToDirectory(record, root)) {
+          next.delete(id);
+          removed++;
+        }
+      }
+      if (removed > 0) {
+        await this.publish(next);
+      }
+      return removed;
     });
   }
 

@@ -294,6 +294,10 @@ export default function createHttpRequestTool(deps: BuiltinToolDeps): ToolDefini
       },
     },
     source: 'builtin',
+    sideEffect: (rawInput: unknown) => {
+      const method = String((rawInput as { method?: unknown } | null | undefined)?.method ?? 'GET').trim().toUpperCase();
+      return method !== 'GET' && method !== 'HEAD';
+    },
     async execute(rawInput: unknown, ctx?: Record<string, unknown>): Promise<unknown> {
       const options = resolveHttpToolOptions(getConfig());
       if (!options.enabled) {

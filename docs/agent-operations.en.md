@@ -36,6 +36,22 @@ See [Agent Delegation Guide](agent-delegation.en.md) for delegation config, budg
 
 File stores and the in-process background queue target single-writer deployments. Up to 4 background tasks execute concurrently; when queued + running tasks reach 100, new submissions or approvals return `429` for retry. Waiting-approval runs can resume after process restart; queued or running runs are marked `interrupted` on next query. Cancellation propagates to models and capabilities supporting `AbortSignal`, but cannot undo already executed external side effects. Custom `TraceStore` implementations must implement `list` to support listing runs.
 
+## Concurrency and Upgrade Notes
+
+Bootstrap administration requires the `local` environment and a direct loopback connection; production and forwarded requests cannot use it. MCP reconnect/refresh writes require authenticated `admin` or `ingest` permission.
+
+Trigger create/update/delete methods are now asynchronous: direct `TriggerService` callers must await them. Storage commits precede local publication and failures propagate. Custom stores used by non-admin callers must declare `supportsScopedMutations: true` and enforce `TriggerMutationGuard.scope` inside the write transaction or lock; otherwise writes are denied.
+
+Failed approval enqueue restores the pending approval when no job was created. Workflow names and implementation digests are captured; strict detects drift and pinned rejects implementations it cannot restore safely. Bump Agent `version` when external behavior captured by workflow closures changes. Running jobs abort when their local lease expires after unsuccessful renewals; custom models and tools must honor `AbortSignal`.
+
+Access policy `update` uses a cross-process file lock, MySQL row locks, or Redis Lua CAS. Redis clients must support `EVAL`. CAS retries can run the updater again, so updaters must only modify the snapshot and have no external side effects. `save` explicitly replaces the entire snapshot; use `update` for incremental changes.
+
+User quota subjects now include scope: `user:<userId>` becomes `user:<JSON.stringify([scope, userId])>`, for example `user:["tenant-a","alice"]`. Existing user counters cannot be assigned automatically to a tenant, so new scoped counters start at zero; tenant counters remain unchanged. Upgrade at the daily rollover or migrate counters using known tenant ownership if preserving that day's user limits is required. Calls without scope retain the previous subject format.
+
+Redis hard budgets require `EVAL` to commit usage and the settlement receipt together. Active model calls renew their budget reservations; failed renewals or expired reservations trigger the model's `AbortSignal`. Custom models must honor cancellation, and custom hard-budget `QuotaStore` implementations must provide `renewDailyReservation`. Reservations abandoned after process exit still expire by TTL.
+
+MySQL and PostgreSQL checkpoints preserve versions and use conditional writes, including unique-key coordination of first writes. Stale concurrent saves return `409` with code `THREAD_VERSION_CONFLICT`. Custom `MemoryStore` implementations can declare `supportsOptimisticConcurrency: true` and enforce `expectedVersion` in `save`. Reload the thread before deciding whether to retry a conflict. Deleting a long-term fact advances the extraction generation so tasks started before deletion cannot restore stale facts.
+
 ## RAG Knowledge Base
 
 Configure `ai.embedding`, the document source, and the vector store, then call `POST /api/ai/rag/rebuild` to build the index. Sources and indexes are configured independently. When an Agent enables the built-in `retrieve` tool, Agent retrieval and preview share the exact same configured index.

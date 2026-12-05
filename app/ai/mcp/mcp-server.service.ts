@@ -3,7 +3,12 @@ import { ConfigService } from '../../config/config.service';
 import type { AgentDefinition } from '../agent/agent.interface';
 import { AgentScannerService } from '../agent/agent-scanner.service';
 import type { AgentRunAccess } from '../contracts';
-import { isQuotaAdmitted, markQuotaAdmitted } from '../governance/quota.guard';
+import {
+  attachQuotaReservation,
+  isQuotaAdmitted,
+  markQuotaAdmitted,
+  takeQuotaReservation,
+} from '../governance/quota.guard';
 import { QuotaService } from '../governance/quota.service';
 import { RetrieverService } from '../rag/retriever.service';
 import { LangGraphOrchestratorService } from '../runtime/langgraph/langgraph-orchestrator.service';
@@ -394,6 +399,7 @@ export class McpServerService {
     }
 
     let callAccess = access;
+    let localReservation = takeQuotaReservation(callAccess);
     if (this.quotaService && !isQuotaAdmitted(access)) {
       const decision = await this.quotaService.checkAndConsumeRequest({
         scope: access?.scope,
@@ -413,10 +419,14 @@ export class McpServerService {
         });
       }
       callAccess = markQuotaAdmitted({ ...(access ?? {}) });
+      if (decision.reservation) {
+        localReservation = decision.reservation;
+      }
     }
 
     if (entry.kind === 'skill') {
       if (!this.executor) {
+        await this.quotaService?.settleReservation(localReservation, {}).catch(() => undefined);
         return this.toolErrorResult('Skill executor is unavailable');
       }
       try {
@@ -441,22 +451,32 @@ export class McpServerService {
           return this.toolErrorResult(error.message);
         }
         return this.toolErrorResult(error instanceof Error ? error.message : String(error));
+      } finally {
+        await this.quotaService?.settleReservation(localReservation, {}).catch(() => undefined);
       }
     }
 
     if (entry.kind === 'agent') {
       if (!this.orchestrator) {
+        await this.quotaService?.settleReservation(localReservation, {}).catch(() => undefined);
         return this.toolErrorResult('Agent orchestrator is unavailable');
       }
       if (args.input === undefined) {
+        await this.quotaService?.settleReservation(localReservation, {}).catch(() => undefined);
         return this.toolErrorResult(`Agent tool "${name}" requires "input"`);
       }
       let threadId: string | undefined;
       if (args.threadId !== undefined) {
         if (typeof args.threadId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(args.threadId.trim())) {
+          await this.quotaService?.settleReservation(localReservation, {}).catch(() => undefined);
           return this.toolErrorResult('Invalid threadId');
         }
         threadId = args.threadId.trim();
+      }
+      if (localReservation && callAccess) {
+        attachQuotaReservation(callAccess, localReservation);
+      } else if (localReservation) {
+        callAccess = attachQuotaReservation({}, localReservation);
       }
       try {
         const result = await this.orchestrator.run(entry.agent.name, args.input, undefined, threadId, callAccess);
@@ -486,11 +506,17 @@ export class McpServerService {
           throw new JsonRpcMethodError(-32029, `${code}: ${message}`, detail ?? { code, message });
         }
         return this.toolErrorResult(error instanceof Error ? error.message : String(error));
+      } finally {
+        const leftover = takeQuotaReservation(callAccess);
+        if (leftover && !leftover.settled) {
+          await this.quotaService?.settleReservation(leftover, {}).catch(() => undefined);
+        }
       }
     }
 
     // Builtin tool
     if (!this.executor) {
+      await this.quotaService?.settleReservation(localReservation, {}).catch(() => undefined);
       return this.toolErrorResult('Tool executor is unavailable');
     }
     try {
@@ -517,6 +543,8 @@ export class McpServerService {
       };
     } catch (error) {
       return this.toolErrorResult(error instanceof Error ? error.message : String(error));
+    } finally {
+      await this.quotaService?.settleReservation(localReservation, {}).catch(() => undefined);
     }
   }
 

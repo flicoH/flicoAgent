@@ -21,7 +21,8 @@ export class TriggerController {
   constructor(private readonly triggers: TriggerService) {}
 
   @Get()
-  list(@Req() request?: Request) {
+  async list(@Req() request?: Request) {
+    await this.triggers.syncFromStore();
     return {
       success: true as const,
       data: this.triggers.listTriggers(request?.agentRunAccess),
@@ -29,11 +30,12 @@ export class TriggerController {
   }
 
   @Get('executions')
-  executions(
+  async executions(
     @Query('triggerId') triggerId?: unknown,
     @Query('limit') rawLimit?: unknown,
     @Req() request?: Request,
   ) {
+    await this.triggers.syncFromStore();
     let limit = 50;
     if (rawLimit !== undefined && rawLimit !== '') {
       const parsed = Number(rawLimit);
@@ -53,32 +55,37 @@ export class TriggerController {
   }
 
   @Post('cron')
-  upsertCron(@Body() body: CronTriggerConfig, @Req() request?: Request) {
-    const data = this.triggers.upsertCronTrigger(body, request?.agentRunAccess);
+  async upsertCron(@Body() body: CronTriggerConfig, @Req() request?: Request) {
+    const data = await this.triggers.upsertCronTrigger(body, request?.agentRunAccess);
+    await this.triggers.flushPersistence();
     return { success: true as const, data };
   }
 
   @Delete('cron/:id')
-  deleteCron(@Param('id') id: string, @Req() request?: Request) {
-    const deleted = this.triggers.deleteCronTrigger(id, request?.agentRunAccess);
+  async deleteCron(@Param('id') id: string, @Req() request?: Request) {
+    const deleted = await this.triggers.deleteCronTrigger(id, request?.agentRunAccess);
+    await this.triggers.flushPersistence();
     return { success: true as const, data: { id, deleted } };
   }
 
   @Post('cron/:id/fire')
   async fireCron(@Param('id') id: string, @Req() request?: Request) {
     const data = await this.triggers.fireCronTrigger(id, request?.agentRunAccess);
+    await this.triggers.flushPersistence();
     return { success: true as const, data };
   }
 
   @Post('webhooks')
-  upsertWebhook(@Body() body: WebhookTriggerConfig, @Req() request?: Request) {
-    const data = this.triggers.upsertWebhookTrigger(body, request?.agentRunAccess);
+  async upsertWebhook(@Body() body: WebhookTriggerConfig, @Req() request?: Request) {
+    const data = await this.triggers.upsertWebhookTrigger(body, request?.agentRunAccess);
+    await this.triggers.flushPersistence();
     return { success: true as const, data };
   }
 
   @Delete('webhooks/:id')
-  deleteWebhook(@Param('id') id: string, @Req() request?: Request) {
-    const deleted = this.triggers.deleteWebhookTrigger(id, request?.agentRunAccess);
+  async deleteWebhook(@Param('id') id: string, @Req() request?: Request) {
+    const deleted = await this.triggers.deleteWebhookTrigger(id, request?.agentRunAccess);
+    await this.triggers.flushPersistence();
     return { success: true as const, data: { id, deleted } };
   }
 
@@ -96,6 +103,7 @@ export class TriggerController {
       request.headers as Record<string, string | string[] | undefined>,
       request.agentRunAccess,
     );
+    await this.triggers.flushPersistence();
     return {
       success: true as const,
       data: result.execution,

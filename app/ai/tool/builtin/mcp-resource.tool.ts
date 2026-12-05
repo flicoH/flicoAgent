@@ -18,6 +18,8 @@ const mcpResourceTool: BuiltinToolFactory = ({ moduleRef }) => {
     name: 'mcp-resource',
     description: '列出或读取已连接 MCP Server 暴露的资源（resources/list、resources/templates/list 与 resources/read）。',
     source: 'builtin',
+    sideEffect: false,
+    retryable: true,
     inputSchema: {
       type: 'object',
       properties: {

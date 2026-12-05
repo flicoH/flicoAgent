@@ -1,7 +1,8 @@
 import type Knex from 'knex';
 import { createHash } from 'node:crypto';
 import type { TraceRun } from '../../contracts';
-import type { TraceListQuery, TraceStore } from '../store.interface';
+import { OptimisticLockError } from '../internal/db-lock';
+import type { SaveWithVersionOptions, TraceListQuery, TraceStore } from '../store.interface';
 
 const tracesTable = 'flico_ai_traces';
 
@@ -41,17 +42,35 @@ function scopeKey(scope?: string): string {
 export class MysqlTraceStore implements TraceStore {
   private readonly namespaceKey: string;
   private readonly lockTimeoutSeconds: number;
+  private readonly lockDatabase: Knex;
 
   constructor(
     private readonly database: Knex,
     namespace = 'default',
-    options: { lockTimeoutSeconds?: number } = {},
+    options: { lockTimeoutSeconds?: number; lockConnection?: Knex } = {},
   ) {
     this.namespaceKey = sha256(namespace);
     this.lockTimeoutSeconds = Math.max(1, Math.floor(options.lockTimeoutSeconds ?? 30));
+    this.lockDatabase = options.lockConnection ?? database;
   }
 
-  async save(run: TraceRun): Promise<void> {
+  async save(run: TraceRun, options?: SaveWithVersionOptions): Promise<void> {
+    if (options?.expectedVersion !== undefined) {
+      const expectedVersion = options.expectedVersion;
+      await this.database.transaction(async (trx) => {
+        const existing = await this.loadWith(trx, run.runId, true);
+        const actualVersion = existing?.version ?? 0;
+        if (actualVersion !== expectedVersion) {
+          throw new OptimisticLockError(
+            `Trace "${run.runId}" version mismatch: expected ${expectedVersion}, actual ${actualVersion}`,
+            expectedVersion,
+            actualVersion,
+          );
+        }
+        await this.upsertWith(trx, { ...run, version: expectedVersion + 1 });
+      });
+      return;
+    }
     await this.upsertWith(this.database, run);
   }
 
@@ -73,8 +92,8 @@ export class MysqlTraceStore implements TraceStore {
   ): Promise<TraceRun | null> {
     const cleanId = this.normalizeRunId(runId);
     if (!cleanId) return null;
-    // 在同一连接上先获取 GET_LOCK，再执行含 FOR UPDATE 的事务，待 COMMIT/ROLLBACK 彻底完成后才 RELEASE_LOCK，
-    // 消除事务提交延迟期间其他副本抢先拿锁读到旧快照的竞争窗口。
+    // 当显式配置了独立锁连接池时，先在独立池持 GET_LOCK，再在业务池执行事务；
+    // 否则在单池同一连接上顺序执行 GET_LOCK -> 事务 -> COMMIT -> RELEASE_LOCK。
     return this.withAdvisoryLock(cleanId, (connection) => {
       const runTx = async (trx: Knex.Transaction) => {
         const run = await this.loadWith(trx, cleanId, true);
@@ -85,7 +104,8 @@ export class MysqlTraceStore implements TraceStore {
         await this.upsertWith(trx, next);
         return next;
       };
-      return connection !== undefined
+      const useSameConn = connection !== undefined && this.lockDatabase === this.database;
+      return useSameConn
         ? this.database.transaction(runTx, { connection })
         : this.database.transaction(runTx);
     });
@@ -116,7 +136,8 @@ export class MysqlTraceStore implements TraceStore {
     task: (connection?: unknown) => Promise<T>,
   ): Promise<T> {
     const lockName = `flico_trace_${sha256(`${this.namespaceKey}:${cleanId}`).slice(0, 44)}`;
-    const client = (this.database as unknown as { client?: KnexConnectionPoolClient }).client;
+    const lockDb = this.lockDatabase;
+    const client = (lockDb as unknown as { client?: KnexConnectionPoolClient }).client;
     const canPinConnection = typeof client?.acquireConnection === 'function'
       && typeof client?.releaseConnection === 'function';
 
@@ -125,7 +146,7 @@ export class MysqlTraceStore implements TraceStore {
       let lockAcquired = false;
       let disposeConnection = false;
       try {
-        const res = await this.database
+        const res = await lockDb
           .raw('SELECT GET_LOCK(?, ?) AS acquired', [lockName, this.lockTimeoutSeconds])
           .connection(connection);
         if (parseAcquiredFlag(res) !== 1) {
@@ -136,7 +157,7 @@ export class MysqlTraceStore implements TraceStore {
       } finally {
         if (lockAcquired) {
           try {
-            await this.database
+            await lockDb
               .raw('SELECT RELEASE_LOCK(?)', [lockName])
               .connection(connection);
           } catch (releaseErr) {
@@ -155,7 +176,7 @@ export class MysqlTraceStore implements TraceStore {
 
     let lockAcquired = false;
     try {
-      const res = await this.database.raw('SELECT GET_LOCK(?, ?) AS acquired', [lockName, this.lockTimeoutSeconds]);
+      const res = await lockDb.raw('SELECT GET_LOCK(?, ?) AS acquired', [lockName, this.lockTimeoutSeconds]);
       if (parseAcquiredFlag(res) !== 1) {
         throw new Error(`Timed out waiting for MySQL trace lock "${cleanId}"`);
       }
@@ -163,7 +184,7 @@ export class MysqlTraceStore implements TraceStore {
       return await task(undefined);
     } finally {
       if (lockAcquired) {
-        await this.database.raw('SELECT RELEASE_LOCK(?)', [lockName]).catch(() => undefined);
+        await lockDb.raw('SELECT RELEASE_LOCK(?)', [lockName]).catch(() => undefined);
       }
     }
   }

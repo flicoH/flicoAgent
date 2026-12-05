@@ -126,9 +126,42 @@ export function loadMcpConfig(configService: ConfigService): McpConfig {
     }
 
     // 保留 name + (command 或 url) 的合法条目
+    const rawAliases = server.toolAliases;
+    let toolAliases: Record<string, string> | undefined;
+    if (rawAliases && typeof rawAliases === 'object' && !Array.isArray(rawAliases)) {
+      toolAliases = {};
+      for (const [remoteName, alias] of Object.entries(rawAliases as Record<string, unknown>)) {
+        if (typeof alias === 'string' && alias.trim()) {
+          toolAliases[remoteName] = alias.trim();
+        }
+      }
+    }
     validServers.push({
       ...server,
       name,
+      ...(server.conflictPolicy === 'namespace' || server.conflictPolicy === 'error'
+        ? { conflictPolicy: server.conflictPolicy }
+        : {}),
+      ...(toolAliases ? { toolAliases } : {}),
+      ...(typeof server.toolNameSeparator === 'string' && server.toolNameSeparator
+        ? { toolNameSeparator: server.toolNameSeparator }
+        : {}),
+      ...(typeof server.autoRefreshOnReconnect === 'boolean'
+        ? { autoRefreshOnReconnect: server.autoRefreshOnReconnect }
+        : {}),
+      ...(typeof server.defaultSideEffect === 'boolean'
+        ? { defaultSideEffect: server.defaultSideEffect }
+        : {}),
+      ...(typeof server.defaultRetryable === 'boolean'
+        ? { defaultRetryable: server.defaultRetryable }
+        : {}),
+      ...(Array.isArray(server.readOnlyTools) ? { readOnlyTools: server.readOnlyTools.filter((v): v is string => typeof v === 'string') } : {}),
+      ...(Array.isArray(server.sideEffectTools) ? { sideEffectTools: server.sideEffectTools.filter((v): v is string => typeof v === 'string') } : {}),
+      ...(Array.isArray(server.retryableTools) ? { retryableTools: server.retryableTools.filter((v): v is string => typeof v === 'string') } : {}),
+      ...(Array.isArray(server.nonRetryableTools) ? { nonRetryableTools: server.nonRetryableTools.filter((v): v is string => typeof v === 'string') } : {}),
+      ...(server.toolPolicies && typeof server.toolPolicies === 'object' && !Array.isArray(server.toolPolicies)
+        ? { toolPolicies: server.toolPolicies }
+        : {}),
     });
   }
 

@@ -2,7 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { TRACE_STORE, TraceListQuery, TraceStore } from '../store/store.interface';
 import { Step, TraceRun } from '../contracts';
-import { summarizeTokenUsage } from './token-usage';
+import { summarizeTokenUsage, summarizeTokenUsageByPurpose } from './token-usage';
 
 type TraceLineage = Pick<TraceRun, 'parentRunId' | 'rootRunId' | 'delegationDepth' | 'scope'>;
 
@@ -66,7 +66,9 @@ export class TraceService {
     return this.mutateRun(runId, (run) => {
       run.steps.push(step);
       if (step.usage) {
-        run.usage = summarizeTokenUsage(run.steps);
+        run.usage = summarizeTokenUsage(run.steps, run.auxiliaryCalls);
+        const byPurpose = summarizeTokenUsageByPurpose(run.steps, run.auxiliaryCalls);
+        if (byPurpose) run.usageByPurpose = byPurpose;
       }
       const duration = summarizeModelDuration(run.steps, run.modelDurationMs ?? 0);
       if (duration !== undefined) {
@@ -92,9 +94,13 @@ export class TraceService {
         Object.assign(run, updater);
       }
 
-      const usage = summarizeTokenUsage(run.steps);
+      const usage = summarizeTokenUsage(run.steps, run.auxiliaryCalls);
       if (usage) {
         run.usage = usage;
+      }
+      const byPurpose = summarizeTokenUsageByPurpose(run.steps, run.auxiliaryCalls);
+      if (byPurpose) {
+        run.usageByPurpose = byPurpose;
       }
       const duration = summarizeModelDuration(run.steps, run.modelDurationMs ?? 0);
       if (duration !== undefined) {

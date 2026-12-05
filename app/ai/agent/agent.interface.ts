@@ -1,4 +1,5 @@
 import type { RagFilter } from '../rag/rag.interface';
+import type { AgentGraphExtension } from '../runtime/langgraph/agent.graph';
 
 const AGENT_LOOP_MODES = ['react', 'plan-and-execute', 'reflection'] as const;
 
@@ -18,9 +19,18 @@ export function isAgentLoopMode(value: unknown): value is AgentLoopMode {
  * 具体的编排执行统一由 `OrchestratorService` 与 `PlannerService` 驱动，
  * 执行能力统一由 `Skill`（业务层）和 `Tool`（通用工具层）提供。
  */
-export interface AgentDefinition {
+export interface AgentDefinition<TOutput = unknown> {
+  /** 仅用于 TypeScript 泛型输出推导，不参与运行时序列化 */
+  readonly __outputType?: TOutput;
+
   /** Agent 循环策略，默认 react。 */
   mode?: AgentLoopMode;
+
+  /** 可选自定义编排扩展名（映射到 ai.runtime.graphExtensions） */
+  workflow?: string;
+
+  /** 可选内联图编排扩展（自定义节点与条件路由策略） */
+  graphExtension?: AgentGraphExtension;
 
   /** reflection 允许的最大修订次数，默认 1。 */
   maxReflectionRevisions?: number;
@@ -30,6 +40,9 @@ export interface AgentDefinition {
    * 用于客户端请求（如 POST /api/ai/agent/run）时识别和定位 Agent，禁止重名
    */
   name: string;
+
+  /** 可选 Agent 定义版本号（用于审批恢复兼容性校验与版本审计） */
+  version?: string;
 
   /**
    * Agent 允许调用的 Skill（业务技能）名称列表

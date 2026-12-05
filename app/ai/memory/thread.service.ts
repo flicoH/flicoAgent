@@ -288,6 +288,7 @@ export class ThreadService {
       ...(agent !== undefined ? { agent } : {}),
       ...(mergedAgents.length > 1 ? { agents: mergedAgents } : {}),
       messages: newMessages,
+      ...(checkpoint?.version !== undefined ? { version: checkpoint.version } : {}),
       ...(checkpoint?.summary !== undefined ? { summary: checkpoint.summary } : {}),
       ...(checkpoint?.pinnedConstraints?.length ? { pinnedConstraints: [...checkpoint.pinnedConstraints] } : {}),
       ...(checkpoint?.summarizedCount !== undefined ? { summarizedCount: checkpoint.summarizedCount } : {}),

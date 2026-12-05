@@ -1,7 +1,39 @@
 export type * from './ai/contracts';
 export type { AgentDefinition, AgentLoopMode } from './ai/agent/agent.interface';
 export type { SkillDefinition, SkillContext } from './ai/skill/skill.interface';
+export type { ExecutionContext } from './ai/tool/execution-context';
 export type { ToolDefinition, BuiltinToolDeps, BuiltinToolFactory } from './ai/tool/tool.interface';
+export {
+  defineAgent,
+  defineSkill,
+  defineTool,
+  defineWorkflowExtension,
+} from './ai/sdk/define';
+export {
+  OptimisticLockError,
+  type DbLockPoolOptions,
+  type DbLockStrategy,
+} from './ai/store/internal/db-lock';
+export { validateGraphExtension } from './ai/runtime/langgraph/agent.graph';
+export type {
+  AgentGraphDeps,
+  AgentGraphExtension,
+  AgentGraphNodeHandler,
+  AgentGraphRouteResolver,
+  AgentGraphRouterExtension,
+  GraphNodeCheckpoint,
+} from './ai/runtime/langgraph/agent.graph';
+export type {
+  AgentStateType,
+  AgentStateUpdate,
+  BuiltinGraphNode,
+  GraphStep,
+} from './ai/runtime/langgraph/agent.state';
+export type {
+  JobArchiveOptions,
+  JobArchiveResult,
+} from './ai/runtime/jobs/job-store';
+export { RagWriteCoordinator, type RagWriteCoordinatorOptions } from './ai/rag/internal/write-coordinator';
 export type {
   GuardrailRuleSet,
   GuardrailCheckResult,
@@ -45,6 +77,7 @@ export type {
   McpServerConfig,
   McpServerExposeConfig,
   McpServerToolPrefixConfig,
+  McpToolAnnotations,
   McpToolDescriptor,
   ResolvedMcpReconnectConfig,
 } from './ai/mcp/mcp.types';
@@ -157,6 +190,10 @@ export type {
   MemoryStoreOptions,
   MemorySummarizationOptions,
   MemoryStoreDriver,
+  JobStoreDriver,
+  JobStoreOptions,
+  ToolLedgerStoreDriver,
+  ToolLedgerStoreOptions,
   AiToolsOptions,
   HttpToolOptions,
   SqlToolOptions,
@@ -168,11 +205,134 @@ export type {
   AiQuotaStoreOptions,
   AiQuotaOptions,
   AiRuntimeOptions,
+  AiRuntimeJobsOptions,
+  AiRuntimeContextBudgetOptions,
+  AiRuntimeSseOptions,
   AgentConfigOptions,
   ApiSignVerifyOptions,
 } from './config/bootstrap-options';
 export { ConfigService } from './config/config.service';
 export { TRACE_STORE, MEMORY_STORE, VECTOR_STORE } from './ai/store/store.interface';
+export {
+  JOB_STORE,
+  InMemoryJobStore,
+  FileJobStore,
+  RedisJobStore,
+  MysqlJobStore,
+  JobQueueFullError,
+} from './ai/runtime/jobs/job-store';
+export type {
+  BackgroundJobRecord,
+  JobClaimResult,
+  JobListQuery,
+  JobStatus,
+  JobStore,
+} from './ai/runtime/jobs/job-store';
+export {
+  TOOL_LEDGER_STORE,
+  InMemoryToolLedgerStore,
+  FileToolLedgerStore,
+  RedisToolLedgerStore,
+  MysqlToolLedgerStore,
+  computeStableToolCallId,
+  computeToolInputHash,
+  resolveCapabilityIdempotencyPolicy,
+} from './ai/tool/tool-ledger';
+export type {
+  ToolLedgerListQuery,
+  ToolLedgerRecord,
+  ToolLedgerStatus,
+  ToolLedgerStore,
+} from './ai/tool/tool-ledger';
+export {
+  TRIGGER_STORE,
+  InMemoryTriggerStore,
+  FileTriggerStore,
+  RedisTriggerStore,
+  MysqlTriggerStore,
+} from './ai/trigger/trigger-store';
+export type {
+  PersistedCronTriggerEntry,
+  PersistedWebhookTriggerEntry,
+  TriggerExecutionQuery,
+  TriggerStore,
+  TriggerStoreState,
+} from './ai/trigger/trigger-store';
+export { RUNTIME_HOOKS, RuntimeHookRegistry } from './ai/runtime/hooks/runtime-hooks';
+export type {
+  AfterModelCallHookContext,
+  AfterRunHookContext,
+  AfterToolCallHookContext,
+  BeforeApprovalPauseHookContext,
+  BeforeApprovalResumeHookContext,
+  BeforeModelCallHookContext,
+  BeforeRunHookContext,
+  BeforeToolCallHookContext,
+  RunErrorHookContext,
+  RuntimeLifecycleHooks,
+} from './ai/runtime/hooks/runtime-hooks';
+export {
+  RunApprovalService,
+  type ClaimApprovalOptions,
+  type ClaimedApprovalDecision,
+} from './ai/runtime/services/run-approval.service';
+export { RunBillingService } from './ai/runtime/services/run-billing.service';
+export { LeaseLostError, RunLeaseService, type StartRunLeaseOptions } from './ai/runtime/services/run-lease.service';
+export { RunSchedulerService } from './ai/runtime/services/run-scheduler.service';
+export {
+  RunSubscriptionService,
+  type RunSubscriptionEvent,
+  sanitizePublicRunDetail,
+} from './ai/runtime/services/run-subscription.service';
+export {
+  adaptInputForModel,
+  estimateLlmMessageTokens,
+  estimateToolSchemaTokens,
+  estimateToolsSchemaTokens,
+  fitMessagesToContextBudget,
+  resolveContextBudgetOptions,
+} from './ai/runtime/internal/context-budget';
+export type {
+  ContextBudgetBreakdown,
+  ContextBudgetOptions,
+  ContextBudgetResult,
+  ModelAdaptationResult,
+  ResolvedContextBudgetPolicy,
+  ToolSchemaLike,
+} from './ai/runtime/internal/context-budget';
+export { McpToolExecutionError, type McpCallToolOptions } from './ai/mcp/mcp.client';
+export type { QuotaBudgetMode, LlmModelCapabilities } from './config/bootstrap-options';
+export type { QuotaReservation } from './ai/governance/quota.interface';
+export {
+  captureAgentDefinitionSnapshot,
+  resolveApprovalResumePolicy,
+  toDefinitionVersionInfo,
+  validateApprovalResumeCompatibility,
+} from './ai/runtime/internal/definition-version';
+export type {
+  ApprovalResumeCompatibilityResult,
+  ApprovalResumePolicy,
+  DefinitionDriftReport,
+} from './ai/runtime/internal/definition-version';
+export {
+  SseStreamWriter,
+  formatRunSseEventId,
+  parseSseResumeCursor,
+  resolveSseStreamOptions,
+} from './ai/runtime/internal/sse-stream';
+export type { ParsedSseResumeCursor, SseCloseReason, SseStreamOptions } from './ai/runtime/internal/sse-stream';
+export {
+  LangGraphOrchestratorService,
+  toPublicRunDetail,
+  toRunSummary,
+} from './ai/runtime/langgraph/langgraph-orchestrator.service';
+export {
+  LangChainPlannerService,
+  type ModelUsageListener,
+  type ModelUsageRecord,
+} from './ai/runtime/langchain/langchain-planner.service';
+export { RuntimeModule } from './ai/runtime/runtime.module';
+export { summarizeTokenUsage, summarizeTokenUsageByPurpose } from './ai/trace/token-usage';
 export { InMemoryNonceStore, MysqlNonceStore, RedisNonceStore } from './ai/access/nonce-store';
 export { ACCESS_POLICY_STORE } from './ai/access/access-policy.interface';
 export {
@@ -195,6 +355,7 @@ export {
   CapabilityApprovalRequired,
   CapabilityGuardrailBlocked,
   CapabilityInputInvalid,
+  CapabilityOutputInvalid,
   CapabilityTimeoutError,
 } from './ai/tool/executor.service';
 export { redactText, redactValue, passesLuhnCheck } from './ai/guardrail/internal/pii-redactor';
@@ -208,7 +369,7 @@ export {
 export { QUOTA_STORE } from './ai/governance/quota.interface';
 export { InMemoryQuotaStore, RedisQuotaStore } from './ai/governance/quota-store';
 export { QuotaService } from './ai/governance/quota.service';
-export { QuotaGuard } from './ai/governance/quota.guard';
+export { QuotaGuard, QuotaReservationInterceptor } from './ai/governance/quota.guard';
 export { QuotaModule } from './ai/governance/quota.module';
 export type { TruncatedOutputEnvelope, TruncateToolOutputResult } from './ai/tool/internal/tool-guard';
 export { truncateToolOutput } from './ai/tool/internal/tool-guard';

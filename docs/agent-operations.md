@@ -46,6 +46,22 @@
 
 文件存储和后台队列供单写进程部署。后台最多同时处理四个任务，已排队和执行中的后台任务合计达到 100 时，提交或审批会返回 429，可稍后重试。重启后可以继续待审批的运行；排队或执行中的运行在下次查询时标记为中断。取消会传给支持 `AbortSignal` 的模型和能力，不能撤销已发生的外部操作。自定义 TraceStore 需实现 `list` 才能支持运行列表。
 
+## 并发一致性与升级
+
+管理员引导仅允许 `local` 环境、本机回环地址直连，生产环境及携带代理转发头的请求均不可使用。MCP reconnect/refresh 写操作要求已鉴权的 `admin` 或 `ingest` 权限。
+
+触发器新增、更新与删除现在是异步操作，直接调用 `TriggerService` 时必须 `await`。管理操作先提交存储，再发布本机配置，失败会向调用方返回错误。自定义 `TriggerStore` 若供非管理员使用，须声明 `supportsScopedMutations: true`，并在写入同一锁或事务内校验 `TriggerMutationGuard.scope`；不支持时拒绝写入。
+
+审批恢复入队失败且确认任务未创建时会恢复原审批；可在队列恢复后重新提交。审批快照包含工作流名称及实现摘要；`strict` 检测工作流变更，`pinned` 遇到无法恢复的实现变更会拒绝恢复。工作流闭包引用的外部行为变更应同步递增 Agent `version`。运行与任务续租持续失败时，本地租约到期会触发取消信号；自定义模型与工具需响应 `AbortSignal`。
+
+权限策略的 `update` 在文件后端使用跨进程文件锁，MySQL 使用事务行锁，Redis 使用 Lua CAS。Redis 客户端必须支持 `EVAL`；CAS 冲突会重新执行更新函数，因此自定义更新函数应只修改快照，不执行外部副作用。`save` 仍用于显式替换完整快照，业务增量更新应使用 `update`。
+
+用户级配额按 scope 和 userId 组合隔离，计数主体由 `user:<userId>` 改为 `user:<JSON.stringify([scope, userId])>`（例如 `user:["tenant-a","alice"]`）。升级时旧用户计数不能自动归属某个租户，新主体从零开始；租户级计数不变。需要保留当天用户限额时，应在日切时升级，或依据业务归属迁移旧计数。没有 scope 的调用仍使用原主体格式。
+
+Redis 硬预算要求客户端支持 `EVAL`，实际用量和结算幂等标记通过同一脚本提交。模型调用期间框架为预留预算续租；续租失败或预留已失效会触发模型的 `AbortSignal`。自定义模型需要响应取消信号，自定义硬预算 `QuotaStore` 需要实现 `renewDailyReservation`。进程退出后的遗留预留仍会按 TTL 回收。
+
+MySQL 和 PostgreSQL 会话检查点保留版本并执行条件写入，并发旧版本写入返回 `409`（`THREAD_VERSION_CONFLICT`）。首次创建同样通过唯一键协调。自定义 `MemoryStore` 可声明 `supportsOptimisticConcurrency: true` 并实现 `save` 的 `expectedVersion` 校验；调用方遇到冲突后应重新加载会话再决定是否重试。删除单条长期记忆会推进提取版本，阻止删除前启动的提取任务重新写回旧事实。
+
 ## RAG 知识库
 
 配置 `ai.embedding`、原文来源和向量索引后，调用 `POST /api/ai/rag/rebuild` 建立索引。原文和索引分别配置。Agent 启用内置 `retrieve` 后，检索和预览使用同一个已配置的索引。

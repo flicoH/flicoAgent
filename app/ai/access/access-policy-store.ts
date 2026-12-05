@@ -12,6 +12,7 @@ import type { ConfigService } from '../../config/config.service';
 import type { AccessPolicyStoreOptions } from '../../config/bootstrap-options';
 import type { AccessPolicySnapshot } from '../contracts';
 import { requireMysqlConnection } from '../store/internal/load-store-config';
+import { withFileLock } from '../store/internal/file-lock';
 import type { RedisLikeClient } from '../store/reference/redis-store';
 import {
   type AccessPolicyStore,
@@ -19,6 +20,14 @@ import {
 } from './access-policy.interface';
 
 const ENCRYPTED_PREFIX = 'enc:v1:';
+const POLICY_CAS_LUA = `-- flico:access-policy-cas
+local current = redis.call('get', KEYS[1])
+if current then
+  if current ~= ARGV[1] then return 0 end
+elseif ARGV[1] ~= '' then return 0 end
+redis.call('set', KEYS[1], ARGV[2])
+return 1
+`;
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -28,10 +37,12 @@ function deriveAesKey(secret: string): Buffer {
   return createHash('sha256').update(secret).digest();
 }
 
+/** 深拷贝权限快照，避免调用方直接改动存储持有的状态。 */
 function cloneSnapshot(snapshot: AccessPolicySnapshot): AccessPolicySnapshot {
   return JSON.parse(JSON.stringify(snapshot)) as AccessPolicySnapshot;
 }
 
+/** 将缺失的权限集合补齐为有效快照结构。 */
 function normalizeSnapshot(raw: unknown): AccessPolicySnapshot {
   const empty = createEmptyAccessPolicySnapshot();
   if (!raw || typeof raw !== 'object') {
@@ -117,6 +128,7 @@ export function decryptSecret(stored: string, encryptionKey?: string): string {
   return plain.toString('utf8');
 }
 
+/** 识别存储中的密钥是否使用框架加密格式。 */
 export function isEncryptedSecret(value: string): boolean {
   return value.startsWith(ENCRYPTED_PREFIX);
 }
@@ -128,14 +140,17 @@ export class InMemoryAccessPolicyStore implements AccessPolicyStore {
   private snapshot: AccessPolicySnapshot = createEmptyAccessPolicySnapshot();
   private queue: Promise<unknown> = Promise.resolve();
 
+  /** 读取权限快照，并以独立对象交给调用方。 */
   async load(): Promise<AccessPolicySnapshot> {
     return cloneSnapshot(this.snapshot);
   }
 
+  /** 显式替换完整权限快照；业务增量修改应使用 update 避免覆盖并发变更。 */
   async save(snapshot: AccessPolicySnapshot): Promise<void> {
     this.snapshot = cloneSnapshot(normalizeSnapshot(snapshot));
   }
 
+  /** 在后端并发保护下读取、修改并提交快照；CAS 重试可能重复执行 mutator，禁止在其中产生外部副作用。 */
   update<T>(mutator: (snapshot: AccessPolicySnapshot) => T | Promise<T>): Promise<T> {
     const next = this.queue.then(async () => {
       const current = await this.load();
@@ -150,7 +165,7 @@ export class InMemoryAccessPolicyStore implements AccessPolicyStore {
 }
 
 /**
- * 本地文件访问策略存储（随机临时文件原子替换 + 进程内串行写队列）
+ * 本地文件访问策略存储（跨进程文件锁 + 随机临时文件原子替换）
  */
 export class FileAccessPolicyStore implements AccessPolicyStore {
   private readonly filePath: string;
@@ -160,6 +175,7 @@ export class FileAccessPolicyStore implements AccessPolicyStore {
     this.filePath = resolve(filePath);
   }
 
+  /** 读取权限快照，并以独立对象交给调用方。 */
   async load(): Promise<AccessPolicySnapshot> {
     try {
       const raw = await readFile(this.filePath, 'utf8');
@@ -172,6 +188,7 @@ export class FileAccessPolicyStore implements AccessPolicyStore {
     }
   }
 
+  /** 显式替换完整权限快照；业务增量修改应使用 update 避免覆盖并发变更。 */
   async save(snapshot: AccessPolicySnapshot): Promise<void> {
     const normalized = normalizeSnapshot(snapshot);
     await mkdir(dirname(this.filePath), { recursive: true });
@@ -185,14 +202,15 @@ export class FileAccessPolicyStore implements AccessPolicyStore {
     }
   }
 
+  /** 在后端并发保护下读取、修改并提交快照；CAS 重试可能重复执行 mutator，禁止在其中产生外部副作用。 */
   update<T>(mutator: (snapshot: AccessPolicySnapshot) => T | Promise<T>): Promise<T> {
-    const next = this.queue.then(async () => {
+    const next = this.queue.then(() => withFileLock(`${this.filePath}.lock`, async () => {
       const current = await this.load();
       const result = await mutator(current);
       current.updatedAt = new Date().toISOString();
       await this.save(current);
       return result;
-    });
+    }));
     this.queue = next.catch(() => undefined);
     return next;
   }
@@ -209,6 +227,7 @@ export class MysqlAccessPolicyStore implements AccessPolicyStore {
     this.namespaceKey = sha256Hex(namespace);
   }
 
+  /** 读取权限快照，并以独立对象交给调用方。 */
   async load(): Promise<AccessPolicySnapshot> {
     const row = await this.database<{ payload?: string }>('flico_ai_access_policies')
       .where('namespace_key', this.namespaceKey)
@@ -219,34 +238,34 @@ export class MysqlAccessPolicyStore implements AccessPolicyStore {
     return normalizeSnapshot(JSON.parse(row.payload));
   }
 
+  /** 显式替换完整权限快照；业务增量修改应使用 update 避免覆盖并发变更。 */
   async save(snapshot: AccessPolicySnapshot): Promise<void> {
     const normalized = normalizeSnapshot(snapshot);
     const payload = JSON.stringify(normalized);
     const updatedAt = Date.now();
-    const existing = await this.database('flico_ai_access_policies')
-      .where('namespace_key', this.namespaceKey)
-      .first('namespace_key');
-    if (existing) {
-      await this.database('flico_ai_access_policies')
-        .where('namespace_key', this.namespaceKey)
-        .update({ updated_at: updatedAt, payload });
-    } else {
-      await this.database('flico_ai_access_policies').insert({
-        namespace_key: this.namespaceKey,
-        updated_at: updatedAt,
-        payload,
-      });
-    }
+    await this.database.raw(
+      'INSERT INTO flico_ai_access_policies (namespace_key, updated_at, payload) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE updated_at = VALUES(updated_at), payload = VALUES(payload)',
+      [this.namespaceKey, updatedAt, payload],
+    );
   }
 
+  /** 在后端并发保护下读取、修改并提交快照；CAS 重试可能重复执行 mutator，禁止在其中产生外部副作用。 */
   update<T>(mutator: (snapshot: AccessPolicySnapshot) => T | Promise<T>): Promise<T> {
-    const next = this.queue.then(async () => {
-      const current = await this.load();
+    const next = this.queue.then(() => this.database.transaction(async (trx) => {
+      // Materialize the namespace row first so concurrent first writes also share a row lock.
+      await trx.raw(
+        'INSERT INTO flico_ai_access_policies (namespace_key, updated_at, payload) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE namespace_key = VALUES(namespace_key)',
+        [this.namespaceKey, Date.now(), JSON.stringify(createEmptyAccessPolicySnapshot())],
+      );
+      const row = await trx<{ payload: string }>('flico_ai_access_policies')
+        .where('namespace_key', this.namespaceKey).forUpdate().first('payload');
+      const current = normalizeSnapshot(JSON.parse(row!.payload));
       const result = await mutator(current);
       current.updatedAt = new Date().toISOString();
-      await this.save(current);
+      await trx('flico_ai_access_policies').where('namespace_key', this.namespaceKey)
+        .update({ updated_at: Date.now(), payload: JSON.stringify(current) });
       return result;
-    });
+    }));
     this.queue = next.catch(() => undefined);
     return next;
   }
@@ -268,6 +287,7 @@ export class RedisAccessPolicyStore implements AccessPolicyStore {
     this.key = `${base}:access-policies:${sha256Hex(ns)}`;
   }
 
+  /** 读取权限快照，并以独立对象交给调用方。 */
   async load(): Promise<AccessPolicySnapshot> {
     const raw = await this.client.get(this.key);
     if (!raw) {
@@ -276,24 +296,34 @@ export class RedisAccessPolicyStore implements AccessPolicyStore {
     return normalizeSnapshot(JSON.parse(raw));
   }
 
+  /** 显式替换完整权限快照；业务增量修改应使用 update 避免覆盖并发变更。 */
   async save(snapshot: AccessPolicySnapshot): Promise<void> {
     const normalized = normalizeSnapshot(snapshot);
     await this.client.set(this.key, JSON.stringify(normalized));
   }
 
+  /** 在后端并发保护下读取、修改并提交快照；CAS 重试可能重复执行 mutator，禁止在其中产生外部副作用。 */
   update<T>(mutator: (snapshot: AccessPolicySnapshot) => T | Promise<T>): Promise<T> {
     const next = this.queue.then(async () => {
-      const current = await this.load();
-      const result = await mutator(current);
-      current.updatedAt = new Date().toISOString();
-      await this.save(current);
-      return result;
+      if (typeof this.client.eval !== 'function') {
+        throw new Error('RedisAccessPolicyStore.update requires Redis EVAL for atomic policy updates');
+      }
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const before = await this.client.get(this.key);
+        const current = before ? normalizeSnapshot(JSON.parse(before)) : createEmptyAccessPolicySnapshot();
+        const result = await mutator(current);
+        current.updatedAt = new Date().toISOString();
+        const won = await this.client.eval(POLICY_CAS_LUA, 1, this.key, before ?? '', JSON.stringify(current));
+        if (Number(won) === 1) return result;
+      }
+      throw Object.assign(new Error('Concurrent access policy update; retry the request'), { status: 409 });
     });
     this.queue = next.catch(() => undefined);
     return next;
   }
 }
 
+/** 解析权限存储驱动名称，用于配置摘要和后端选择。 */
 export function resolveAccessPolicyStoreDriver(config?: Pick<ConfigService, 'get'>): string {
   const options = config?.get<AccessPolicyStoreOptions | string>('ai.access.store');
   if (typeof options === 'string') return 'file';

@@ -1,21 +1,26 @@
 import {
+  CallHandler,
   CanActivate,
   ExecutionContext,
   HttpException,
   HttpStatus,
   Injectable,
+  NestInterceptor,
   Optional,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import { from, Observable, throwError } from 'rxjs';
+import { catchError, finalize, mergeMap } from 'rxjs/operators';
 import { ConfigService } from '../../config/config.service';
 import { loadMcpServerConfig } from '../mcp/internal/load-mcp-config';
-import type { QuotaCheckResult } from './quota.interface';
+import type { QuotaCheckResult, QuotaReservation } from './quota.interface';
 import { QuotaService } from './quota.service';
 
 const METERED_AI_ROUTE = /^\/api\/ai\/(?:agent\/(?:run(?:\/stream)?|runs)|chat(?:\/stream)?|skill\/[^/]+\/invoke)\/?$/i;
 const MCP_ROUTE = /^\/api\/ai\/mcp\/?$/i;
 const QUOTA_CHECKED = Symbol('QuotaGuardChecked');
 export const QUOTA_ADMITTED = Symbol('QuotaAdmitted');
+export const QUOTA_RESERVATION = Symbol('QuotaReservation');
 
 export function markQuotaAdmitted<T extends object>(target: T): T {
   (target as Record<symbol, unknown>)[QUOTA_ADMITTED] = true;
@@ -24,6 +29,26 @@ export function markQuotaAdmitted<T extends object>(target: T): T {
 
 export function isQuotaAdmitted(target: unknown): boolean {
   return Boolean(target && typeof target === 'object' && (target as Record<symbol, unknown>)[QUOTA_ADMITTED] === true);
+}
+
+export function attachQuotaReservation<T extends object>(target: T, reservation?: QuotaReservation): T {
+  if (reservation) {
+    (target as Record<symbol, unknown>)[QUOTA_RESERVATION] = reservation;
+  }
+  return target;
+}
+
+export function peekQuotaReservation(target: unknown): QuotaReservation | undefined {
+  if (!target || typeof target !== 'object') return undefined;
+  return (target as Record<symbol, unknown>)[QUOTA_RESERVATION] as QuotaReservation | undefined;
+}
+
+export function takeQuotaReservation(target: unknown): QuotaReservation | undefined {
+  if (!target || typeof target !== 'object') return undefined;
+  const holder = target as Record<symbol, unknown>;
+  const res = holder[QUOTA_RESERVATION] as QuotaReservation | undefined;
+  delete holder[QUOTA_RESERVATION];
+  return res;
 }
 
 export function createQuotaExceededException(
@@ -120,6 +145,20 @@ export class QuotaGuard implements CanActivate {
 
     if (decision.allowed) {
       markQuotaAdmitted(request);
+      if (decision.reservation) {
+        attachQuotaReservation(request, decision.reservation);
+        const response = http.getResponse<Response>();
+        if (response && typeof response.once === 'function') {
+          const releaseIfUnclaimed = () => {
+            const leaked = takeQuotaReservation(request);
+            if (leaked && !leaked.settled) {
+              void this.quota.settleReservation(leaked, {}).catch(() => undefined);
+            }
+          };
+          response.once('finish', releaseIfUnclaimed);
+          response.once('close', releaseIfUnclaimed);
+        }
+      }
       return true;
     }
 
@@ -129,5 +168,40 @@ export class QuotaGuard implements CanActivate {
     }
 
     throw createQuotaExceededException(decision);
+  }
+}
+
+/**
+ * 统一硬预算预留生命周期拦截器 (QuotaReservationInterceptor)
+ *
+ * 在控制器执行异常（如参数解析/ValidationPipe 400）、提前返回或流中断时，
+ * 自动释放尚未被业务执行层接管或结算的 QuotaReservation，避免预留额度泄漏。
+ */
+@Injectable()
+export class QuotaReservationInterceptor implements NestInterceptor {
+  constructor(
+    @Optional() private readonly quota?: QuotaService,
+  ) {}
+
+  intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
+    if (context.getType() !== 'http' || !this.quota) {
+      return next.handle();
+    }
+    const request = context.switchToHttp().getRequest<Request>();
+    const releaseIfUnclaimed = async (): Promise<void> => {
+      const leaked = takeQuotaReservation(request);
+      if (leaked && !leaked.settled) {
+        await this.quota!.settleReservation(leaked, {}).catch(() => undefined);
+      }
+    };
+
+    return next.handle().pipe(
+      catchError((err: unknown) => from(releaseIfUnclaimed()).pipe(
+        mergeMap(() => throwError(() => err)),
+      )),
+      finalize(() => {
+        void releaseIfUnclaimed();
+      }),
+    );
   }
 }

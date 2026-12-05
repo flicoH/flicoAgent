@@ -17,6 +17,7 @@ import {
 import type { Request } from 'express';
 import type { AccessSubjectType, BusinessIdentity } from '../contracts';
 import { QuotaService } from '../governance/quota.service';
+import { quotaUserSubject } from '../governance/quota.interface';
 import {
   AccessControlService,
   type CreateApiKeyInput,
@@ -40,7 +41,7 @@ export class AccessController {
     if (request?.agentRunAccess?.admin === true) {
       return;
     }
-    if (await this.accessControl.isLocalAdminBypassAllowed()) {
+    if (await this.accessControl.isLocalAdminBypassAllowed(request)) {
       return;
     }
     throw new ForbiddenException('Admin permission is required for access management');
@@ -52,7 +53,7 @@ export class AccessController {
   @Get('me')
   async me(@Req() request?: Request) {
     const access = request?.agentRunAccess;
-    const localAdminBypass = !access?.admin && await this.accessControl.isLocalAdminBypassAllowed();
+    const localAdminBypass = !access?.admin && await this.accessControl.isLocalAdminBypassAllowed(request);
     const canManage = this.accessControl.isManagementEnabled()
       && (access?.admin === true || localAdminBypass);
 
@@ -108,7 +109,7 @@ export class AccessController {
       subjects.add(`scope:${k.scope}`);
     }
     for (const b of bindings) {
-      if (b.subjectType === 'user') subjects.add(`user:${b.subjectId}`);
+      if (b.subjectType === 'user') subjects.add(quotaUserSubject(b.scope, b.subjectId));
       if (b.scope) subjects.add(`scope:${b.scope}`);
     }
 

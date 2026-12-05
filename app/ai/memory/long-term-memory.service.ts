@@ -24,7 +24,7 @@ import {
 
 export type LongTermFactExtractor = (
   messages: LlmMessage[],
-  options: { model?: string },
+  options: { model?: string; signal?: AbortSignal },
 ) => Promise<string>;
 
 export interface ExtractedFactCandidate {
@@ -243,10 +243,16 @@ function serializeStoreProfile<T>(
  * - 运行完成后异步提取新事实、去重合并与 PII 脱敏落盘；
  * - 完整 CRUD 管理与优雅停机等待。
  */
+function isProfileTombstone(record: UserProfileRecord | null | undefined): boolean {
+  return Boolean(record && record.clearedAt !== undefined && record.facts.length === 0);
+}
+
 @Injectable()
 export class LongTermMemoryService implements OnModuleDestroy {
   private readonly resolved: ResolvedLongTermMemoryConfig;
   private readonly pendingTasks = new Set<Promise<void>>();
+  private readonly clearEpochs = new Map<string, number>();
+  private readonly activeExtractions = new Map<string, Set<AbortController>>();
 
   constructor(
     private readonly config: ConfigService,
@@ -278,7 +284,14 @@ export class LongTermMemoryService implements OnModuleDestroy {
 
   async getProfile(scope: string | undefined, userId: string): Promise<UserProfileRecord | null> {
     const key = computeUserProfileKey(scope, userId);
-    return this.store.load(key);
+    const record = await this.store.load(key);
+    if (record?.clearEpoch !== undefined) {
+      const prev = this.clearEpochs.get(key) ?? 0;
+      if (record.clearEpoch > prev) {
+        this.clearEpochs.set(key, record.clearEpoch);
+      }
+    }
+    return isProfileTombstone(record) ? null : record;
   }
 
   async listProfiles(scope?: string, offset = 0, limit = 50): Promise<UserProfileSummary[]> {
@@ -286,18 +299,20 @@ export class LongTermMemoryService implements OnModuleDestroy {
       return [];
     }
     const records = await this.store.list({ scope, offset, limit });
-    return records.map(record => {
-      const categories: Record<string, number> = {};
-      for (const fact of record.facts) {
-        categories[fact.category] = (categories[fact.category] ?? 0) + 1;
-      }
-      return {
-        userId: record.userId,
-        factCount: record.facts.length,
-        categories,
-        updatedAt: record.updatedAt,
-      };
-    });
+    return records
+      .filter(record => !isProfileTombstone(record))
+      .map(record => {
+        const categories: Record<string, number> = {};
+        for (const fact of record.facts) {
+          categories[fact.category] = (categories[fact.category] ?? 0) + 1;
+        }
+        return {
+          userId: record.userId,
+          factCount: record.facts.length,
+          categories,
+          updatedAt: record.updatedAt,
+        };
+      });
   }
 
   async upsertFact(params: {
@@ -333,10 +348,17 @@ export class LongTermMemoryService implements OnModuleDestroy {
       if (nextFacts.length === before) {
         return { result: false };
       }
+      // A single-fact deletion also invalidates extractors that saw the old profile.
+      const nextEpoch = Math.max(existing.clearEpoch ?? 0, this.clearEpochs.get(key) ?? 0) + 1;
+      this.clearEpochs.set(key, nextEpoch);
+      for (const controller of this.activeExtractions.get(key) ?? []) {
+        controller.abort(new Error('Long-term memory fact deleted'));
+      }
       return {
         record: {
           ...existing,
           facts: nextFacts,
+          clearEpoch: nextEpoch,
           updatedAt: Date.now(),
         },
         result: true,
@@ -346,7 +368,39 @@ export class LongTermMemoryService implements OnModuleDestroy {
 
   async clearProfile(scope: string | undefined, userId: string): Promise<void> {
     const key = computeUserProfileKey(scope, userId);
-    await this.mutateProfile(key, () => ({ record: null, result: undefined }));
+    const bumpedLocalEpoch = (this.clearEpochs.get(key) ?? 0) + 1;
+    this.clearEpochs.set(key, bumpedLocalEpoch);
+
+    const inflight = this.activeExtractions.get(key);
+    if (inflight) {
+      const cancelError = new Error('Long-term memory profile cleared');
+      cancelError.name = 'AbortError';
+      for (const controller of inflight) {
+        if (!controller.signal.aborted) {
+          controller.abort(cancelError);
+        }
+      }
+    }
+
+    await this.mutateProfile(key, (existing) => {
+      const now = Date.now();
+      const nextEpoch = Math.max(
+        this.clearEpochs.get(key) ?? bumpedLocalEpoch,
+        (existing?.clearEpoch ?? 0) + 1,
+      );
+      this.clearEpochs.set(key, nextEpoch);
+      const tombstone: UserProfileRecord = {
+        key,
+        ...(scope !== undefined ? { scope } : {}),
+        userId: userId.trim(),
+        facts: [],
+        clearEpoch: nextEpoch,
+        clearedAt: now,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      return { record: tombstone, result: undefined };
+    });
   }
 
   /**
@@ -363,7 +417,7 @@ export class LongTermMemoryService implements OnModuleDestroy {
     }
     const key = computeUserProfileKey(scope, userId);
     const profile = await this.store.load(key);
-    if (!profile || profile.facts.length === 0) {
+    if (!profile || isProfileTombstone(profile) || profile.facts.length === 0) {
       return [];
     }
 
@@ -387,7 +441,7 @@ export class LongTermMemoryService implements OnModuleDestroy {
     // 异步在原子锁内刷新最近命中时间与频次（不阻塞主流程，且不覆盖并发新增/删除的事实）
     const selectedIds = new Set(selected.map(f => f.id));
     const refreshTask = this.mutateProfile(key, (current) => {
-      if (!current || current.facts.length === 0) {
+      if (!current || isProfileTombstone(current) || current.facts.length === 0) {
         return { result: undefined };
       }
       let touched = false;
@@ -440,14 +494,34 @@ export class LongTermMemoryService implements OnModuleDestroy {
     if (!this.resolved.enabled || !params.userId?.trim() || !params.userText.trim()) {
       return;
     }
+    const trimmedUserId = params.userId.trim();
+    const key = computeUserProfileKey(params.scope, trimmedUserId);
+    const scheduledEpoch = this.clearEpochs.get(key) ?? 0;
+    const controller = new AbortController();
+    let bucket = this.activeExtractions.get(key);
+    if (!bucket) {
+      bucket = new Set();
+      this.activeExtractions.set(key, bucket);
+    }
+    bucket.add(controller);
+
     const task = this.extractAndSave({
       ...params,
-      userId: params.userId.trim(),
+      userId: trimmedUserId,
+      scheduledEpoch,
+      signal: controller.signal,
     }).catch(() => undefined);
 
     this.pendingTasks.add(task);
     void task.finally(() => {
       this.pendingTasks.delete(task);
+      const set = this.activeExtractions.get(key);
+      if (set) {
+        set.delete(controller);
+        if (set.size === 0) {
+          this.activeExtractions.delete(key);
+        }
+      }
     });
 
     if (!this.resolved.asyncExtraction) {
@@ -474,32 +548,50 @@ export class LongTermMemoryService implements OnModuleDestroy {
     threadId?: string;
     runId?: string;
     extractor?: LongTermFactExtractor;
+    scheduledEpoch: number;
+    signal: AbortSignal;
   }): Promise<void> {
-    const existing = await this.getProfile(params.scope, params.userId);
+    const key = computeUserProfileKey(params.scope, params.userId);
+    const stored = await this.store.load(key);
+    const capturedEpoch = Math.max(params.scheduledEpoch, stored?.clearEpoch ?? 0);
+    if (params.signal.aborted || (this.clearEpochs.get(key) ?? 0) > capturedEpoch) {
+      return;
+    }
+    const existing = isProfileTombstone(stored) ? null : stored;
     let candidates: ExtractedFactCandidate[] = [];
 
     if ((this.resolved.mode === 'llm' || this.resolved.mode === 'hybrid') && typeof params.extractor === 'function') {
       try {
         const prompt = buildExtractionPrompt(params.userText, params.assistantOutput, existing?.facts ?? []);
-        const raw = await params.extractor(prompt, { model: this.resolved.model });
+        const raw = await params.extractor(prompt, { model: this.resolved.model, signal: params.signal });
         candidates = parseLlmExtractedFacts(raw);
       } catch {
+        // 已因清空画像取消时立即退出，不得降级启发式写入
+        if (params.signal.aborted || (this.clearEpochs.get(key) ?? 0) > capturedEpoch) {
+          return;
+        }
         // LLM 提取异常时若为 hybrid 模式则降级启发式提取
         candidates = [];
       }
+    }
+
+    if (params.signal.aborted || (this.clearEpochs.get(key) ?? 0) > capturedEpoch) {
+      return;
     }
 
     if (candidates.length === 0 && (this.resolved.mode === 'heuristic' || this.resolved.mode === 'hybrid')) {
       candidates = extractFactsHeuristically(params.userText);
     }
 
-    if (!candidates.length) {
+    if (!candidates.length || params.signal.aborted || (this.clearEpochs.get(key) ?? 0) > capturedEpoch) {
       return;
     }
 
     await this.mergeFacts(params.scope, params.userId, candidates, {
       threadId: params.threadId,
       runId: params.runId,
+      expectedClearEpoch: capturedEpoch,
+      signal: params.signal,
     });
   }
 
@@ -528,21 +620,37 @@ export class LongTermMemoryService implements OnModuleDestroy {
     scope: string | undefined,
     userId: string,
     candidates: readonly ExtractedFactCandidate[],
-    source?: { threadId?: string; runId?: string },
+    source?: { threadId?: string; runId?: string; expectedClearEpoch?: number; signal?: AbortSignal },
   ): Promise<UserMemoryFact[]> {
     const key = computeUserProfileKey(scope, userId);
     const guardrailCfg = resolveGuardrailConfig(this.config);
 
     return this.mutateProfile(key, (existing) => {
+      if (source?.signal?.aborted) {
+        return { result: [] };
+      }
+      const currentEpoch = Math.max(this.clearEpochs.get(key) ?? 0, existing?.clearEpoch ?? 0);
+      if (source?.expectedClearEpoch !== undefined && currentEpoch > source.expectedClearEpoch) {
+        return { result: [] };
+      }
+
       const now = Date.now();
-      const profile: UserProfileRecord = existing ?? {
-        key,
-        ...(scope !== undefined ? { scope } : {}),
-        userId: userId.trim(),
-        facts: [],
-        createdAt: now,
-        updatedAt: now,
-      };
+      const baseRecord = isProfileTombstone(existing) ? null : existing;
+      const profile: UserProfileRecord = baseRecord
+        ? { ...baseRecord, facts: [...baseRecord.facts] }
+        : {
+          key,
+          ...(scope !== undefined ? { scope } : {}),
+          userId: userId.trim(),
+          facts: [],
+          ...(currentEpoch > 0 ? { clearEpoch: currentEpoch } : {}),
+          createdAt: now,
+          updatedAt: now,
+        };
+      delete profile.clearedAt;
+      if (currentEpoch > 0) {
+        profile.clearEpoch = currentEpoch;
+      }
 
       const savedFacts: UserMemoryFact[] = [];
 

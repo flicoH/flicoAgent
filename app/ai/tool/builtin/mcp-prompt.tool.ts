@@ -19,6 +19,8 @@ const mcpPromptTool: BuiltinToolFactory = ({ moduleRef }) => {
     name: 'mcp-prompt',
     description: '列出或获取已连接 MCP Server 暴露的提示词模板（prompts/list 与 prompts/get）。',
     source: 'builtin',
+    sideEffect: false,
+    retryable: true,
     inputSchema: {
       type: 'object',
       properties: {

@@ -6,7 +6,10 @@
     "dist",
     "index.js",
     "index.d.ts",
+    "core.d.ts",
     "nest.d.ts",
+    "studio.js",
+    "studio.d.ts",
     "app",
     "config",
     "model",
@@ -26,7 +29,10 @@
     "lint:js": "eslint --quiet --ext .js,.vue .",
     "lint:ts": "node scripts/lint-ts.js",
     "lint": "npm run lint:js && npm run lint:ts",
-    "test": "__ENV='local' mocha --recursive ./test/**/*.test.js"
+    "test:unit": "__ENV='local' mocha --recursive ./test/**/*.test.js",
+    "test": "npm run build && npm run test:unit",
+    "verify:package": "node scripts/verify-package.js",
+    "ci": "npm run build && npm run lint && npm run test:unit && npm run verify:package"
   },
   "repository": {
     "type": "git",
@@ -98,9 +104,17 @@
   },
   "exports": {
     ".": "./index.js",
+    "./core": {
+      "types": "./core.d.ts",
+      "default": "./dist/core-public.js"
+    },
     "./nest": {
       "types": "./nest.d.ts",
       "default": "./dist/nest-public.js"
+    },
+    "./studio": {
+      "types": "./studio.d.ts",
+      "default": "./studio.js"
     },
     "./eval": {
       "types": "./dist/ai/eval/run-suite.d.ts",

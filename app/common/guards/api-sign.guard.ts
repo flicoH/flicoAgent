@@ -25,12 +25,13 @@ const publicAgentConfigRoute = /^\/api\/ai\/agent\/config\/?$/i;
 const ragRoute = /^\/api\/ai\/rag\/(?:documents(?:\/tags)?|rebuild(?:\/(?:async|jobs(?:\/[^/]+)?))?|preview|chunk|chunks(?:\/tags)?|tags(?:\/auto)?|tagging\/rules|wiki\/(?:pages|page))\/?$/i;
 const accessRoute = /^\/api\/ai\/access(?:\/.*)?$/i;
 const mcpServerRoute = /^\/api\/ai\/mcp\/?$/i;
-const mcpManageRoute = /^\/api\/ai\/mcp\/(?:servers(?:\/[^/]+\/(?:ping|reconnect))?|resources(?:\/read)?|prompts(?:\/get)?)\/?$/i;
+const mcpManageRoute = /^\/api\/ai\/mcp\/(?:servers(?:\/[^/]+\/(?:ping|reconnect|refresh))?|resources(?:\/read)?|prompts(?:\/get)?)\/?$/i;
 const triggerWebhookInvokeRoute = /^\/api\/ai\/triggers\/webhooks\/[^/]+\/?$/i;
 const triggerManageRoute = /^\/api\/ai\/triggers(?:\/(?:executions|cron(?:\/[^/]+(?:\/fire)?)?|webhooks(?:\/[^/]+)?))?\/?$/i;
 const signingWindowMs = 5 * 60 * 1000;
 const REQUEST_VERIFIED = Symbol('ApiSignGuardVerified');
 
+/** 优先解析 Authorization Bearer，再兼容 x-mcp-token 请求头。 */
 function extractMcpBearerToken(request: Request): string | undefined {
   const auth = request.headers.authorization;
   if (typeof auth === 'string') {
@@ -46,6 +47,7 @@ function extractMcpBearerToken(request: Request): string | undefined {
   return undefined;
 }
 
+/** 对令牌摘要做恒定时间比较，并构造对应的调用方权限上下文。 */
 function matchMcpToken(
   token: string,
   tokens: Record<string, AgentRunAccess>,
@@ -64,6 +66,7 @@ function matchMcpToken(
   return null;
 }
 
+/** 按接口类型选择 Agent HMAC、业务会话或 MCP 令牌鉴权，并向请求注入有效权限。 */
 @Injectable()
 export class ApiSignGuard implements CanActivate {
   private nonceStorePromise?: Promise<NonceStore>;
@@ -74,6 +77,7 @@ export class ApiSignGuard implements CanActivate {
     @Optional() private readonly accessControl?: AccessControlService,
   ) {}
 
+  /** 优先匹配专用鉴权路径；同一请求已校验时直接复用结果。 */
   canActivate(context: ExecutionContext): boolean | Promise<boolean> {
     const request = context.switchToHttp().getRequest<RawBodyRequest<Request> & { [REQUEST_VERIFIED]?: boolean }>();
     if (request[REQUEST_VERIFIED]) {
@@ -213,6 +217,7 @@ export class ApiSignGuard implements CanActivate {
     return this.verifyStandardApi(request);
   }
 
+  /** 处理普通 API 的白名单与旧版签名校验，不授予 Agent 管理权限。 */
   private verifyStandardApi(request: RawBodyRequest<Request> & { [REQUEST_VERIFIED]?: boolean }): boolean {
     if (!request.path.startsWith('/api/')) {
       return true;
@@ -228,6 +233,7 @@ export class ApiSignGuard implements CanActivate {
     return true;
   }
 
+  /** 延迟初始化并复用 nonce 存储，供 HMAC 请求防重放校验使用。 */
   private getNonceStore(): Promise<NonceStore> {
     if (!this.nonceStorePromise) {
       this.nonceStorePromise = resolveNonceStore(this.config, this.database?.knex);
@@ -235,6 +241,7 @@ export class ApiSignGuard implements CanActivate {
     return this.nonceStorePromise;
   }
 
+  /** 校验兼容接口的旧版签名和时间窗口；该签名本身不代表业务身份。 */
   private verifyLegacySignature(request: Request): void {
     const { s_sign: sign, s_t: st } = request.headers;
     const signKey = 'klx05hb3n1c9ujp8uhxbs2ikkiowp212';
@@ -253,6 +260,7 @@ export class ApiSignGuard implements CanActivate {
     }
   }
 
+  /** 解析业务会话权限，并叠加动态租户状态及用户、角色、部门绑定。 */
   private async authorizeSession(request: Request, config: AgentAccessOptions): Promise<boolean> {
     // 1. 优先支持既有 authorize 回调，并在携带 userId/roles/department 或动态租户策略时自动叠加动态绑定
     if (config.authorize) {
@@ -341,6 +349,7 @@ export class ApiSignGuard implements CanActivate {
     throw new UnauthorizedException('Agent session is unauthorized');
   }
 
+  /** 解析启用的密钥，验证请求 HMAC 与时间窗口，并原子消费 nonce 防止重放。 */
   private async verifyAgentSignature(request: RawBodyRequest<Request>, keys?: AgentAccessOptions['keys']): Promise<void> {
     const { 'x-agent-key-id': keyId, 'x-agent-nonce': nonce, s_t: timestamp, s_sign: signature } = request.headers;
     const now = Date.now();

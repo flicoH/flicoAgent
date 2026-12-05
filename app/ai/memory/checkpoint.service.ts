@@ -1,11 +1,14 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { ConflictException, Inject, Injectable } from '@nestjs/common';
+import { OptimisticLockError } from '../store/internal/db-lock';
 import {
   MEMORY_STORE,
   MemoryListQuery,
   MemoryStore,
+  SaveWithVersionOptions,
   ThreadCheckpoint,
 } from '../store/store.interface';
 
+/** 清洗持久化边界中的消息和元数据，同时保留合法版本号以支持条件写入。 */
 function sanitizeCheckpoint(checkpoint: ThreadCheckpoint): ThreadCheckpoint {
   const cleanMessages = Array.isArray(checkpoint.messages)
     ? checkpoint.messages
@@ -50,6 +53,8 @@ function sanitizeCheckpoint(checkpoint: ThreadCheckpoint): ThreadCheckpoint {
       ? { agent: checkpoint.agent.trim() } : {}),
     ...(cleanAgents.length > 0 ? { agents: cleanAgents } : {}),
     messages: cleanMessages,
+    ...(Number.isSafeInteger(checkpoint.version) && checkpoint.version! >= 0
+      ? { version: checkpoint.version } : {}),
     ...(typeof checkpoint.summary === 'string' && checkpoint.summary.trim()
       ? { summary: checkpoint.summary.trim() } : {}),
     ...(cleanPinnedConstraints.length > 0
@@ -81,6 +86,7 @@ export class CheckpointService {
     private readonly store: MemoryStore,
   ) {}
 
+  /** 优先使用后端跨实例串行能力，否则按线程在本机排队。 */
   async runTurn<T>(threadId: string, task: () => Promise<T>): Promise<T> {
     const key = threadId.trim();
     if (!key) {
@@ -101,6 +107,7 @@ export class CheckpointService {
     return next;
   }
 
+  /** 读取并清洗检查点；无有效线程标识或无记录时返回 null。 */
   async load(threadId: string): Promise<ThreadCheckpoint | null> {
     if (!threadId || typeof threadId !== 'string') {
       return null;
@@ -112,13 +119,25 @@ export class CheckpointService {
     return sanitizeCheckpoint(checkpoint);
   }
 
-  async save(checkpoint: ThreadCheckpoint): Promise<void> {
+  /** 对支持乐观并发的后端传递预期版本；旧版本冲突转换为 HTTP 409。 */
+  async save(checkpoint: ThreadCheckpoint, options?: SaveWithVersionOptions): Promise<void> {
     if (!checkpoint || !checkpoint.threadId) {
       throw new Error('Checkpoint must contain a valid threadId');
     }
-    await this.store.save(sanitizeCheckpoint(checkpoint));
+    const expectedVersion = options?.expectedVersion
+      ?? (this.store.supportsOptimisticConcurrency ? (checkpoint.version ?? 0) : undefined);
+    try {
+      await this.store.save(sanitizeCheckpoint(checkpoint),
+        expectedVersion === undefined ? undefined : { expectedVersion });
+    } catch (error) {
+      if (error instanceof OptimisticLockError) {
+        throw new ConflictException({ code: 'THREAD_VERSION_CONFLICT', message: 'Thread changed concurrently; retry the request' });
+      }
+      throw error;
+    }
   }
 
+  /** 按查询条件列出并清洗检查点；不支持列表的后端会明确报错。 */
   async list(query: MemoryListQuery): Promise<ThreadCheckpoint[]> {
     if (typeof this.store.list !== 'function') {
       throw new Error('Configured MemoryStore does not support listing threads');
@@ -127,6 +146,7 @@ export class CheckpointService {
     return rows.map(sanitizeCheckpoint);
   }
 
+  /** 在后端提供删除能力时移除指定线程的检查点。 */
   async delete(threadId: string): Promise<void> {
     if (this.store.delete && threadId) {
       await this.store.delete(threadId.trim());

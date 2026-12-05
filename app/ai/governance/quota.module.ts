@@ -2,7 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigService } from '../../config/config.service';
 import { AccessModule } from '../access/access.module';
 import { QUOTA_STORE } from './quota.interface';
-import { QuotaGuard } from './quota.guard';
+import { QuotaGuard, QuotaReservationInterceptor } from './quota.guard';
 import { QuotaService } from './quota.service';
 import { resolveQuotaStore } from './quota-store';
 
@@ -19,7 +19,8 @@ import { resolveQuotaStore } from './quota-store';
     },
     QuotaService,
     QuotaGuard,
+    QuotaReservationInterceptor,
   ],
-  exports: [QUOTA_STORE, QuotaService, QuotaGuard],
+  exports: [QUOTA_STORE, QuotaService, QuotaGuard, QuotaReservationInterceptor],
 })
 export class QuotaModule {}

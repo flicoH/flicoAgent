@@ -26,6 +26,7 @@ export class McpRegistryService {
     toolRegistry: ToolRegistryService,
     loadedTools?: ToolDefinition[],
   ): void {
+    this.loader.bindToolRegistry(toolRegistry);
     const serverMap = this.loader.getServerToolMap();
 
     // 若通过参数直接传入 tools 且无 serverMap 分组元数据时的兼容支持

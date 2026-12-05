@@ -16,6 +16,32 @@ import {
   ResolvedMcpReconnectConfig,
 } from './mcp.types';
 
+export interface McpCallToolOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  allowRetry?: boolean;
+}
+
+export class McpToolExecutionError extends Error {
+  readonly code = 'MCP_TOOL_ERROR';
+
+  constructor(
+    public readonly server: string,
+    public readonly remoteTool: string,
+    message: string,
+    public readonly rawResult?: unknown,
+  ) {
+    super(message);
+    this.name = 'McpToolExecutionError';
+  }
+}
+
+function createMcpAbortError(message = 'MCP tool call aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
 /**
  * 待响应的 JSON-RPC 请求回调载体
  */
@@ -23,6 +49,7 @@ interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
+  cleanupAbort?: () => void;
 }
 
 const MAX_CURSOR_PAGES = 20;
@@ -251,13 +278,14 @@ export class McpClient {
    *
    * @param name 工具名称
    * @param args 工具入参
+   * @param options 调用控制项（取消信号、覆盖超时、是否允许 404/重连重放）
    * @returns 工具调用结果
    */
-  async callTool(name: string, args?: unknown): Promise<unknown> {
+  async callTool(name: string, args?: unknown, options?: McpCallToolOptions): Promise<unknown> {
     return this.sendRequest('tools/call', {
       name,
       arguments: args ?? {},
-    });
+    }, options);
   }
 
   /**
@@ -611,29 +639,43 @@ export class McpClient {
   /**
    * 发送带 id 的 JSON-RPC 请求（在请求前自动确保连接已就绪或已恢复）
    */
-  private async sendRequest(method: string, params?: unknown): Promise<unknown> {
+  private async sendRequest(method: string, params?: unknown, options?: McpCallToolOptions): Promise<unknown> {
     if (this.isClosed) {
       throw new Error(`MCP server "${this.name}" client is closed`);
     }
+    if (options?.signal?.aborted) {
+      throw createMcpAbortError(`MCP request "${method}" to server "${this.name}" was aborted`);
+    }
     await this.ensureConnected();
-    return this.sendRawRequest(method, params);
+    if (options?.signal?.aborted) {
+      throw createMcpAbortError(`MCP request "${method}" to server "${this.name}" was aborted`);
+    }
+    return this.sendRawRequest(method, params, false, options);
   }
 
   /**
    * 底层 JSON-RPC 请求发送（不触发 ensureConnected，供握手流程内部使用）
    */
-  private async sendRawRequest(method: string, params?: unknown, isRetry = false): Promise<unknown> {
+  private async sendRawRequest(
+    method: string,
+    params?: unknown,
+    isRetry = false,
+    options?: McpCallToolOptions,
+  ): Promise<unknown> {
     if (this.isClosed) {
       throw new Error(`MCP server "${this.name}" client is closed`);
+    }
+    if (options?.signal?.aborted) {
+      throw createMcpAbortError(`MCP request "${method}" to server "${this.name}" was aborted`);
     }
 
     const id = this.nextId++;
 
     if (this.config.command) {
-      return this.sendStdioRequest(id, method, params);
+      return this.sendStdioRequest(id, method, params, options);
     }
     if (this.config.url) {
-      return this.sendHttpRequest(id, method, params, isRetry);
+      return this.sendHttpRequest(id, method, params, isRetry, options);
     }
 
     throw new Error(`MCP server "${this.name}" has no valid transport`);
@@ -778,6 +820,7 @@ export class McpClient {
         if (pending) {
           this.pendingRequests.delete(msg.id);
           clearTimeout(pending.timer);
+          pending.cleanupAbort?.();
           if (msg.error) {
             const errText = msg.error.message || JSON.stringify(msg.error);
             pending.reject(new Error(`MCP server "${this.name}" error: ${errText}`));
@@ -827,19 +870,73 @@ export class McpClient {
     }
   }
 
-  private sendStdioRequest(id: number | string, method: string, params?: unknown): Promise<unknown> {
+  private sendStdioRequest(
+    id: number | string,
+    method: string,
+    params?: unknown,
+    options?: McpCallToolOptions,
+  ): Promise<unknown> {
     if (!this.child || !this.child.stdin || this.child.stdin.destroyed) {
       throw new Error(`MCP server "${this.name}" process is not running or stdin is closed`);
     }
+    if (options?.signal?.aborted) {
+      return Promise.reject(createMcpAbortError(`MCP request "${method}" to server "${this.name}" was aborted`));
+    }
+
+    const effectiveTimeoutMs = typeof options?.timeoutMs === 'number' && options.timeoutMs > 0
+      ? options.timeoutMs
+      : this.timeoutMs;
 
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      const cleanupAbort = () => {
+        if (options?.signal && onAbort) {
+          options.signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         this.pendingRequests.delete(id);
-        reject(new Error(`MCP request "${method}" to server "${this.name}" timed out after ${this.timeoutMs}ms`));
-      }, this.timeoutMs);
+        cleanupAbort();
+        void this.sendStdioNotification('notifications/cancelled', {
+          requestId: id,
+          reason: options?.signal?.reason instanceof Error ? options.signal.reason.message : 'Caller aborted',
+        }).catch(() => undefined);
+        reject(createMcpAbortError(`MCP request "${method}" to server "${this.name}" was aborted`));
+      };
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.pendingRequests.delete(id);
+        cleanupAbort();
+        reject(new Error(`MCP request "${method}" to server "${this.name}" timed out after ${effectiveTimeoutMs}ms`));
+      }, effectiveTimeoutMs);
+
+      if (options?.signal) {
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
 
       // 先登记回调再写入 stdin，避免响应先到而找不到等待者。
-      this.pendingRequests.set(id, { resolve, reject, timer });
+      this.pendingRequests.set(id, {
+        resolve: (value) => {
+          if (settled) return;
+          settled = true;
+          cleanupAbort();
+          resolve(value);
+        },
+        reject: (err) => {
+          if (settled) return;
+          settled = true;
+          cleanupAbort();
+          reject(err);
+        },
+        timer,
+        cleanupAbort,
+      });
 
       // 换行分隔 JSON-RPC，write 末尾带 '\n'，严禁 Content-Length 帧
       const payload = JSON.stringify({
@@ -850,9 +947,11 @@ export class McpClient {
       }) + '\n';
 
       this.child!.stdin!.write(payload, (writeErr) => {
-        if (writeErr) {
+        if (writeErr && !settled) {
+          settled = true;
           clearTimeout(timer);
           this.pendingRequests.delete(id);
+          cleanupAbort();
           reject(new Error(`Failed to write to MCP server "${this.name}" stdin: ${writeErr.message}`));
         }
       });
@@ -963,7 +1062,12 @@ export class McpClient {
     method: string,
     params?: unknown,
     isRetry = false,
+    options?: McpCallToolOptions,
   ): Promise<unknown> {
+    if (options?.signal?.aborted) {
+      throw createMcpAbortError(`MCP request "${method}" to server "${this.name}" was aborted`);
+    }
+
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'Accept': 'application/json, text/event-stream',
@@ -981,10 +1085,21 @@ export class McpClient {
       params: params ?? {},
     });
 
+    const effectiveTimeoutMs = typeof options?.timeoutMs === 'number' && options.timeoutMs > 0
+      ? options.timeoutMs
+      : this.timeoutMs;
     const controller = new AbortController();
+    let callerAborted = false;
+    const onCallerAbort = () => {
+      callerAborted = true;
+      controller.abort(options?.signal?.reason ?? createMcpAbortError(`MCP request "${method}" to server "${this.name}" was aborted`));
+    };
+    if (options?.signal) {
+      options.signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
     const timer = setTimeout(() => {
-      controller.abort(new Error(`MCP request "${method}" to server "${this.name}" timed out after ${this.timeoutMs}ms`));
-    }, this.timeoutMs);
+      controller.abort(new Error(`MCP request "${method}" to server "${this.name}" timed out after ${effectiveTimeoutMs}ms`));
+    }, effectiveTimeoutMs);
 
     try {
       const res = await fetch(this.config.url!, {
@@ -994,7 +1109,7 @@ export class McpClient {
         signal: controller.signal,
       });
 
-      // Streamable HTTP 规范：已有 session 遇到 404 代表会话已失效，可自动重建会话并重试一次
+      // Streamable HTTP 规范：已有 session 遇到 404 代表会话已失效，仅允许安全重试时重建会话并重放一次
       if (
         res.status === 404
         && this.sessionId
@@ -1005,12 +1120,15 @@ export class McpClient {
       ) {
         clearTimeout(timer);
         this.sessionId = undefined;
+        if (options?.allowRetry === false) {
+          throw new Error(`MCP server "${this.name}" session expired (HTTP 404) for non-retryable request "${method}"`);
+        }
         await this.establishConnection();
         this.totalReconnects += 1;
         this.lastConnectedAt = new Date().toISOString();
         this.status = 'connected';
         this.isConnected = true;
-        return this.sendRawRequest(method, params, true);
+        return this.sendRawRequest(method, params, true, options);
       }
 
       // initialize 响应若有 mcp-session-id，后续请求回传该头
@@ -1037,8 +1155,11 @@ export class McpClient {
 
       return responseMsg.result;
     } catch (err: any) {
+      if (callerAborted || options?.signal?.aborted) {
+        throw createMcpAbortError(`MCP request "${method}" to server "${this.name}" was aborted`);
+      }
       if (err.name === 'AbortError' || controller.signal.aborted) {
-        throw new Error(`MCP request "${method}" to server "${this.name}" timed out after ${this.timeoutMs}ms`);
+        throw new Error(`MCP request "${method}" to server "${this.name}" timed out after ${effectiveTimeoutMs}ms`);
       }
       if (typeof err?.message === 'string' && err.message.startsWith(`MCP request "${method}" to server "${this.name}"`)) {
         throw err;
@@ -1046,6 +1167,9 @@ export class McpClient {
       throw new Error(`MCP request "${method}" to server "${this.name}" failed: ${err.message}`);
     } finally {
       clearTimeout(timer);
+      if (options?.signal) {
+        options.signal.removeEventListener('abort', onCallerAbort);
+      }
     }
   }
 

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import type { EmbeddingProvider } from '../contracts';
 import { ConfigService } from '../../config/config.service';
-import { VECTOR_STORE } from '../store/store.interface';
+import { VECTOR_STORE, wikiOwner } from '../store/store.interface';
 import type {
   IndexedChunk,
   IndexedDocument,
@@ -25,6 +25,7 @@ import {
   normalizeRagFilters,
 } from './internal/metadata-filter';
 import { applyRerank } from './internal/reranker';
+import { RagWriteCoordinator } from './internal/write-coordinator';
 import {
   extractTagsFromMeta,
   extractTagSourcesFromMeta,
@@ -363,23 +364,32 @@ function applyManualTagMutation(
 
 @Injectable()
 export class RetrieverService {
-  private mutations = Promise.resolve();
+  private readonly writeCoordinator: RagWriteCoordinator;
   private readonly rebuildJobs = new Map<string, InternalRebuildJob>();
+  private warnedUnsafeReplaceFallback = false;
 
   constructor(
     @Inject(VECTOR_STORE) private readonly vectorStore: VectorStore,
     private readonly configService: ConfigService,
     @Inject(RAG_SOURCE) private readonly source: RagSource = directoryRagSource(resolveRagFixturesPath(configService)),
-  ) {}
+  ) {
+    const ragOptions = resolveRagOptions(configService);
+    this.writeCoordinator = new RagWriteCoordinator({
+      maxConcurrentWrites: ragOptions.maxConcurrentWrites,
+      maxConcurrentWritesPerScope: ragOptions.maxConcurrentWritesPerScope,
+    });
+  }
 
   ingestFromDirectory(dir: string): Promise<RagRebuildResult> {
     const options = resolveRagOptions(this.configService);
-    return this.mutate(() => this.indexSource(directoryRagSource(dir, options.parsers), false));
+    const root = this.sourceKey(dir);
+    return this.writeCoordinator.runRootRebuild(root, () => this.indexSource(directoryRagSource(dir, options.parsers), false));
   }
 
   rebuild(dir?: string, access?: RagRebuildAccessOptions): Promise<RagRebuildResult> {
     const options = resolveRagOptions(this.configService);
-    return this.mutate(async () => {
+    const root = this.sourceKey(dir);
+    return this.writeCoordinator.runRootRebuild(root, async () => {
       const docMetadata = new Map<string, Record<string, unknown>>();
       const docChunkCounts = new Map<string, number>();
       const rawResult = await this.indexSource(
@@ -428,7 +438,8 @@ export class RetrieverService {
       Object.assign(job, patch, { updatedAt: new Date().toISOString() });
     };
 
-    void this.mutate(async () => {
+    const root = this.sourceKey(dir);
+    void this.writeCoordinator.runRootRebuild(root, async () => {
       const options = resolveRagOptions(this.configService);
       const targetSource = dir === undefined ? this.source : directoryRagSource(dir, options.parsers);
       update({ status: 'running', phase: 'scanning', startedAt: new Date().toISOString(), progress: 5 });
@@ -592,11 +603,12 @@ export class RetrieverService {
     options?: RetrieveOptions,
     dir?: string,
   ): Promise<RagDocumentUpsertResult> {
-    return this.mutate(async () => {
-      const ragOptions = resolveRagOptions(this.configService);
-      const root = this.sourceKey(dir);
-      const docId = input.docId.trim();
-      if (!docId) throw new Error('docId is required');
+    const ragOptions = resolveRagOptions(this.configService);
+    const root = this.sourceKey(dir);
+    const docId = input.docId.trim();
+    if (!docId) return Promise.reject(new Error('docId is required'));
+
+    return this.writeCoordinator.runDocumentWrite(root, options?.scope, docId, async () => {
 
       const rawBuffer = input.buffer
         ?? (input.contentBase64 !== undefined
@@ -761,14 +773,42 @@ export class RetrieverService {
         }
 
         try {
-          if (this.vectorStore.replaceDocument) {
-            await this.vectorStore.replaceDocument(root, docId, documentRecords);
-          } else {
+          await this.writeCoordinator.withDocumentCommitBarrier(root, async () => {
+            if (typeof this.vectorStore.publishDocumentVersion === 'function') {
+              await this.vectorStore.publishDocumentVersion(root, docId, version, documentRecords);
+              return;
+            }
+            if (typeof this.vectorStore.replaceDocument === 'function') {
+              await this.vectorStore.replaceDocument(root, docId, documentRecords);
+              return;
+            }
+            if (ragOptions.requireAtomicReplace) {
+              throw new Error('VectorStore driver must implement replaceDocument() or publishDocumentVersion() when ai.rag.requireAtomicReplace is enabled');
+            }
+            // 未实现原子 replaceDocument 的自定义驱动：优先“先写新分片、再删旧分片”两阶段替代方案
+            if (typeof this.vectorStore.listChunks === 'function' && typeof this.vectorStore.deleteChunks === 'function') {
+              const previousChunks = await this.vectorStore.listChunks(root, { docId, kind: 'rag' });
+              const previousWiki = await this.vectorStore.listChunks(root, { kind: 'wiki' });
+              const nextIds = new Set(documentRecords.map(r => r.id));
+              const staleIds = [
+                ...previousChunks.filter(c => !nextIds.has(c.id)).map(c => c.id),
+                ...previousWiki.filter(c => wikiOwner(c) === docId && !nextIds.has(c.id)).map(c => c.id),
+              ];
+              await this.vectorStore.upsert(documentRecords);
+              if (staleIds.length > 0) {
+                await this.vectorStore.deleteChunks(root, staleIds);
+              }
+              return;
+            }
+            if (!this.warnedUnsafeReplaceFallback) {
+              this.warnedUnsafeReplaceFallback = true;
+              console.warn('[RetrieverService] Custom VectorStore does not implement replaceDocument() or deleteChunks(); falling back to removeDocument + upsert');
+            }
             if (this.vectorStore.removeDocument) {
               await this.vectorStore.removeDocument(root, docId);
             }
             await this.vectorStore.upsert(documentRecords);
-          }
+          });
         } catch (indexError) {
           if (didPersistSource && this.source.saveDocument) {
             if (previousSourceSnapshot) {
@@ -1027,11 +1067,11 @@ export class RetrieverService {
     tags: string[],
     options?: RetrieveOptions,
   ): Promise<{ docId: string; updatedChunks: number; tags: string[]; tagSources: Record<string, TagSource> }> {
-    return this.mutate(async () => {
+    const root = this.sourceKey(dir);
+    return this.writeCoordinator.runDocumentWrite(root, options?.scope, docId, async () => {
       if (!this.vectorStore.listChunks || !this.vectorStore.updateChunksMeta) {
         throw new Error('VectorStore does not support online chunk metadata updates');
       }
-      const root = this.sourceKey(dir);
       const ragOptions = resolveRagOptions(this.configService);
       const resolved = this.resolveEffectiveFilters(options);
       if (resolved === ACL_DENY_ALL) {
@@ -1095,7 +1135,9 @@ export class RetrieverService {
           updates.push({ id: chunk.id, meta });
         }
 
-        const updatedChunks = await this.vectorStore.updateChunksMeta!(root, updates);
+        const updatedChunks = await this.writeCoordinator.withDocumentCommitBarrier(root, () =>
+          this.vectorStore.updateChunksMeta!(root, updates),
+        );
         if (updatedChunks > 0 && dir === undefined && this.source.readDocumentMetadata && this.source.saveDocumentMetadata) {
           const existingSourceMeta = await this.source.readDocumentMetadata(docId);
           if (existingSourceMeta) {
@@ -1129,7 +1171,7 @@ export class RetrieverService {
     updatedChunks: number;
     chunks: Array<{ id: string; docId: string; tags: string[]; tagSources: Record<string, TagSource> }>;
   }> {
-    return this.mutate(async () => {
+    return this.writeCoordinator.runScopedWrite(options?.scope, async () => {
       if (!this.vectorStore.loadChunk || !this.vectorStore.updateChunksMeta) {
         throw new Error('VectorStore does not support online chunk metadata updates');
       }
@@ -1176,7 +1218,7 @@ export class RetrieverService {
       }
 
       const updatedChunks = updates.length > 0
-        ? await this.vectorStore.updateChunksMeta(root, updates)
+        ? await this.writeCoordinator.withDocumentCommitBarrier(root, () => this.vectorStore.updateChunksMeta!(root, updates))
         : 0;
 
       return { updatedChunks, chunks: results };
@@ -1375,7 +1417,9 @@ export class RetrieverService {
 
       const updatedChunks = dryRun
         ? 0
-        : (updates.length > 0 ? await this.vectorStore.updateChunksMeta(root, updates) : 0);
+        : (updates.length > 0
+          ? await this.writeCoordinator.withDocumentCommitBarrier(root, () => this.vectorStore.updateChunksMeta!(root, updates))
+          : 0);
 
       return {
         dryRun,
@@ -1385,13 +1429,13 @@ export class RetrieverService {
       };
     };
 
-    return request.dryRun ? execute() : this.mutate(execute);
+    return request.dryRun ? execute() : this.writeCoordinator.runScopedWrite(options?.scope, execute);
   }
 
   deleteDocument(dir: string | undefined, docId: string, options?: RetrieveOptions): Promise<number> {
-    return this.mutate(async () => {
+    const root = this.sourceKey(dir);
+    return this.writeCoordinator.runDocumentWrite(root, options?.scope, docId, async () => {
       if (!this.vectorStore.removeDocument) throw new Error('VectorStore does not support removing documents');
-      const root = this.sourceKey(dir);
       const ragOptions = resolveRagOptions(this.configService);
       const effectiveFilters = this.resolveEffectiveFilters(options);
       if (effectiveFilters === ACL_DENY_ALL) {
@@ -1411,7 +1455,9 @@ export class RetrieverService {
             }
           }
         }
-        return this.vectorStore.removeDocument!(root, docId);
+        return this.writeCoordinator.withDocumentCommitBarrier(root, () =>
+          this.vectorStore.removeDocument!(root, docId),
+        );
       });
     });
   }
@@ -1595,12 +1641,6 @@ export class RetrieverService {
       filters.push(...normalizeRagFilters(options.filter));
     }
     return filters;
-  }
-
-  private mutate<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.mutations.then(operation);
-    this.mutations = result.then(() => undefined, () => undefined);
-    return result;
   }
 
   private sourceKey(dir?: string): string {
@@ -1816,11 +1856,20 @@ export class RetrieverService {
       result.wiki = { pages: built.pages, sections: wikiRecords.length, generatedSections: built.generated };
     }
     onProgress?.({ phase: 'syncing', progress: 92 });
-    if (this.vectorStore.syncDirectory) {
-      await this.vectorStore.syncDirectory(root, records.concat(wikiRecords), retain);
+    if (typeof this.vectorStore.switchIndexVersion === 'function') {
+      const version = randomUUID();
+      await this.writeCoordinator.withRootSwitchBarrier(root, () =>
+        this.vectorStore.switchIndexVersion!(root, version, records.concat(wikiRecords), retain),
+      );
+    } else if (this.vectorStore.syncDirectory) {
+      await this.writeCoordinator.withRootSwitchBarrier(root, () =>
+        this.vectorStore.syncDirectory!(root, records.concat(wikiRecords), retain),
+      );
     } else if (records.length) {
       // 旧扩展仅支持按旧 ID 更新，保留其直接灌库行为。
-      await this.vectorStore.upsert(records.map((record, index) => ({ ...record, id: `${record.docId}#${index}` })));
+      await this.writeCoordinator.withRootSwitchBarrier(root, () =>
+        this.vectorStore.upsert(records.map((record, index) => ({ ...record, id: `${record.docId}#${index}` }))),
+      );
     }
     result.ingested = documents.length;
     result.chunks = records.length;

@@ -54,6 +54,7 @@ function invokeApp(app, { method = 'GET', path, headers = {}, body }) {
         cb();
       },
     });
+    socket.remoteAddress = '127.0.0.1';
     const req = new IncomingMessage(socket);
     const reqHeaders = {
       ...(rawBody ? {
@@ -91,43 +92,11 @@ function invokeApp(app, { method = 'GET', path, headers = {}, body }) {
   });
 }
 
-function createFakeRedis() {
-  const map = new Map();
-  return {
-    async get(key) {
-      return map.has(key) ? map.get(key) : null;
-    },
-    async set(key, value) {
-      map.set(key, String(value));
-      return 'OK';
-    },
-    async del(key) {
-      return map.delete(key) ? 1 : 0;
-    },
-    async incr(key) {
-      const next = (Number(map.get(key) || 0) || 0) + 1;
-      map.set(key, String(next));
-      return next;
-    },
-    async incrby(key, amount) {
-      const next = (Number(map.get(key) || 0) || 0) + Number(amount);
-      map.set(key, String(next));
-      return next;
-    },
-    async incrbyfloat(key, amount) {
-      const next = (Number(map.get(key) || 0) || 0) + Number(amount);
-      map.set(key, String(next));
-      return String(next);
-    },
-    async expire() {
-      return 1;
-    },
-  };
-}
+function createFakeRedis() { return require('../helpers/atomic-redis').createAtomicRedis(); }
 
 function createFakeKnex() {
   const rows = new Map();
-  return (table) => {
+  const db = (table) => {
     assert.equal(table, 'flico_ai_access_policies');
     let whereNs = null;
     return {
@@ -135,6 +104,7 @@ function createFakeKnex() {
         if (col === 'namespace_key') whereNs = val;
         return this;
       },
+      forUpdate() { return this; },
       async first() {
         return rows.get(whereNs) || undefined;
       },
@@ -149,6 +119,12 @@ function createFakeKnex() {
       },
     };
   };
+  db.raw = async (sql, [ns, updated, payload]) => {
+    if (!rows.has(ns) || sql.includes('payload = VALUES(payload)')) rows.set(ns, { namespace_key: ns, updated_at: updated, payload });
+    return [];
+  };
+  db.transaction = async fn => fn(db);
+  return db;
 }
 
 describe('E10 双模式多用户与多租户配置管理台（Mode A + Mode B）', () => {
@@ -530,7 +506,7 @@ describe('E10 双模式多用户与多租户配置管理台（Mode A + Mode B）
         assert.deepEqual(preview.body.data.access.agents, ['finance-qa', 'audit-bot']);
         assert.deepEqual(preview.body.data.access.ragFilter, { scope: 'fin-corp', department: 'finance' });
         assert.equal(preview.body.data.effectiveQuota.dailyTokens, 50);
-        assert.equal(preview.body.data.quotaSubject, 'user:alice');
+        assert.equal(preview.body.data.quotaSubject, 'user:["fin-corp","alice"]');
 
         // 6. 以 alice 真实调用 /api/ai/chat（消耗 50 tokens），第 2 次触发用户专属配额 429
         const aliceHeaders = () => ({
@@ -554,7 +530,7 @@ describe('E10 双模式多用户与多租户配置管理台（Mode A + Mode B）
           headers: aliceHeaders(),
         });
         assert.equal(quotaAlice.status, 200);
-        assert.equal(quotaAlice.body.data.subject, 'user:alice');
+        assert.equal(quotaAlice.body.data.subject, 'user:["fin-corp","alice"]');
         assert.equal(quotaAlice.body.data.used.tokens, 50);
         assert.equal(quotaAlice.body.data.remaining.tokens, 0);
 

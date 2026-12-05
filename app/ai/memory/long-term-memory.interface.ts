@@ -26,6 +26,10 @@ export interface UserProfileRecord {
   userId: string;
   facts: UserMemoryFact[];
   summary?: string;
+  /** 删除代次：清空画像或删除事实时单调递增，拒绝过期提取任务回写 */
+  clearEpoch?: number;
+  /** 最近一次清空的时间戳（配合 facts=[] 作为持久化墓碑，读接口对外视为空画像） */
+  clearedAt?: number;
   createdAt: number;
   updatedAt: number;
 }

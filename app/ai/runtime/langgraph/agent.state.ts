@@ -3,8 +3,10 @@ import type { StructuredTool } from '@langchain/core/tools';
 import type { ExecutionResult, LlmMessage, Step } from '../../contracts';
 import type { LangChainToolCall } from '../langchain/langchain-planner.service';
 
+export type BuiltinGraphNode = 'plan' | 'execute' | 'observe' | 'make-plan' | 'synthesize' | 'review' | 'validate-output';
+
 export interface GraphStep extends Step {
-  node?: 'plan' | 'execute' | 'observe' | 'make-plan' | 'synthesize' | 'review' | 'validate-output';
+  node?: BuiltinGraphNode | (string & {});
   planner?: 'langchain';
   [key: string]: unknown;
 }
@@ -98,6 +100,11 @@ export const AgentStateAnnotation = Annotation.Root({
   isMaxIterationError: Annotation<boolean>({
     reducer: (x, y) => (y !== undefined ? y : x),
     default: () => false,
+  }),
+  /** 可插拔自定义编排节点/路由器使用的共享状态槽（浅合并） */
+  custom: Annotation<Record<string, unknown>>({
+    reducer: (prev, next) => ({ ...(prev ?? {}), ...(next ?? {}) }),
+    default: () => ({}),
   }),
   steps: Annotation<GraphStep[]>({
     reducer: (x, y) => (Array.isArray(y) ? x.concat(y) : x),

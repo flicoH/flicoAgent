@@ -19,7 +19,7 @@ export interface AccessPolicyStore {
   load(): Promise<AccessPolicySnapshot>;
   /** 保存完整动态策略快照 */
   save(snapshot: AccessPolicySnapshot): Promise<void>;
-  /** 串行原子读取-修改-保存快照 */
+  /** 原子读取-修改-保存；CAS 存储可能重试 mutator，回调不得产生外部副作用。 */
   update<T>(mutator: (snapshot: AccessPolicySnapshot) => T | Promise<T>): Promise<T>;
 }
 

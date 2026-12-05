@@ -1,11 +1,11 @@
 import { Module } from '@nestjs/common';
 import type { DynamicModule, INestApplication, Type } from '@nestjs/common';
-import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { existsSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { AiModule } from './ai/ai.module';
-import { QuotaGuard } from './ai/governance/quota.guard';
+import { QuotaGuard, QuotaReservationInterceptor } from './ai/governance/quota.guard';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { ApiSignGuard } from './common/guards/api-sign.guard';
 import { applyStaticAssets } from './common/middleware/static.middleware';
@@ -91,6 +91,8 @@ export class ElpisModule {
         { provide: APP_GUARD, useClass: ApiSignGuard },
         // 全局租户限流与日配额 Guard（位于验签之后以读取 request.agentRunAccess）
         { provide: APP_GUARD, useClass: QuotaGuard },
+        // 全局硬预算预留自动回收拦截器（防止参数 400 或未开始执行时预留泄漏）
+        { provide: APP_INTERCEPTOR, useClass: QuotaReservationInterceptor },
       ],
     };
   }

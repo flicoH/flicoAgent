@@ -74,6 +74,8 @@ export default function createServiceInvokeTool(deps: BuiltinToolDeps): ToolDefi
       },
     },
     source: 'builtin',
+    sideEffect: true,
+    retryable: false,
     async execute(rawInput: unknown): Promise<unknown> {
       const input = rawInput as ServiceInvokeInput;
       const allowlist = getConfig()?.get<Record<string, unknown>>('ai.tools.serviceInvoke');
